@@ -6,7 +6,7 @@ from .activation_binding import parse_source
 from .activation_flow import txt, walk
 
 
-TYPES = {'class_body', 'interface_body', 'enum_body'}
+TYPES = {'class_body', 'interface_body', 'enum_body', 'enum_body_declarations', 'annotation_type_body'}
 CALLABLES = {'method_declaration', 'constructor_declaration', 'compact_constructor_declaration'}
 TYPE_DECLARATIONS = {'class_declaration', 'interface_declaration', 'enum_declaration',
                      'record_declaration', 'annotation_type_declaration'}
@@ -40,7 +40,7 @@ class JavaSource:
         return bisect_right(self.line_starts, node.start_byte)
 
     def last(self, node):
-        return bisect_right(self.line_starts, node.end_byte - 1)
+        return max(self.first(node), bisect_right(self.line_starts, max(0, node.end_byte - 1)))
 
     def snippet(self, node):
         return {'first_line': self.first(node), 'last_line': self.last(node), 'excerpt': txt(node)}

@@ -50,12 +50,16 @@ class PreparationBlocked(RecoveryBlocked):
 def write_receipt(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + '.tmp')
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w') as stream:
-        json.dump(data, stream, sort_keys=True, indent=2)
-        stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
-    temporary.replace(path)
+    temporary = path.with_name(f'.{path.name}.{uuid.uuid4().hex}.tmp')
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, sort_keys=True, indent=2)
+            stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     fd = os.open(path.parent, os.O_RDONLY)
     try: os.fsync(fd)
     finally: os.close(fd)
@@ -638,10 +642,11 @@ class PreparationManager:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 result = self._git(store, 'fetch', '--no-tags', '--depth=1', origin, revision, online=True,
                                    timeout=self.policy['fetch_timeout'])
-            self._fetch_result(result)
+                self._fetch_result(result)
+                resolved = self._git(store, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}').stdout.strip()
         if self._cache_bytes() > self.policy['max_cache_bytes']:
             raise PreparationBlocked('CACHE_CAPACITY_EXCEEDED', 'managed object cache exceeds its configured size limit')
-        acquired = resolved if refetch else self._git(store, 'rev-parse', '--verify', 'FETCH_HEAD^{commit}').stdout.strip()
+        acquired = resolved
         write_receipt(store / ('acquisition-' + hashlib.sha256(revision.encode()).hexdigest() + '.json'), {
             'origin': origin, 'requested_revision': revision, 'resolved_commit': acquired,
             'scope': 'controller_bounded_https', 'seconds': time.monotonic() - started,
@@ -864,8 +869,11 @@ class PreparationManager:
         self.ref_advertisements[ident] = receipt
         return pin, ident
 
-    def _import_snapshot(self, original, store, commit):
+    def _import_snapshots(self, original, store, commits):
         from .object_snapshot import import_snapshot, SnapshotImportError
+        commits = list(dict.fromkeys(commits))
+        if not commits:
+            return
         self._resources()
         limit = min(self.policy['fetch_timeout'], self.policy['max_seconds'] - self.seconds_used)
         remaining = self.policy['max_cache_bytes'] - self._cache_bytes()
@@ -873,16 +881,20 @@ class PreparationManager:
         self._save_accounting(limit)
         started = time.monotonic()
         try:
-            receipt = import_snapshot(original, store, [commit],
+            receipt = import_snapshot(original, store, commits,
                 max_bytes=min(self.policy['max_fetch_file_bytes'], remaining), timeout=limit,
                 min_free_bytes=self.policy['min_free_bytes'])
-            write_receipt(store / ('snapshot-' + commit + '.json'), receipt)
+            for commit in commits:
+                write_receipt(store / ('snapshot-' + commit + '.json'), receipt)
         except SnapshotImportError as exc:
             if 'disk' in str(exc): raise PreparationBlocked('DISK_SPACE_LOW', str(exc)) from exc
             raise PreparationError('OBJECT_SNAPSHOT_IMPORT_FAILED', str(exc)) from exc
         finally:
             self.seconds_used += time.monotonic() - started
             self._save_accounting()
+
+    def _import_snapshot(self, original, store, commit):
+        self._import_snapshots(original, store, [commit])
 
     def _snapshot(self, store, commit, origin, original=None):
         if not self._complete(store, commit):
@@ -1121,19 +1133,49 @@ class PreparationManager:
             raise PreparationError(error.get('kind', 'TARGET_REVISION_UNAVAILABLE'), error.get('message', 'target manifest could not be frozen'))
         frozen = self.frozen[task.target_revision]
         donor_map = {}
+        donor_errors = []
         for donor in task.donors:
             origin = donor if '://' in donor else 'https://android.googlesource.com/' + project_name(donor)
             original = donor_path(donor, self.config['donor_root'], self.config['donor_map'])
             store = self._store(origin, original)
             donor_map[donor] = str(store)
-            for revision in (*task.commits, *task.parents):
+            pending_local = []
+            unresolved_revisions = []
+            for revision in dict.fromkeys((*task.commits, *task.parents)):
+                try:
+                    if original and Path(original).is_dir():
+                        local = self._git(original, 'rev-parse', '--verify', revision + '^{commit}')
+                        if local.returncode == 0 and SHA.fullmatch(local.stdout.strip()):
+                            commit = local.stdout.strip()
+                            if not self._complete(store, commit) and self._complete(original, commit):
+                                pending_local.append(commit)
+                                continue
+                    unresolved_revisions.append(revision)
+                except PreparationError as exc:
+                    donor_errors.append((donor, revision, exc))
+            if pending_local:
+                try:
+                    self._import_snapshots(original, store, pending_local)
+                except PreparationError as exc:
+                    donor_errors.append((donor, ','.join(pending_local), exc))
+            for revision in unresolved_revisions:
                 try:
                     commit = self._resolve(store, revision, origin, original)
                     self._snapshot(store, commit, origin, original)
-                except PreparationError:
-                    pass  # Other donors may own this commit; resolve_sources checks every pair.
+                except PreparationError as exc:
+                    donor_errors.append((donor, revision, exc))
         resolution = resolve_sources(task, self.config['donor_root'], donor_map=donor_map)
         if resolution['status'] != 'READY':
+            non_missing = [exc for _, _, exc in donor_errors
+                           if exc.kind not in ('OBJECTS_UNAVAILABLE', 'OBJECT_FETCH_FAILED')]
+            if non_missing:
+                primary = non_missing[0]
+                details = '; '.join(f'{d}@{r}: {e.kind}: {e}' for d, r, e in donor_errors[:4])
+                raise PreparationError(primary.kind, f'{primary} ({details})') from primary
+            if donor_errors:
+                details = '; '.join(f'{d}@{r}: {e.kind}: {e}' for d, r, e in donor_errors[:4])
+                raise PreparationError('SOURCE_OBJECTS_UNAVAILABLE',
+                                       'one or more supplied donor commit/parent pairs remain unavailable: ' + details)
             raise PreparationError('SOURCE_OBJECTS_UNAVAILABLE', 'one or more supplied donor commit/parent pairs remain unavailable')
         row_dir = Path(row_dir).resolve()
         layer = Path(self.config['isolation_root']) / hashlib.sha256(str(row_dir).encode()).hexdigest()
@@ -1216,6 +1258,8 @@ class PreparationManager:
     def activate_receipt(self, path):
         path = Path(path).resolve()
         record = json.loads(path.read_text())
+        if record.get('state') == 'RESTORE_BLOCKED' or record.get('restoration') == 'UNVERIFIED':
+            raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'prior case overlay restoration is unverified')
         if record.get('version') != 1 or record.get('config_sha256') != config_digest(self.config):
             raise PreparationBlocked('PREPARATION_CONFIG_CHANGED', 'saved isolation receipt is incompatible')
         layer = Path(record['layer_root']).resolve()

@@ -127,8 +127,9 @@ class RuntimeBatch:
                 result['reused_terminal_record'] = previous_record
                 _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
                 continue
-            budget = ReadBudget(self.options.get('investigation_seconds', 900), self.options.get('max_git_operations', 2000),
-                                output_bytes=self.options.get('max_read_bytes', 64 * 1024 * 1024))
+            budget = ReadBudget(self.options.get('investigation_seconds', 14400),
+                                self.options.get('max_git_operations', 1_000_000),
+                                output_bytes=self.options.get('max_read_bytes', 64 * 1024 * 1024 * 1024))
             prepared = None
             try:
                 if previous and previous.get('execution_record'):
@@ -167,7 +168,8 @@ class RuntimeBatch:
                     if resolution['status'] != 'READY':
                         result.update(status='INPUT_UNRESOLVED', problems=resolution['problems'])
                     else:
-                        data = ''.join(s['patch'].rstrip('\n') + '\n' for s in resolution['sources']).encode()
+                        data = ''.join(s['patch'] if s['patch'].endswith('\n') else s['patch'] + '\n'
+                                       for s in resolution['sources']).encode()
                         options = {**self.options}
                         options['cache_root'] = options.get('cache_root') or self.run_dir / '.object-cache'
                         sources = resolution['sources']

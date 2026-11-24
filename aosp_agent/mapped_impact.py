@@ -102,6 +102,10 @@ class MappedProofChecks(CausalityChecks):
                         {'': controller.donor} if controller.donor['status'] == 'VERIFIED' else {})
         self.donor_readers = {}
 
+    def _pinned_target_source(self, workspace_path):
+        repo, path = self.controller._owner(workspace_path)
+        return repo.read(path)
+
     def ground(self, entry, unit, mapped):
         if entry['revision'] == 'target':
             repo, path = self.controller._owner(entry['path'])

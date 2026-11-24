@@ -152,13 +152,17 @@ class CodexRuntime:
     def __init__(self, events_path: Path, model: str | None = None,
                  model_provider: str | None = None, turn_timeout: float = 900,
                  codex_path: str | None = None, env: dict[str, str] | None = None,
-                 reasoning_effort: str | None = None, read_scope=None):
+                 reasoning_effort: str | None = None, read_scope=None,
+                 timeout_retries: int | None = None):
         if turn_timeout <= 0:
             raise ValueError("turn_timeout must be positive")
+        if timeout_retries is not None and (isinstance(timeout_retries, bool) or timeout_retries < 0):
+            raise ValueError("timeout_retries must be a nonnegative integer")
         self.events_path = Path(events_path).resolve()
         self.model = model
         self.model_provider = model_provider
         self.turn_timeout = float(turn_timeout)
+        self.timeout_retries = (1 if turn_timeout >= 30 else 0) if timeout_retries is None else int(timeout_retries)
         self.codex_path = codex_path
         self.reasoning_effort = reasoning_effort
         self.read_scope = read_scope
@@ -168,6 +172,8 @@ class CodexRuntime:
         self._thread = None
         self._handle = None
         self._cwd = None
+        self._raw_instructions = None
+        self._turn_count = 0
         self._closed = False
         self._event_count = 0
         self._log_lock = threading.RLock()
@@ -254,6 +260,7 @@ class CodexRuntime:
         self._cwd = Path(cwd).resolve()
         if not self._cwd.is_dir():
             raise ValueError("cwd must be an existing directory")
+        self._raw_instructions = instructions
         if self._broker is not None:
             instructions += self._broker.instructions()
         kwargs = dict(cwd=str(self._cwd), base_instructions=instructions,
@@ -279,6 +286,21 @@ class CodexRuntime:
         self._require_open()
         return self._thread.id
 
+    def _restart_after_timeout(self) -> None:
+        cwd, instructions = self._cwd, self._raw_instructions
+        if cwd is None or instructions is None:
+            raise RuntimeError("cannot restart runtime before start()")
+        self.close()
+        self._closed = False
+        self._loop = None
+        self._codex = None
+        self._thread = None
+        self._handle = None
+        self._broker = None
+        self._runtime_child = None
+        self.__enter__()
+        self.start(cwd, instructions)
+
     def run(self, prompt: str, read_only: bool = True,
             output_schema: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require_open()
@@ -296,16 +318,31 @@ class CodexRuntime:
         wire_schema = (_deepseek_strict_schema(output_schema)
                        if self._deepseek_schema_compat and output_schema is not None
                        else output_schema)
-        started = time.monotonic()
-        self._log("turn_requested", thread_id=self._thread.id, prompt=prompt,
-                  sandbox="read_only" if read_only else "workspace_write",
-                  permissions=self.read_scope.profile(read_only) if self.read_scope else None,
-                  output_schema=wire_schema)
-        if self._deepseek_schema_compat and output_schema is not None:
-            self._log("deepseek_schema_compat", original_required=output_schema.get("required", []),
-                      wire_required=wire_schema.get("required", []))
-        result = self._call(self._consume(prompt, read_only, wire_schema),
-                            timeout=self.turn_timeout)
+        retries_left = self.timeout_retries if read_only and self._turn_count == 0 else 0
+        while True:
+            started = time.monotonic()
+            self._log("turn_requested", thread_id=self._thread.id, prompt=prompt,
+                      sandbox="read_only" if read_only else "workspace_write",
+                      permissions=self.read_scope.profile(read_only) if self.read_scope else None,
+                      output_schema=wire_schema)
+            if self._deepseek_schema_compat and output_schema is not None:
+                self._log("deepseek_schema_compat", original_required=output_schema.get("required", []),
+                          wire_required=wire_schema.get("required", []))
+            try:
+                result = self._call(self._consume(prompt, read_only, wire_schema),
+                                    timeout=self.turn_timeout)
+                break
+            except CodexRuntimeError as exc:
+                if exc.kind != "TIMEOUT" or retries_left <= 0:
+                    raise
+                from .execution_budget import ACTIVE_EXECUTION
+                execution = ACTIVE_EXECUTION.get()
+                if execution is not None and execution.remaining_seconds() < self.turn_timeout:
+                    raise
+                retries_left -= 1
+                self._log("turn_timeout_retry", remaining_retries=retries_left, turn_timeout=self.turn_timeout)
+                self._restart_after_timeout()
+        self._turn_count += 1
         output, failure = self._validated_output(result, output_schema, validator)
         if failure is not None:
             if self.defer_schema_errors and result.get('output_diagnostic', {}).get('category') == 'REPORT_SCHEMA':

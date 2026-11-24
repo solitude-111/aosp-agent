@@ -62,27 +62,33 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(json.loads((agent.run_dir / 'run.json').read_text())['delivery_status'], result['delivery_status'])
         return agent, result
 
-    def test_real_local_build_keeps_pass_but_high_medium_and_invalid_review_need_attention(self):
+    def test_real_local_build_keeps_validated_while_recording_advisory_review(self):
         for response in (review('high'), review('medium'), {}):
             with self.subTest(response=response), GitFixture() as fx:
                 _, result = self.run_single(fx, response)
-                self.assertEqual(result['status'], 'NEEDS_REVIEW')
-                self.assertEqual(result['delivery_status'], 'NEEDS_REVIEW')
+                self.assertEqual(result['status'], 'VALIDATED')
+                self.assertEqual(result['delivery_status'], 'READY_FOR_HANDOFF')
                 self.assertNotEqual(result['review_status']['status'], 'PASSED')
+                self.assertIn('POST_FIX_REVIEW_' + result['review_status']['status'], result['delivery']['reasons'])
 
-    def test_low_review_allows_handoff_and_stale_patch_review_cannot(self):
+    def test_low_review_allows_handoff_stale_review_is_advisory_and_failed_replay_blocks(self):
         with GitFixture() as fx:
             agent, result = self.run_single(fx, review())
             self.assertEqual(result['status'], 'VALIDATED')
             self.assertEqual(result['delivery_status'], 'READY_FOR_HANDOFF')
             self.assertFalse(result['delivery']['runtime_security_proven'])
-            # Keep the real successful build receipt, but simulate a review
-            # referring to another candidate. No model/build rerun is needed.
+            # Stale post-fix review is recorded as advisory metadata without demoting VALIDATED.
             result['post_fix_review']['patch_sha256'] = '0' * 64
             agent._write_record()
-            self.assertEqual(result['status'], 'NEEDS_REVIEW')
+            self.assertEqual(result['status'], 'VALIDATED')
+            self.assertEqual(result['delivery_status'], 'READY_FOR_HANDOFF')
             self.assertEqual(result['review_status']['status'], 'STALE')
             self.assertEqual(result['build_validation']['status'], 'PASS')
+            # A failed clean-target replay blocks VALIDATED even with build PASS.
+            result['patch_replay'] = 'fail'
+            agent._write_record()
+            self.assertEqual(result['status'], 'PATCH_UNVERIFIED')
+            self.assertEqual(result['delivery_status'], 'UNVERIFIED')
 
     def test_new_candidate_invalidates_old_build_and_review(self):
         with GitFixture() as fx:
@@ -128,10 +134,11 @@ class DeliveryTest(unittest.TestCase):
                     child.runtime_factory = QueueRuntime([(response if key == 'repo2' else review(), None)]).factory
                 assess_joint_impact(agent)
                 agent._save()
-                self.assertEqual(result['status'], 'NEEDS_REVIEW')
+                self.assertEqual(result['status'], 'VALIDATED')
                 self.assertEqual(result['build_validation']['status'], 'PASS')
                 self.assertEqual(result['joint_verification']['status'], 'PASS')
-                self.assertEqual(result['delivery_status'], 'NEEDS_REVIEW')
+                self.assertEqual(result['delivery_status'], 'READY_FOR_HANDOFF')
+                self.assertNotEqual(result['review_status']['status'], 'PASSED')
                 for child in agent.children.values():
                     self.assertEqual((child.repo / 'counter.py').read_text(), BASELINE)
 
@@ -152,13 +159,14 @@ class DeliveryTest(unittest.TestCase):
                 agent_options={'repository_keys': ['repo'], 'auto_validation': False, 'validation': {'repo': [builder(fx)]}})
             result = runner.run(verify=True, max_attempts=1)
             self.assertEqual(result['status'], 'COMPLETED', result)
-            self.assertEqual(result['counts'], {'NEEDS_REVIEW': 2}, result)
-            self.assertEqual(result['delivery_counts'], {'NEEDS_REVIEW': 2})
+            self.assertEqual(result['counts'], {'VALIDATED': 2}, result)
+            self.assertEqual(result['delivery_counts'], {'READY_FOR_HANDOFF': 2})
             for row in result['rows']:
                 for path in (row['record'], row['execution_record']):
                     saved = json.loads(Path(path).read_text())
-                    self.assertEqual(saved['status'], 'NEEDS_REVIEW', saved)
+                    self.assertEqual(saved['status'], 'VALIDATED', saved)
                     self.assertEqual(saved['build_validation']['status'], 'PASS')
+                    self.assertEqual(saved['review_status']['status'], 'NEEDS_REVIEW')
                 from aosp_agent.resume import resume_project
                 from aosp_agent.lifecycle import RecoveryBlocked
                 with self.assertRaisesRegex(RecoveryBlocked, 'already terminal'):
@@ -177,21 +185,23 @@ class DeliveryTest(unittest.TestCase):
                     (review(risk), None)])
                 agent.factory = runtime.factory
                 result = agent.run(verify=True, max_attempts=1)
-                expected = 'VALIDATION_FAILED' if code else 'NEEDS_REVIEW' if risk == 'high' else 'VALIDATED'
+                expected = 'VALIDATION_FAILED' if code else 'VALIDATED'
                 self.assertEqual(result['status'], expected, result)
                 self.assertEqual(result['build_validation']['status'], 'FAIL' if code else 'PASS')
                 self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
 
-    def test_cli_exposes_pending_review_and_uses_nonzero_exit_code(self):
+    def test_cli_exposes_advisory_review_and_preserves_exit_codes(self):
         from aosp_agent.__main__ import _main, exit_status
         import contextlib
         import io
         self.assertEqual(exit_status('NEEDS_REVIEW'), 7)
+        self.assertEqual(exit_status('INTERRUPTED'), 4)
         with GitFixture() as fx:
             agent, _ = self.run_single(fx, review('high'))
             output = io.StringIO()
             with patch.object(sys, 'argv', ['agent', 'status', '--record', str(agent.run_dir / 'run.json')]), contextlib.redirect_stdout(output):
                 self.assertEqual(_main(), 0)  # Reading a status succeeded.
             saved = json.loads(output.getvalue())
-            self.assertEqual(saved['delivery_status'], 'NEEDS_REVIEW')
+            self.assertEqual(saved['delivery_status'], 'READY_FOR_HANDOFF')
+            self.assertEqual(saved['review_status']['status'], 'NEEDS_REVIEW')
             self.assertEqual(saved['build_validation']['status'], 'PASS')

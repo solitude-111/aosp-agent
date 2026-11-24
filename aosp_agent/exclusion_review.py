@@ -17,7 +17,7 @@ from .assessment_repair import REPAIR_SCHEMA, apply_repair, digest
 from .diff_prompts import EVIDENCE, STRING, array, enum, obj
 from .discovery import RepositoryReadConstraintError, functions
 from .engine import AssessmentError
-from .mapping_plan import MappingEvidenceError, _excerpt, _shape
+from .mapping_plan import MappingEvidenceError, _excerpt, _ground_diff_excerpt, _shape
 
 
 INDEXES = array({'type': 'integer', 'minimum': 1})
@@ -168,7 +168,7 @@ def ground_review(controller, assessment, raw, *, target_cache=None):
                 if e['origin'] == 'target':
                     _excerpt(target_content(e).splitlines(), e)
                 else:
-                    _ground_donor_excerpt(unit, e)
+                    _ground_donor_excerpt(unit, e, controller.units)
             except (AssessmentError, RepositoryReadConstraintError) as exc:
                 errors.append({'path': f'/units/{i}/evidence/{j}', 'error': str(exc)})
                 if len(errors) >= 32:
@@ -216,18 +216,8 @@ def ground_review(controller, assessment, raw, *, target_cache=None):
     return challenged
 
 
-def _ground_donor_excerpt(unit, evidence):
-    side = 'before' if evidence['origin'] == 'patch_before' else 'after'
-    path = unit['old_path'] if side == 'before' else unit['new_path']
-    start, end = evidence['line_start'], evidence['line_end']
-    if path != evidence['path'] or end < start or end - start >= len(unit[side]):
-        raise AssessmentError('exclusion review source evidence is outside its diff unit')
-    try:
-        actual = '\n'.join(unit[side][n] for n in range(start, end + 1))
-    except KeyError as exc:
-        raise AssessmentError('exclusion review source evidence is outside its diff unit') from exc
-    if actual.strip() != evidence['excerpt'].strip():
-        raise AssessmentError('exclusion review source excerpt mismatches supplied diff')
+def _ground_donor_excerpt(unit, evidence, units=None):
+    _ground_diff_excerpt(unit, units or (unit,), evidence)
 
 
 def _review_repair_prompt(raw, error):

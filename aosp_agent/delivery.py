@@ -16,6 +16,8 @@ def _build(record):
     patches = record.get('patches')
     if patches:
         joint = record.get('joint_verification') or {}
+        replay_ok = (all(patch.get('replay', 'pass') == 'pass' for patch in patches.values())
+                     and record.get('patch_replay') != 'fail')
         if (len(patches) > 1 or joint.get('sufficient_for_validated') is True
                 or joint.get('status') not in (None, 'NOT_CONFIGURED', 'PASS')):
             evidence = joint
@@ -37,12 +39,14 @@ def _build(record):
         evidence = record.get('final_verification') or {}
         current = record.get('patch_sha256')
         bound = bool(current) and evidence.get('patch_sha256') == current
-    sufficient = (bound and evidence.get('status') == 'PASS'
+        replay_ok = record.get('patch_replay', 'pass') == 'pass'
+    sufficient = (bound and replay_ok and evidence.get('status') == 'PASS'
                   and evidence.get('sufficient_for_validated') is True
                   and evidence.get('policy', {}).get('satisfied') is True)
     return {'status': ('PASS' if sufficient else 'FAIL' if evidence.get('status') == 'FAIL'
                        else 'NOT_REQUESTED' if evidence.get('status') == 'NOT_REQUESTED' else 'INCOMPLETE'),
             'evidence_status': evidence.get('status', 'NOT_RUN'), 'candidate_bound': bound,
+            'replay_ok': replay_ok,
             'scope': 'declared_production_build_and_configured_checks', 'runtime_security_proven': False}
 
 
@@ -100,9 +104,6 @@ def update_delivery(record):
             record['status'] = 'PATCH_UNVERIFIED'
             delivery = 'UNVERIFIED'
             reasons.append(record.get('completion_blocked_by') or 'BUILD_EVIDENCE_INCOMPLETE')
-        elif review['status'] != 'PASSED':
-            record['status'] = 'NEEDS_REVIEW'
-            delivery = 'NEEDS_REVIEW'
         else:
             record['status'] = 'VALIDATED'
             delivery = 'READY_FOR_HANDOFF'

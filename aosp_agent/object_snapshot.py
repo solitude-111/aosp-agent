@@ -118,7 +118,7 @@ def _locked(destination, deadline):
 
 
 def import_snapshot(source_repo, destination_bare, commits, *, alternate_objects=(),
-                    max_bytes, timeout, min_free_bytes, max_objects=500000):
+                    max_bytes, timeout, min_free_bytes, max_objects=2_000_000):
     """Materialize commit/tree/blob closures for exactly the fixed revisions.
 
     ``source_repo`` may read its existing alternates plus ``alternate_objects``.
@@ -145,7 +145,7 @@ def import_snapshot(source_repo, destination_bare, commits, *, alternate_objects
     started = time.monotonic()
     deadline = started + timeout
     source_env, destination_env = _environment(alternate_objects), _environment()
-    metadata_limit = min(max_bytes, 32 * 1024 * 1024)
+    metadata_limit = min(max_bytes, 128 * 1024 * 1024)
     with _locked(destination, deadline):
         _space(destination, min_free_bytes)
         bare, _ = _run(_git(destination, ['rev-parse', '--is-bare-repository']), env=destination_env,

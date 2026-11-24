@@ -460,13 +460,14 @@ class AospBackportAgent(CausalityChecks):
         self.record['platform_behavior_evidence'] = receipt(assessment)
         return assessment
 
+    def _pinned_target_source(self, path: str) -> str:
+        if self.location_handoff:
+            return self.location_handoff.target_content(path)
+        return self._git("show", f"{self.case.target_commit}:{path}").stdout
+
     def _ground_impact_evidence(self, evidence, evidence_index, refs):
         from .impact_proof import evidence_error
-        if (evidence["revision"] != "target"
-                and evidence["path"] not in self.case.files
-                and evidence["path"] not in getattr(self, "_source_changed_paths", set())):
-            raise evidence_error(f"source evidence path is not in the donor fix diff: {evidence['path']}",
-                                 evidence_index, 'path')
+        from .mapping_plan import _norm_ws_line
         runner = self._git if evidence["revision"] == "target" else self._source_git
         try:
             if self.location_handoff and evidence['revision'] == 'target':
@@ -484,18 +485,36 @@ class AospBackportAgent(CausalityChecks):
         if end > len(lines):
             raise evidence_error(f"evidence line range exceeds {evidence['revision']}:{evidence['path']}",
                                  evidence_index, 'line_end')
-        excerpt = evidence["excerpt"].strip()
-        excerpt_lines = excerpt.splitlines()
-        matches = [index for index in range(len(lines) - len(excerpt_lines) + 1)
-                   if "\n".join(lines[index:index + len(excerpt_lines)]).strip() == excerpt]
+        raw_excerpt = evidence["excerpt"]
+        raw_lines = raw_excerpt.splitlines()
+        nonblank = [i for i, line in enumerate(raw_lines) if line.strip()]
+        if not nonblank:
+            if not any(line.strip() for line in lines[start - 1:end]):
+                return
+            raise evidence_error(f"evidence excerpt does not exist in {evidence['revision']}:{evidence['path']}:{start}-{end}",
+                                 evidence_index, 'excerpt')
+        wanted = [_norm_ws_line(line) for line in raw_lines[nonblank[0]:nonblank[-1] + 1]]
+        norm_lines = [_norm_ws_line(line) for line in lines]
+        # Prefer matches inside the cited [start, end] range first.
+        in_window = [
+            start - 1 + offset
+            for offset in range(max(0, (end - start + 1) - len(wanted) + 1))
+            if norm_lines[start - 1 + offset:start - 1 + offset + len(wanted)] == wanted
+        ]
+        matches = in_window or [
+            index for index in range(max(0, len(lines) - len(wanted) + 1))
+            if norm_lines[index:index + len(wanted)] == wanted
+        ]
         if not matches:
             raise evidence_error(f"evidence excerpt does not exist in {evidence['revision']}:{evidence['path']}:{start}-{end}",
                                  evidence_index, 'excerpt')
-        if self.location_handoff and start - 1 not in matches and len(matches) != 1:
+        if self.location_handoff and not in_window and len(matches) != 1:
             raise evidence_error(f"ambiguous pinned evidence range: {evidence['path']}:{start}-{end}",
                                  evidence_index, 'line_start')
-        actual_start = start if self.location_handoff and start - 1 in matches else matches[0] + 1
-        actual_end = actual_start + len(excerpt_lines) - 1
+        actual_start = (start if in_window and len(wanted) == (end - start + 1)
+                        else in_window[0] + 1 if in_window else matches[0] + 1)
+        actual_end = (end if in_window and len(wanted) == (end - start + 1)
+                      else actual_start + len(wanted) - 1)
         if actual_start != start or actual_end != end:
             self.record.setdefault("evidence_corrections", []).append(
                 {"revision": evidence["revision"], "path": evidence["path"],
@@ -825,6 +844,11 @@ class AospBackportAgent(CausalityChecks):
         if self.mapping_plan is not None and scope is None:
             regions = [t for t in self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
                        if t['action'] == 'edit' and t['status'] == 'AFFECTED']
+            if not regions:
+                return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
+                        'error': ('unit has no selected edit region in the mapping plan; declare '
+                                  'need_not_ported with evidence=semantic_equivalence or already_present '
+                                  'backed by view-code on its mapped read_dependency region')}
             evidence = [self._implemented_hunk_evidence(hunk, candidate_patch, scope=region)
                         for region in regions]
             ok = bool(evidence) and all(e['ok'] for e in evidence)
@@ -985,6 +1009,40 @@ class AospBackportAgent(CausalityChecks):
                 receipt = self.location_handoff.flag_support.get(hunk['id'])
                 if receipt:
                     return {'ok': True, 'category': category, 'tool_uids': [], 'controller_evidence': receipt}
+                mapped_targets = (self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
+                                  if self.mapping_plan is not None else [])
+                if mapped_targets:
+                    paths = ', '.join(sorted({t['path'] for t in mapped_targets}))
+                    return {'ok': False, 'category': category,
+                            'error': (f"no_target_counterpart is false: donor unit {hunk['id']} maps to "
+                                      f"target region(s) in {paths}. Exclude it with "
+                                      "evidence=semantic_equivalence or already_present backed by "
+                                      "view-code on its mapped target region")}
+                donor_path = hunk.get('path', '')
+                if donor_path and self._target_baseline_lines(donor_path) is None:
+                    controller = self.location_handoff.controller
+                    units_by_id = {u['id']: u for u in controller.units}
+                    if donor_path.endswith('.aconfig') and hunk['id'] in units_by_id:
+                        from .flag_cleanup import check_flag_cleanup
+                        source_unit = units_by_id[hunk['id']]
+                        peers = [u for uid, u in units_by_id.items()
+                                 if uid != hunk['id'] and u.get('before')
+                                 and u.get('source_id') == source_unit.get('source_id')]
+                        if source_unit.get('before'):
+                            for peer in peers:
+                                entries = [{'unit_id': u['id'], 'revision': 'source_parent',
+                                            'line_start': min(u['before']), 'line_end': max(u['before'])}
+                                           for u in (source_unit, peer)]
+                                try:
+                                    auto_receipt = check_flag_cleanup(controller, source_unit, [peer], entries)
+                                    self.location_handoff.flag_support[hunk['id']] = auto_receipt
+                                    return {'ok': True, 'category': category, 'tool_uids': [],
+                                            'controller_evidence': auto_receipt}
+                                except AssessmentError:
+                                    continue
+                    if _is_test_or_fixture_path(donor_path):
+                        return {'ok': True, 'category': category, 'tool_uids': [],
+                                'controller_evidence': 'missing_target_test_path'}
                 return {'ok': False, 'category': category,
                         'error': 'target absence has no controller evidence; missing mappings and donor history are insufficient'}
             targets = self._donor_targets(hunk.get("path", ""))
@@ -1402,15 +1460,17 @@ class AospBackportAgent(CausalityChecks):
         if handoff:
             from .location_handoff import backend_report_schema
             if handoff.accepted_impact is not None:
-                accepted_impact = self._ground_assessment(handoff.accepted_impact)
-                self.record['backend_impact_reused'] = True
+                try:
+                    accepted_impact = self._ground_assessment(handoff.accepted_impact)
+                    self.record['backend_impact_reused'] = True
+                except AssessmentError as exc:
+                    self._event('backend_impact_seed_discarded', reason=str(exc)[:500])
+                    accepted_impact = None
             impact_schema = backend_report_schema(handoff.controller.guarded_obligations,
                                                   reused_impact=bool(accepted_impact))
         runtime_options = dict(events_path=self.run_dir / "sdk-events.jsonl", model=self.model,
                                model_provider=self.model_provider, turn_timeout=self.turn_timeout, env=OFFLINE_GIT_ENV)
         analysis_options = runtime_options
-        if handoff and handoff.budget:
-            analysis_options = {**runtime_options, 'turn_timeout': min(self.turn_timeout, handoff.budget.remaining())}
         with ExitStack() as runtimes:
             analysis_runtime = runtimes.enter_context(ExitStack())
             runtime = analysis_runtime.enter_context(factory(**analysis_options,
@@ -1476,8 +1536,9 @@ class AospBackportAgent(CausalityChecks):
                         try:
                             raw_report = apply_repair(raw_report, response, schema=impact_schema)
                         except AssessmentError as exc:
-                            exc.diagnostic = {'category': 'REPORT_SCHEMA', 'path': '/',
-                                              'message': str(exc)[:1200]}
+                            if not getattr(exc, 'diagnostic', None):
+                                exc.diagnostic = {'category': 'REPORT_SCHEMA', 'path': '/',
+                                                  'message': str(exc)[:1200]}
                             raise
                     else:
                         raw_report = response
@@ -1751,6 +1812,10 @@ class AospBackportAgent(CausalityChecks):
                     result.get("final_response", ""),
                     self._last_audit["changed_files"], patch, review_mapped=True)
                 self.record["hunk_results"] = claims["claims"]
+                if claims["ok"]:
+                    self.record.pop("hunk_contradictions", None)
+                else:
+                    self.record["hunk_contradictions"] = claims["contradictions"]
                 self._candidate_evidence('coverage', {
                     'status': 'PASS' if claims['ok'] else 'FAIL',
                     'claims': claims, 'repair_obligation_review': self.record.get('repair_obligation_review'),

@@ -151,19 +151,32 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
                     if len(blockers) < 16:
                         blockers.append({**target, 'obligation_id': row['id'], 'error': row['reason'][:500]})
         if verification[key].get('blocked_by') == 'HUNK_LEDGER':
+            blockers = controller.record.setdefault('coverage_blockers', [])
             for claim in result.get('hunk_results', []):
-                for region in claim.get('target_evidence', {}).get('regions', []):
-                    mapping = region.get('mapping')
-                    if region['ok'] or not mapping:
+                regions = claim.get('target_evidence', {}).get('regions', [])
+                plan_edits = ([row for row in controller.mapping_plan.targets(key, unit_id=claim['id'])
+                               if row['action'] == 'edit' and row['status'] == 'AFFECTED']
+                              if controller.mapping_plan is not None else [])
+                for idx, region in enumerate(regions):
+                    if region.get('ok'):
                         continue
-                    blockers = controller.record.setdefault('coverage_blockers', [])
                     for location in region.get('reconsider_locations', []):
                         if len(blockers) < 16 and location not in blockers:
                             blockers.append(location)
-                    if len(blockers) < 16:
-                        blockers.append({'unit_id': claim['id'], 'path': f"{key}/{mapping['path']}",
-                            'line_start': mapping['line_start'], 'line_end': mapping['line_end'],
-                            'symbol': mapping['symbol'], 'error': (region.get('error') or 'unresolved coverage')[:500]})
+                    mapping = region.get('mapping') or (plan_edits[idx] if idx < len(plan_edits) else None)
+                    if mapping and len(blockers) < 16:
+                        entry = {'unit_id': claim['id'], 'path': f"{key}/{mapping['path']}",
+                                 'line_start': mapping['line_start'], 'line_end': mapping['line_end'],
+                                 'symbol': mapping['symbol'],
+                                 'error': (region.get('error') or 'unresolved coverage')[:500]}
+                        if entry not in blockers:
+                            blockers.append(entry)
+            for contradiction in result.get('hunk_contradictions', []):
+                if len(blockers) >= 16:
+                    break
+                entry = {'repository': key, 'error': str(contradiction)[:500]}
+                if entry not in blockers:
+                    blockers.append(entry)
     if handoff and handoff.migration is not None:
         assessment = handoff.migration
     controller.record.update(patches=patches, verification=verification,

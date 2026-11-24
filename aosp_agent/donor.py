@@ -50,7 +50,7 @@ def verify_source_sequence(sequence, patch):
     """Verify every step before routing; IDs are evidence identities, not answers."""
     if not isinstance(sequence, list) or not sequence:
         raise ValueError('source sequence must be a nonempty list')
-    if ''.join(s['patch'].rstrip('\n') + '\n' for s in sequence) != patch:
+    if ''.join(s['patch'] if s['patch'].endswith('\n') else s['patch'] + '\n' for s in sequence) != patch:
         raise ValueError('source sequence does not match the complete supplied patch')
     units, steps, seen = [], [], set()
     for step in sequence:

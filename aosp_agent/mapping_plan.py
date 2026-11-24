@@ -21,12 +21,81 @@ def _shape(raw, schema):
         raise AssessmentError('invalid response structure: ' + exc.message) from exc
 
 
+def _norm_ws_line(line: str) -> str:
+    return re.sub(r'[ \t\r]+', ' ', line).strip()
+
+
+def _match_excerpt_slice(window: list[str], raw_excerpt: str) -> tuple[int, int] | None:
+    if not raw_excerpt.strip():
+        return (0, len(window)) if not any(line.strip() for line in window) else None
+    raw_lines = raw_excerpt.splitlines()
+    nonblank = [i for i, line in enumerate(raw_lines) if line.strip()]
+    wanted = [_norm_ws_line(line) for line in raw_lines[nonblank[0]:nonblank[-1] + 1]]
+    if len(wanted) > len(window):
+        return None
+    normalized_window = [_norm_ws_line(line) for line in window]
+    if len(wanted) == len(window) and normalized_window == wanted:
+        return 0, len(window)
+    matches = [offset for offset in range(len(window) - len(wanted) + 1)
+               if normalized_window[offset:offset + len(wanted)] == wanted]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0], len(wanted)
+    # Disambiguate when outer padding lines in the window are blank or prefix-aligned.
+    first = matches[0]
+    outer = window[:first] + window[first + len(wanted):]
+    if not any(line.strip() for line in outer) or 0 in matches:
+        return first, len(wanted)
+    return -1, 0
+
+
 def _excerpt(lines, evidence):
     start, end = evidence['line_start'], evidence['line_end']
     if start < 1 or end < start or end > len(lines):
         raise AssessmentError(f'invalid range: {evidence["path"]}:{start}-{end}')
-    if '\n'.join(lines[start - 1:end]).strip() != evidence['excerpt'].strip():
+    window = lines[start - 1:end]
+    matched = _match_excerpt_slice(window, evidence['excerpt'])
+    if matched is None:
         raise AssessmentError(f'excerpt mismatches exact range: {evidence["path"]}:{start}-{end}')
+    offset, length = matched
+    if offset < 0:
+        raise AssessmentError(f'excerpt is ambiguous within range: {evidence["path"]}:{start}-{end}')
+    if offset != 0 or length != len(window):
+        evidence['line_start'] = start + offset
+        evidence['line_end'] = start + offset + length - 1
+
+
+def _ground_diff_excerpt(unit, units, evidence):
+    side = 'before' if evidence['origin'] == 'patch_before' else 'after'
+    path_key = 'old_path' if side == 'before' else 'new_path'
+    start, end = evidence['line_start'], evidence['line_end']
+    if start < 1 or end < start:
+        raise AssessmentError('invalid diff evidence range')
+    candidates = []
+    if unit.get(path_key) == evidence['path']:
+        candidates.append(unit)
+    for other in units or ():
+        if (other['id'] != unit['id']
+                and other.get('source_id') == unit.get('source_id')
+                and other.get(path_key) == evidence['path']):
+            candidates.append(other)
+    if not candidates:
+        raise AssessmentError('source excerpt path is not this unit diff side')
+    in_range_units = [u for u in candidates
+                      if end - start < len(u[side]) and all(n in u[side] for n in range(start, end + 1))]
+    if not in_range_units:
+        raise AssessmentError('source evidence refers to lines outside the supplied diff')
+    for candidate in in_range_units:
+        window = [candidate[side][n] for n in range(start, end + 1)]
+        matched = _match_excerpt_slice(window, evidence['excerpt'])
+        if matched is not None and matched[0] >= 0:
+            offset, length = matched
+            if offset != 0 or length != len(window):
+                evidence['line_start'] = start + offset
+                evidence['line_end'] = start + offset + length - 1
+            return
+    raise AssessmentError('source evidence mismatches supplied diff')
 
 
 class MappingEvidenceError(AssessmentError):
@@ -120,7 +189,7 @@ class MappingPlanner:
                     has_symbol = (method_name(method) == symbol and source.first(method) <= start
                                   and end <= source.last(method) and not any(
                                       other != method and source.first(other) <= end and start <= source.last(other)
-                                      for other in source.methods))
+                                      for other in methods))
             if not has_symbol:
                 raise AssessmentError(f'named function is not present in the mapped region: {target["symbol"]}')
         if not any(e['origin'] == 'target' and e['path'] == target['path']
@@ -133,19 +202,7 @@ class MappingPlanner:
             if evidence['path'] not in {t['path'] for t in item['targets']}:
                 raise AssessmentError('target evidence must be included in the mapping')
         else:
-            side = 'before' if evidence['origin'] == 'patch_before' else 'after'
-            source_path = unit['old_path'] if side == 'before' else unit['new_path']
-            if source_path != evidence['path']:
-                raise AssessmentError('source excerpt path is not this unit diff side')
-            start, end = evidence['line_start'], evidence['line_end']
-            if start < 1 or end < start or end - start > len(unit[side]):
-                raise AssessmentError('invalid diff evidence range')
-            try:
-                excerpt = '\n'.join(unit[side][n] for n in range(start, end + 1))
-            except KeyError as exc:
-                raise AssessmentError('source evidence refers to lines outside the supplied diff') from exc
-            if excerpt.strip() != evidence['excerpt'].strip():
-                raise AssessmentError('source evidence mismatches supplied diff')
+            _ground_diff_excerpt(unit, self.units, evidence)
 
     def _check_all_evidence(self, raw, expected, *, excluded_unit_evidence=(), normalize_target=None):
         cache, java_sources, errors = {}, {}, []

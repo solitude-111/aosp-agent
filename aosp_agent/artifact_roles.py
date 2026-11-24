@@ -133,6 +133,9 @@ def donor_test_definition(path, text):
             if kind:
                 kinds.add(kind)
         if not kinds:
+            is_private = bool(modifiers and any(c.type == 'private' or txt(c) == 'private' for c in modifiers.children))
+            if is_private:
+                continue
             return False
         test_count += 'test' in kinds
     return bool(test_count)

@@ -245,7 +245,7 @@ def _member_evidence(before, after, blocks, region):
 
 
 def _cpp_equivalent_evidence(agent, path, hunks, region):
-    """Anchor a C++ substitute to semantic changes in one pinned declaration."""
+    """Anchor a C/C++ substitute to semantic changes in one pinned declaration or region."""
     from .activation_binding import declarator_name, parse_source
 
     baseline = agent._artifact_baseline_text(path)
@@ -260,7 +260,7 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     name = region['symbol'].split('(', 1)[0].rsplit('::', 1)[-1].strip()
     field_mapping = region.get('relationship') == 'data_or_configuration'
     test_mapping = region.get('relationship') == 'test'
-    prototype = not field_mapping and Path(path).suffix in ('.h', '.hpp')
+    is_header = Path(path).suffix in ('.h', '.hh', '.hpp', '.hxx')
 
     def matches(declaration):
         declared = declarator_name(declaration)
@@ -271,6 +271,15 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
             return (parameters is not None and len(parameters.named_children) == 2
                     and txt(parameters.named_children[1]) == name)
         return False
+
+    def any_callable_or_proto(tree):
+        for node in walk(tree.root_node):
+            if node.has_error:
+                continue
+            if node.type in ('function_definition', 'declaration'):
+                declaration = node.child_by_field_name('declarator')
+                if declaration is not None and (node.type == 'function_definition' or declaration.type == 'function_declarator'):
+                    yield node
 
     def declarations(tree):
         for node in walk(tree.root_node):
@@ -283,9 +292,10 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
                     continue
                 if node.type in ('struct_specifier', 'class_specifier') and node.child_by_field_name('body'):
                     yield node
-            elif node.type == ('declaration' if prototype else 'function_definition'):
+            elif node.type in ('function_definition', 'declaration'):
                 declaration = node.child_by_field_name('declarator')
-                if (declaration is not None and (not prototype or declaration.type == 'function_declarator')
+                if (declaration is not None
+                        and (node.type == 'function_definition' or declaration.type == 'function_declarator')
                         and matches(declaration)):
                     yield node
 
@@ -296,11 +306,42 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     old = []
     for node in before_declarations:
         first = bisect_right(old_lines, node.start_byte)
-        last = bisect_right(old_lines, node.end_byte - 1)
-        if first <= start <= end <= last or (prototype or test_mapping) and first <= end and start <= last:
+        last = bisect_right(old_lines, max(0, node.end_byte - 1))
+        is_proto = node.type == 'declaration'
+        if first <= start <= end <= last or (is_proto or is_header or test_mapping) and first <= end and start <= last:
             old.append(node)
+    if len(old) > 1:
+        defs_only = [node for node in old if node.type == 'function_definition']
+        if len(defs_only) == 1:
+            old = defs_only
+    region_rows = [row for hunk in hunks for first, last, rows in change_blocks(hunk['patch'])
+                   if start - 1 <= first and last <= end + 1 for row in rows]
     if len(old) != 1:
+        if len(old) == 0 and is_header and not field_mapping and region_rows:
+            non_comment_added = sorted({
+                row['new_line'] for row in region_rows
+                if row['marker'] == '+' and row.get('new_line') is not None
+                and re.sub(r'/\*.*?\*/|//.*', '', row['text']).strip()
+            })
+            if non_comment_added:
+                impact = agent.record['assessment']
+                b_lines = baseline.splitlines()
+                e_lines = edited.splitlines()
+                c_first = max(1, min(non_comment_added) - 2)
+                c_last = min(len(e_lines), max(non_comment_added) + 2)
+                return {
+                    'kind': 'cpp_equivalent_direct_edit',
+                    'added_executable_lines': non_comment_added,
+                    'changed_field_lines': [],
+                    'changed_signature_lines': [],
+                    'removed_baseline_lines': [],
+                    'baseline': {'first_line': start, 'excerpt': '\n'.join(b_lines[start - 1:end])},
+                    'candidate': {'first_line': c_first, 'excerpt': '\n'.join(e_lines[c_first - 1:c_last])},
+                    'target_fault': impact['causal_chain']['target_fault_state'],
+                    'target_evidence': [entry for entry in impact['evidence'] if entry['revision'] == 'target'],
+                }, None
         return None, 'C++ equivalent repair needs a uniquely named declaration enclosing the pinned edit region'
+    prototype = not field_mapping and old[0].type == 'declaration'
     signature = compact(old[0].child_by_field_name('declarator'))
     after_declarations = list(declarations(after))
     fixed = [node for node in after_declarations
@@ -309,10 +350,10 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
         fixed = after_declarations
     if len(fixed) != 1:
         return None, 'C++ candidate does not retain a uniquely matching declaration'
-    start = max(start, bisect_right(old_lines, old[0].start_byte))
-    end = min(end, bisect_right(old_lines, old[0].end_byte - 1))
+    decl_start = max(start, bisect_right(old_lines, old[0].start_byte))
+    decl_end = min(end, bisect_right(old_lines, max(0, old[0].end_byte - 1)))
     changed_rows = [row for hunk in hunks for first, last, rows in change_blocks(hunk['patch'])
-                    if start <= first <= last <= end for row in rows]
+                    if decl_start <= first <= last <= decl_end for row in rows]
     added = {row['new_line'] for row in changed_rows if row['marker'] == '+'}
     removed = {row['old_line'] for row in changed_rows if row['marker'] == '-'}
     executable = {'expression_statement', 'return_statement', 'if_statement', 'switch_statement',
@@ -335,30 +376,53 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
         added_lines = sorted(added.intersection({line for node in new_nodes
                              if new_counts[compact(node)] > old_counts[compact(node)]
                              for line in range(bisect_right(new_lines, node.start_byte),
-                                               bisect_right(new_lines, node.end_byte - 1) + 1)}))
+                                               bisect_right(new_lines, max(0, node.end_byte - 1)) + 1)}))
     removed_lines = sorted({
         first for node in old_nodes if old_counts[compact(node)] > new_counts[compact(node)]
         for first in (bisect_right(old_lines, node.start_byte),)
-        if set(range(first, bisect_right(old_lines, node.end_byte - 1) + 1)) <= removed
+        if set(range(first, bisect_right(old_lines, max(0, node.end_byte - 1)) + 1)) <= removed
     })
     signature_lines = []
     if not field_mapping and signature != compact(fixed[0].child_by_field_name('declarator')):
         old_decl = old[0].child_by_field_name('declarator')
         new_decl = fixed[0].child_by_field_name('declarator')
         signature_lines = sorted(added.intersection(range(
-            bisect_right(new_lines, new_decl.start_byte), bisect_right(new_lines, new_decl.end_byte - 1) + 1)))
+            bisect_right(new_lines, new_decl.start_byte), bisect_right(new_lines, max(0, new_decl.end_byte - 1)) + 1)))
         removed_lines = sorted(set(removed_lines) | removed.intersection(range(
-            bisect_right(old_lines, old_decl.start_byte), bisect_right(old_lines, old_decl.end_byte - 1) + 1)))
+            bisect_right(old_lines, old_decl.start_byte), bisect_right(old_lines, max(0, old_decl.end_byte - 1)) + 1)))
+    sibling_excerpt = None
+    if not added_lines and not removed_lines and not signature_lines and not field_mapping and region_rows:
+        region_added = {row['new_line'] for row in region_rows if row['marker'] == '+' and row.get('new_line') is not None}
+        before_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_callable_or_proto(before)}
+        new_siblings = []
+        for node in any_callable_or_proto(after):
+            d_name = declarator_name(node.child_by_field_name('declarator'))
+            n_first = bisect_right(new_lines, node.start_byte)
+            n_last = bisect_right(new_lines, max(0, node.end_byte - 1))
+            if d_name and d_name not in before_names and any(n_first <= ln <= n_last for ln in region_added):
+                new_siblings.append((node, n_first, n_last))
+        if new_siblings:
+            sib_lines = sorted(region_added.intersection({
+                ln for _, n_first, n_last in new_siblings for ln in range(n_first, n_last + 1)
+            }))
+            if all(node.type == 'declaration' for node, _, _ in new_siblings):
+                signature_lines = sib_lines
+            else:
+                added_lines = sib_lines
+            e_lines = edited.splitlines()
+            s_first = min(bisect_right(new_lines, fixed[0].start_byte), *(nf for _, nf, _ in new_siblings))
+            s_last = max(bisect_right(new_lines, max(0, fixed[0].end_byte - 1)), *(nl for _, _, nl in new_siblings))
+            sibling_excerpt = {'first_line': s_first, 'excerpt': '\n'.join(e_lines[s_first - 1:s_last])}
     if not added_lines and not removed_lines and not signature_lines:
         return None, 'C++ equivalent repair needs a changed statement or field, or a signature change, in its mapped declaration'
     baseline_excerpt = {'first_line': bisect_right(old_lines, old[0].start_byte), 'excerpt': txt(old[0])}
-    candidate_excerpt = {'first_line': bisect_right(new_lines, fixed[0].start_byte), 'excerpt': txt(fixed[0])}
+    candidate_excerpt = sibling_excerpt or {'first_line': bisect_right(new_lines, fixed[0].start_byte), 'excerpt': txt(fixed[0])}
     if (field_mapping or test_mapping) and added_lines:
         # The parser proves the named declaration. Keep the mapped neighborhood
         # and send the complete scoped change hunks alongside it.
         first = max(candidate_excerpt['first_line'], added_lines[0] - 2)
-        last = min(bisect_right(new_lines, fixed[0].end_byte - 1), added_lines[-1] + 2)
-        baseline_excerpt = {'first_line': start, 'excerpt': '\n'.join(baseline.splitlines()[start - 1:end])}
+        last = min(bisect_right(new_lines, max(0, fixed[0].end_byte - 1)), added_lines[-1] + 2)
+        baseline_excerpt = {'first_line': decl_start, 'excerpt': '\n'.join(baseline.splitlines()[decl_start - 1:decl_end])}
         candidate_excerpt = {'first_line': first, 'excerpt': '\n'.join(edited.splitlines()[first - 1:last])}
     impact = agent.record['assessment']
     return {'kind': 'cpp_equivalent_direct_edit', 'added_executable_lines': added_lines if not field_mapping else [],
@@ -422,7 +486,7 @@ def collect_regions(agent, claims, candidate_patch):
             candidate_hunks = [h for h in hunks if h['path'] == path]
             tracked = getattr(agent, 'record', {})
             cpp_equivalent = (
-                Path(path).suffix in ('.h', '.hpp', '.cc', '.cpp', '.cxx')
+                Path(path).suffix in ('.c', '.h', '.hh', '.hpp', '.hxx', '.cc', '.cpp', '.cxx')
                 and region['relationship'] in ('same_function', 'renamed', 'moved', 'caller', 'dependency',
                                                'data_or_configuration', 'test')
                 and claim['id'] in tracked.get('required_affected_units', ())
@@ -587,10 +651,9 @@ def _review(agent, requests, candidate_patch, contract=()):
     if (contract or cpp_regions) and scope is not None:
         from dataclasses import replace
         scope = replace(scope, tool_readable=(), tool_context=None, tool_repositories={})
-    review_timeout = 480 if contract else min(480, 180 + 60 * max(0, cpp_regions - 1))
     try:
         with factory(events_path=agent.run_dir / 'sdk-mapped-coverage.jsonl', model=agent.model,
-                     model_provider=agent.model_provider, turn_timeout=min(review_timeout, agent.turn_timeout),
+                     model_provider=agent.model_provider, turn_timeout=agent.turn_timeout,
                      env=OFFLINE_GIT_ENV, read_scope=scope) as runtime:
             runtime.start(agent.worktree, 'Independently review candidate coverage. Strictly read only.')
             result = runtime.run('''Review every region in the controller evidence below. Use only the supplied snippets.

@@ -65,7 +65,7 @@ class DiscoveryDeferred(RuntimeError):
 
 
 class ReadBudget:
-    def __init__(self, seconds=900, operations=2000, output_bytes=64 * 1024 * 1024, *, ledger=None,
+    def __init__(self, seconds=14400, operations=1_000_000, output_bytes=64 * 1024 * 1024 * 1024, *, ledger=None,
                  tracks_investigation=True):
         if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds)
                 or seconds <= 0 or isinstance(operations, bool) or not isinstance(operations, int) or operations < 1):
@@ -119,8 +119,10 @@ class ReadBudget:
 
     def discovery_remaining(self):
         with self._lock:
-            left = self.remaining() - self.seconds / 2
-            if self.operations - self.used <= self.operations // 2:
+            op_reserve = self.operations // 2 if self.operations <= 4000 else min(512, self.operations // 2)
+            time_reserve = self.seconds / 2 if self.seconds <= 3600 else 300
+            left = self.remaining() - time_reserve
+            if self.operations - self.used <= op_reserve:
                 raise DiscoveryDeferred('DISCOVERY_OPERATION_RESERVE')
             if left <= 0:
                 raise DiscoveryDeferred('DISCOVERY_TIME_RESERVE')

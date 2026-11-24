@@ -32,10 +32,10 @@ _AUDIT_PHASES = {'engine.audit_diff', 'diff._originals_unchanged', 'diff._audit'
                  'build_environment._source_snapshot'}
 VERSION = 1
 DEFAULT_LIMITS = {
-    'candidate_turns': 6, 'model_calls': 48, 'investigation_rounds': 3,
-    'tool_operations': 2000, 'report_corrections': 6,
-    'io_bytes': 64 * 1024 * 1024, 'execution_seconds': 7200,
-    'investigation_seconds': 900,
+    'candidate_turns': 6, 'model_calls': 512, 'investigation_rounds': 3,
+    'tool_operations': 1_000_000, 'report_corrections': 128,
+    'io_bytes': 64 * 1024 * 1024 * 1024, 'execution_seconds': 14400,
+    'investigation_seconds': 14400,
 }
 
 

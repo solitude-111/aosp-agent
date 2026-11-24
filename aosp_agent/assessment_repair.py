@@ -98,8 +98,12 @@ def _require_citations_for_cleared_behavior(raw, candidate):
     if (isinstance(previous_chain, dict) and previous_chain.get('external_behavior_assumptions')
             and isinstance(chain, dict) and not chain.get('external_behavior_assumptions')
             and not _linked_causal_citations(impact, chain) - _linked_causal_citations(prior, previous_chain)):
-        raise AssessmentError('clearing behavior assumptions while retaining AFFECTED requires '
-                              'a new or corrected citation linked to the causal chain, or report UNKNOWN')
+        error = AssessmentError('clearing behavior assumptions while retaining AFFECTED requires '
+                                'a new or corrected citation linked to causal_chain '
+                                '(donor_fault_evidence, donor_fix_evidence, target_fault_evidence, or target_harm_evidence), '
+                                'or report UNKNOWN')
+        error.diagnostic = {'category': 'EVIDENCE_UNGROUNDED', 'path': '/causal_chain', 'message': str(error)}
+        raise error
 
 
 def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
@@ -131,7 +135,6 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
         try:
             def invalid_constant(value):
                 raise ValueError('non-JSON constant ' + value)
-            value = json.loads(change['value_json'], parse_constant=invalid_constant)
             parent = candidate
             for part in parts[:-1]:
                 if isinstance(parent, list):
@@ -141,14 +144,26 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
                 else:
                     parent = parent[part]
             key = parts[-1]
+            existing_value = None
             if isinstance(parent, list):
                 if not re.fullmatch(r'0|[1-9][0-9]*', key):
                     raise ValueError('invalid array index')
-                parent[int(key)] = value
+                existing_value = parent[int(key)]
             elif isinstance(parent, dict) and (key in parent or len(parts) == 1):
-                parent[key] = value
+                existing_value = parent.get(key)
             else:
                 raise ValueError('replacement path does not exist')
+            try:
+                value = json.loads(change['value_json'], parse_constant=invalid_constant)
+            except json.JSONDecodeError:
+                if isinstance(existing_value, str):
+                    value = change['value_json']
+                else:
+                    raise
+            if isinstance(parent, list):
+                parent[int(key)] = value
+            else:
+                parent[key] = value
         except (KeyError, IndexError, TypeError, ValueError) as exc:
             raise AssessmentError(f'invalid assessment correction at {path}: {exc}') from exc
     for move in repair.get('moves', []):

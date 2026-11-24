@@ -109,10 +109,15 @@ def run_lease(run_dir, inherited=None):
         yield inherited
         return
     with path.open('a+') as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise LeaseBusy('run is already active; refusing concurrent execution') from exc
+        for attempt in range(3):
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if attempt == 2:
+                    raise LeaseBusy('run is already active; refusing concurrent execution') from exc
+                import time
+                time.sleep(0.01)
         stream.seek(0); stream.truncate(); stream.write(str(os.getpid())); stream.flush()
         try:
             yield Lease(path, stream, os.getpid())
@@ -120,11 +125,24 @@ def run_lease(run_dir, inherited=None):
             fcntl.flock(stream, fcntl.LOCK_UN)
 
 
+def _host_uid() -> int:
+    uid = os.getuid()
+    try:
+        for line in Path('/proc/self/uid_map').read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 3:
+                inside, outside, length = int(parts[0]), int(parts[1]), int(parts[2])
+                if inside <= uid < inside + length:
+                    return outside + (uid - inside)
+    except (OSError, ValueError):
+        pass
+    return uid
+
+
 @contextmanager
 def _registry_guard():
-    # One local registry per OS user, independent of task/run/cache directories.
-    # Resolve source paths before comparing, including parent/child roots.
-    directory = Path('/tmp') / f'aosp-agent-source-leases-{os.getuid()}'
+    # One local registry per host OS user, shared across unshare --map-root-user and host CLI.
+    directory = Path('/tmp') / f'aosp-agent-source-leases-{_host_uid()}'
     directory.mkdir(mode=0o700, exist_ok=True)
     if directory.is_symlink() or directory.stat().st_uid != os.getuid():
         raise LeaseBusy('unsafe source lease registry')
@@ -138,7 +156,10 @@ def _live_root(path):
         try:
             fcntl.flock(existing, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return Path(json.load(existing)['root'])
+            try:
+                return Path(json.load(existing)['root'])
+            except (ValueError, KeyError, TypeError):
+                return Path('/')
         path.unlink()  # Stale entries are removed only while holding registry.lock.
         return None
 
@@ -206,7 +227,7 @@ def process_state(run_dir):
         return 'NO_LEASE_RECORD'
     with path.open('r') as stream:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return 'ACTIVE_LEASE'
         else:

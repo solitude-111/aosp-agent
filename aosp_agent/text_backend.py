@@ -90,7 +90,11 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                 child._write_record()
                 if status in ('VALIDATED', 'PATCH_UNVERIFIED'):
                     return
-                feedback = {'coverage_error': error, 'verification': verification, 'previous_feedback': feedback}
+                prior_history = list(feedback.get('history', [])) if isinstance(feedback, dict) else []
+                prior_history.append({'attempt': attempt, 'coverage_error': error,
+                                      'verification_status': verification.get('status')})
+                feedback = {'coverage_error': error, 'verification': verification,
+                            'history': prior_history[-5:]}
     except Exception as exc:
         # Source/plan/scope violations remain fatal. Ordinary runtime exhaustion
         # is local and must not prevent later independent repositories running.

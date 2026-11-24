@@ -380,7 +380,7 @@ class Locator:
         self.identifier_truncated = set()
         self.partial_candidates = []
 
-    def admit_candidate(self, repo, path, unit, *, identifier_only=False):
+    def admit_candidate(self, repo, path, unit, *, identifier_only=False, stage_tag='default'):
         key = (repo.key, unit['id'])
         seen = self.examined.setdefault(key, set())
         if path in seen:
@@ -393,24 +393,25 @@ class Locator:
             return False
         if identifier_only:
             limit = 2 * self.candidate_limit
-            if self.identifier_examined[key] >= limit:
+            stage_key = (*key, stage_tag)
+            if self.identifier_examined[stage_key] >= limit:
                 if key not in self.identifier_truncated:
                     self.identifier_truncated.add(key)
                     self.issues.append({'unit': unit['id'], 'repository': repo.key,
                                         'stage': 'identifier_candidate_scan', 'status': 'TRUNCATED',
-                                        'scanned': self.identifier_examined[key], 'limit': limit})
+                                        'scanned': self.identifier_examined[stage_key], 'limit': limit})
                 return False
-            self.identifier_examined[key] += 1
+            self.identifier_examined[stage_key] += 1
         seen.add(path)
         return True
 
-    def shortlist(self, repo, ranked, reasons, unit):
+    def shortlist(self, repo, ranked, reasons, unit, *, stage_tag='default'):
         from .retrieval import LazyTree
         lazy = isinstance(repo.files, LazyTree)
         paths = []
         for path in ranked[:self.scan_limit]:
             identifier_only = lazy and all(reason.startswith('identifier:') for reason in reasons[path])
-            if self.admit_candidate(repo, path, unit, identifier_only=identifier_only):
+            if self.admit_candidate(repo, path, unit, identifier_only=identifier_only, stage_tag=stage_tag):
                 paths.append(path)
         if lazy:
             try:
@@ -531,9 +532,15 @@ class Locator:
                         score_hint(path, score, reason)
                 add_identifier = score_hint if lazy else add
                 direct = paths | normalized_paths
-                direct |= {p[len(repo.key) + 1:] for p in direct if p.startswith(repo.key + '/')}
+                stripped_direct = {p[len(repo.key) + 1:] for p in direct
+                                   if p.startswith(repo.key + '/') and repo.files.get(p) not in ('100644', '100755')}
+                stripped_exact = {p[len(repo.key) + 1:] for p in paths if p.startswith(repo.key + '/')}
+                direct |= stripped_direct
+                if lazy:
+                    repo.files.prefetch(direct)
                 for path in sorted(direct):
-                    add(path, 8 if path in paths else 7, 'exact_path' if path in paths else 'version_normalized_path')
+                    is_exact = path in paths or path in stripped_exact
+                    add(path, 8 if is_exact else 7, 'exact_path' if is_exact else 'version_normalized_path')
                 anchors = self.anchored_candidates(repo, scores, reasons, parts, unit)
                 stage, scopes = 'DIRECT_FILES', sorted(scores)
                 def path_hints(entries):
@@ -588,7 +595,7 @@ class Locator:
                 if len(ranked) > self.scan_limit:
                     self.issues.append({'unit': unit['id'], 'repository': repo.key, 'stage': 'candidate_scan',
                                         'status': 'TRUNCATED', 'total': len(ranked), 'scanned': self.scan_limit})
-                for path in self.shortlist(repo, ranked, reasons, unit):
+                for path in self.shortlist(repo, ranked, reasons, unit, stage_tag='final'):
                     try:
                         content = self.read(repo, path)
                         cache_key = (repo.key, path)
@@ -651,6 +658,7 @@ class Locator:
         from .retrieval import DiscoveryDeferred
         result, seen = [], set()
         by_key = {r.key: r for r in self.repos}
+        shallow_by_key = {}
         for unit in report['units']:
             for c in unit['candidates'][:2]:
                 key = (c['repository'], c['path'])
@@ -661,9 +669,10 @@ class Locator:
                 try:
                     res = local_git(repo.root, 'log', '--no-ext-diff', '--no-textconv', '--follow', '-n', '12',
                                     '--format=%H %s', '--name-status', repo.head, '--', key[1], timeout=10)
-                    shallow = local_git(repo.root, 'rev-parse', '--is-shallow-repository').stdout.strip()
+                    if key[0] not in shallow_by_key:
+                        shallow_by_key[key[0]] = local_git(repo.root, 'rev-parse', '--is-shallow-repository').stdout.strip() == 'true'
                     result.append({'repository': key[0], 'path': key[1], 'status': 'LOCAL_TARGET_HISTORY',
-                                   'shallow': shallow == 'true', 'output': res.stdout[:6000],
+                                   'shallow': shallow_by_key[key[0]], 'output': res.stdout[:6000],
                                    'truncated': len(res.stdout) > 6000, 'limit': 12})
                 except subprocess.SubprocessError as exc:
                     result.append({'repository': key[0], 'path': key[1], 'status': 'UNAVAILABLE', 'error': str(exc)[-800:]})

@@ -100,7 +100,7 @@ def find_most_similar_block(pattern: list[str], main: list[str],
                 if abs(j - i) < abs(offset):
                     offset = j - i
         if offset_flag:
-            best_start_index += int(offset)
+            best_start_index = max(1, min(len(main) - p_len + 1, best_start_index + int(offset)))
             break
     return best_start_index, int(min_distance)
 
@@ -183,7 +183,9 @@ def repair_hunk(hunk: dict[str, Any], target_lines: list[str]) -> tuple[str, lis
     new_count = sum(1 for line in repaired_body
                     if line.rstrip("\r\n") != NO_NEWLINE and not line.startswith("-"))
     declared_old, declared_new = match.group(2), match.group(4)
-    if str(old_count) != declared_old or str(new_count) != declared_new:
+    effective_old = int(declared_old) if declared_old is not None else 1
+    effective_new = int(declared_new) if declared_new is not None else 1
+    if old_count != effective_old or new_count != effective_new:
         repairs.append({"what": "line_numbers",
                         "detail": f"header counts corrected: -{old_start},{declared_old} "
                                   f"+{new_start},{declared_new} -> -{old_start},{old_count} "

@@ -18,18 +18,11 @@
     "turn_timeout": 900,
     "max_projects": 12,
     "max_rounds": 3,
-    "investigation_seconds": 900,
-    "max_git_operations": 2000,
-    "max_model_turns": 48,
-    "max_read_bytes": 67108864,
     "max_output_bytes": 268435456,
-    "case_timeout": 7200,
+    "case_timeout": 14400,
     "candidate_attempts": 6,
     "location_attempts": 3,
-    "impact_attempts": 3,
-    "report_corrections": 6,
-    "max_stage_extensions": 1,
-    "extension_seconds": 300
+    "impact_attempts": 3
   },
   "preparation": {
     "allow_fetch": true,
@@ -37,7 +30,7 @@
     "fetch_timeout": 180,
     "max_fetches": 128,
     "max_ref_queries": 4096,
-    "max_fetch_file_bytes": 536870912,
+    "max_fetch_file_bytes": 4294967296,
     "max_cache_bytes": 34359738368,
     "min_free_bytes": 2147483648,
     "max_seconds": 3600

@@ -27,7 +27,12 @@ def audit_row(row, donor_root):
             result['detail'] = 'source commit and parent must both be Git object IDs'
             return result
         root = Path(donor_root).resolve()
-        repo = root / (donor.replace('/', '-') + '.git')
+        slug = donor.removeprefix('platform/').replace('/', '-') + '.git'
+        repo = root / slug
+        if not repo.is_dir():
+            alt = root / (donor.replace('/', '-') + '.git')
+            if alt.is_dir():
+                repo = alt
         if not repo.resolve().is_relative_to(root):
             result['detail'] = 'donor repository resolves outside donor root'
             return result

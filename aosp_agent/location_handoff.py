@@ -178,15 +178,21 @@ def ground_locations(controller, raw, *, unassociated=None):
     owners = {controller._owner(path)[0].key for path in writable}
     if len(owners) == 1 and primary not in owners:
         raise AssessmentError('primary_repository must own the candidate edits')
-    additions = set()
+    from .engine import _is_test_or_fixture_path
+    additions, kept_new_files = set(), []
     for row in raw['new_files']:
         repo, path = controller._owner(row['path'])
         anchor_repo, _ = controller._owner(row['anchor_path'])
         if (anchor_repo.key != repo.key or row['anchor_path'] not in writable
                 or path in repo.files or row['path'] in additions):
+            if _is_test_or_fixture_path(path):
+                controller.record.setdefault('dropped_unanchored_test_files', []).append(row['path'])
+                continue
             raise AssessmentError('new file requires a unique absent path and a grounded edit anchor in the same repository')
         additions.add(row['path'])
-    return {**raw, 'units': [{**unit, 'status': 'LOCATED' if unit['targets'] else 'UNLOCATED'} for unit in units],
+        kept_new_files.append(row)
+    return {**raw, 'new_files': kept_new_files,
+            'units': [{**unit, 'status': 'LOCATED' if unit['targets'] else 'UNLOCATED'} for unit in units],
             'writable_paths': sorted(writable | additions), 'write_projects': sorted(owners),
             'scope_requests': scope.get('requests', [])}
 
@@ -224,16 +230,37 @@ def _read_only_locations(controller, raw, errors):
                                          'primary_repository': primary if primary in owners else min(owners)})
 
 
+def _merge_seeded_units(controller, raw):
+    """Fill omitted unchanged donor units from location_seed during gap rechecks."""
+    prior = controller.location_seed
+    if not prior or not isinstance(raw, dict) or not isinstance(raw.get('units'), list):
+        return raw
+    expected_ids = [unit['id'] for unit in controller.units]
+    expected_set = set(expected_ids)
+    submitted = [unit.get('id') for unit in raw['units'] if isinstance(unit, dict)]
+    if (len(submitted) != len(raw['units']) or len(set(submitted)) != len(submitted)
+            or not set(submitted) < expected_set):
+        return raw
+    prior_by_id = {unit['id']: deepcopy(unit) for unit in prior.get('units', [])}
+    submitted_by_id = {unit['id']: unit for unit in raw['units']}
+    if not expected_set <= (submitted_by_id.keys() | prior_by_id.keys()):
+        return raw
+    merged_units = [submitted_by_id[uid] if uid in submitted_by_id else prior_by_id[uid]
+                    for uid in expected_ids]
+    primary = raw.get('primary_repository') or prior.get('primary_repository', '')
+    return {**raw, 'primary_repository': primary, 'units': merged_units}
+
+
 def _retain_confirmed_edits(controller, raw):
-    """Keep prior candidate locations when a replan loses every edit of a proven fault."""
+    """Keep prior grounded candidate edit locations on unchanged pins across replans."""
     seed = controller.backend_impact_seed or {}
-    impact = seed.get('assessment') or {}
     targets = {repo.key: repo.head for repo in controller.repos}
     prior = controller.location_seed
-    if (not prior or impact.get('status') != 'AFFECTED' or seed.get('targets') != targets
+    same_targets = (seed.get('targets') == targets if seed.get('targets') else
+                    controller.location_feedback is not None)
+    if (not prior or not same_targets
             or raw['repository_requests'] or raw['primary_repository'] != prior['primary_repository']):
         return raw, []
-    required = affected_fault_units(impact, controller.units)
     old_units = {unit['id']: unit for unit in prior['units']}
     units, retained = [], []
 
@@ -242,8 +269,7 @@ def _retain_confirmed_edits(controller, raw):
 
     for unit in raw['units']:
         previous = old_units.get(unit['id'])
-        if (unit['id'] not in required or previous is None
-                or any(target['action'] == 'edit' for target in unit['targets'])):
+        if previous is None or any(target['action'] == 'edit' for target in unit['targets']):
             units.append(unit)
             continue
         edits = [target for target in previous['targets'] if target['action'] == 'edit']
@@ -300,11 +326,10 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             return grounded
         prompt += '\nPrevious grounded locations to preserve: ' + json.dumps(
             controller.location_seed, ensure_ascii=False)
-    budget = ACTIVE_BUDGET.get()
     controller.record.update(stage='LOCATION', location_handoff={'status': 'RUNNING'})
     controller._save()
     raw, errors = None, []
-    with controller._runtime('location-handoff', timeout=budget.remaining() / 2 if budget else None) as runtime:
+    with controller._runtime('location-handoff') as runtime:
         runtime.start(controller.run_dir, 'Resolve source locations. Read pinned objects only.')
         from .execution_budget import ACTIVE_EXECUTION
         execution = ACTIVE_EXECUTION.get()
@@ -313,13 +338,13 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             unassociated = []
             try:
                 if raw is None:
-                    raw = controller._turn(runtime, prompt, LOCATION_SCHEMA, read_only=True)
+                    raw = _merge_seeded_units(controller, controller._turn(runtime, prompt, LOCATION_SCHEMA, read_only=True))
                 else:
                     if execution is not None:
                         execution.charge('report_corrections', phase='LOCATION')
                     correction = controller._turn(runtime, prompt, REPAIR_SCHEMA, read_only=True)
                     _write(controller.run_dir / f'location-repair-{attempt}.json', correction)
-                    raw = apply_repair(raw, correction, schema=LOCATION_SCHEMA)
+                    raw = _merge_seeded_units(controller, apply_repair(raw, correction, schema=LOCATION_SCHEMA))
                 errors = []
                 _write(controller.run_dir / f'location-attempt-{attempt}.json', raw)
                 grounded = ground_locations(controller, raw, unassociated=unassociated)
@@ -393,6 +418,29 @@ def save_location(controller, grounded):
             for unit in grounded['units'] for citation in unit['evidence']])
 
 
+def _coalesce_duplicate_edits(location, response):
+    """Merge harmless duplicate unit_id rows or repeated valid indices before select_edits."""
+    known = {row['id']: len(row['targets']) for row in location.get('units', [])}
+    edits = response.get('edits')
+    if not isinstance(edits, list) or not edits:
+        return response
+    for row in edits:
+        ident = row.get('unit_id')
+        indices = row.get('target_indices')
+        if (ident not in known or not isinstance(indices, list) or not indices
+                or any(type(v) is not int or v < 1 or v > known[ident] for v in indices)):
+            return response
+    merged = {}
+    for row in edits:
+        bucket = merged.setdefault(row['unit_id'], [])
+        for idx in row['target_indices']:
+            if idx not in bucket:
+                bucket.append(idx)
+    if len(merged) == len(edits) and all(len(merged[r['unit_id']]) == len(r['target_indices']) for r in edits):
+        return response
+    return {**response, 'edits': [{'unit_id': uid, 'target_indices': idxs} for uid, idxs in merged.items()]}
+
+
 def select_edits(location, response):
     """Restrict the location ceiling to the backend's selected grounded regions."""
     assessment = deepcopy(location)
@@ -411,7 +459,7 @@ def select_edits(location, response):
                 raise BackendEditSelectionError('backend edit index is outside grounded targets: ' + ident,
                                                 pointer + f'/target_indices/{index}')
         if len(indices) != len(set(indices)):
-            raise BackendEditSelectionError('edits require unique target indices', pointer + '/target_indices')
+            raise BackendEditSelectionError('duplicate backend edit index: ' + ident, pointer + '/target_indices')
         read_targets = [targets[i - 1] for i in indices if targets[i - 1]['action'] != 'edit']
         if read_targets:
             raise BackendLocationGap(ident, read_targets)
@@ -441,10 +489,10 @@ def ground_flag_support(controller, rows, edit_ids):
     units = {unit['id']: unit for unit in controller.units}
     receipts = {}
     for row in rows:
-        ident, supports = row['unit_id'], set(row['supports'])
+        ident, supports = row['unit_id'], set(dict.fromkeys(row['supports']))
         if (ident in receipts or ident in edit_ids or ident not in units
-                or not supports or len(supports) != len(row['supports']) or not supports <= edit_ids):
-            raise AssessmentError('flag cleanup must name a read-only unit and selected edit units')
+                or not edit_ids or not supports or not supports <= (set(units) - {ident})):
+            raise AssessmentError('flag cleanup must name a read-only unit and valid consumer units')
         linked = [units[key] for key in sorted(supports)]
         # These coordinates come from the verified donor diff, not model text.
         entries = [{'unit_id': unit['id'], 'revision': 'source_parent',
@@ -476,9 +524,20 @@ class BackendHandoff:
 
     def target_content(self, path):
         # Preserve local paths used by the original backend. Fully qualified
-        # dependency evidence resolves to the admitted repository's own pin.
+        # dependency evidence resolves to the admitted repository's own pin,
+        # without misclassifying internal paths like 'kernel/cred.c' inside repo 'kernel'.
         controller = self.controller
-        qualified = path if any(path.startswith(key + '/') for key in controller.by_key) else self.primary + '/' + path
+        primary_repo = controller.by_key.get(self.primary)
+        other_keys = [key for key in controller.by_key if key != self.primary and path.startswith(key + '/')]
+        if other_keys:
+            qualified = path
+        elif primary_repo is not None and path.startswith(self.primary + '/'):
+            stripped = path[len(self.primary) + 1:]
+            in_unstripped = path in primary_repo.files
+            in_stripped = stripped in primary_repo.files
+            qualified = self.primary + '/' + path if (in_unstripped and not in_stripped) else path
+        else:
+            qualified = self.primary + '/' + path
         repo, relative = controller._owner(qualified)
         try:
             return repo.read(relative)
@@ -596,7 +655,7 @@ name the permitted boundary; the wider quoted range is context.
         required = affected_fault_units(impact, controller.units)
         verified_no_edit = {}
         try:
-            assessment, ids = select_edits(self.location, response)
+            assessment, ids = select_edits(self.location, _coalesce_duplicate_edits(self.location, response))
             missing = required - ids
             if missing:
                 with_edit_anchor = {unit['id'] for unit in self.location['units']

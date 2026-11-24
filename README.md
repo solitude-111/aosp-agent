@@ -22,7 +22,7 @@ AOSP Backport Agent 是一个数据驱动的 Android 安全补丁回移系统。
 5. 审计每轮修改：HEAD、tracked/untracked 文件、路径 allowlist、符号链接、原始 checkout。
 6. 导出候选补丁，并在新的干净 worktree 中独立重放。
 7. `--verify` 执行控制器固定的验收计划；编译需要显式 `--build-runner` 且构建归属解析完整。冒烟单独通过不升级 `VALIDATED`。
-8. 对最终候选做补丁后影响分析，记录兼容性、性能和测试建议；构建合格且当前候选复核为低风险才返回 `VALIDATED`，复核未完成或中高风险返回 `NEEDS_REVIEW`。
+8. 对最终候选做补丁后影响分析，记录兼容性、性能和测试建议作为辅助审查信息（`review_status`）；当前候选的生产构建及还原凭据通过即返回 `VALIDATED` / `READY_FOR_HANDOFF`，复核结论保留在记录中供人工参考，不再单独将构建通过的候选降级为 `NEEDS_REVIEW`。
 9. 生成 `run.json`、impact/post-fix 报告、候选补丁、最终补丁、验证输出和 SDK 事件留痕。
 
 影响判断不是简单关键词匹配。系统会结合 donor diff、符号预扫、漏洞类别搜索策略和源码证据；当跨版本重构导致符号或关键词变化时，提示词要求模型沿行为等价路径继续定位目标实现。`AFFECTED` 结论必须提供可索引证据组成的因果链，覆盖 donor 父提交故障状态、donor 修复语义、目标等价故障和目标下游危害；仅凭历史注释、结构性相似或未核实的外部 API 假设不能通过。
@@ -39,7 +39,7 @@ AOSP Backport Agent 是一个数据驱动的 Android 安全补丁回移系统。
   全程序或产品运行时可达性；尚不支持的反射、JNI 或动态注册需额外证据适配。
 - 迁移阶段使用 T1–T6 六级策略阶梯，根据 apply、diff audit、验证和编译失败反馈自动重试。
 - 诊断信息包含实际 argv、stdout/stderr、补丁重放结果和结构化失败原因。
-- `VALIDATED` 要求本次候选的生产构建及还原凭据、所有已配置检查通过，以及绑定当前候选的完整低风险复核；不等价于完整设备安全证明。普通检查通过会保留 PASS，但缺少构建证据时总结果仍为 `PATCH_UNVERIFIED`。`build_validation`、`review_status`、`delivery_status` 分别记录构建、复核与交付准备结论。
+- `VALIDATED` 要求本次候选补丁干净重放、生产构建及还原凭据通过且无未决阻塞项；不等价于完整设备安全证明。普通检查通过会保留 PASS，但缺少构建证据时总结果仍为 `PATCH_UNVERIFIED`。`build_validation`、`review_status`、`delivery_status` 分别记录构建、辅助复核与交付准备结论。
 
 ### 其他工作流
 
@@ -196,7 +196,7 @@ SHA 占位符需替换成真实 Git 对象 ID。提交与父提交按位置配�
 
 Android donor 默认使用 `<donor-root>/<去掉 platform/ 后斜杠换成连字符>.git`；可用 `--donor-map /path/to/map.json` 显式映射来源 URL 到本地 Git 仓库，其他域名必须显式映射。只读取本地对象，不自动下载。单来源保留既有 run 因果核验后端；多来源保留每步独立身份和依赖边，经完整映射与文本迁移执行，不丢弃后续提交。批次串行执行，重复行也独立留档，失败行不吞掉后续行。`batch-status.json` 中 COMPLETED 只表示所有行已终态，不代表所有行通过；查看 counts 和逐行 run.json。
 
-调查默认总预算为 900 秒、2000 次控制器 Git / 工具操作、48 次模型调用、最多 12 个项目和 3 轮映射。分别用 `--investigation-seconds`、`--max-git-operations`、`--max-model-turns`、`--max-projects`、`--max-rounds` 调整。SDK 内部格式纠正也计入调用预算；生产模型通过控制器工具访问源码，不提供原生 shell。工具请求及其 Git 子查询分别计数，共用调查截止时间；编译验证使用独立的超时和清理流程。固定提交对象缓存可通过 `--cache-root` 指定，验证 PASS 不缓存。
+默认通过显式轮次与尝试次数约束任务规模（最多 3 轮映射、最多 12 个项目、定位 3 次、影响判断 3 次、候选修改 6 次），配合单回合超时 `turn_timeout=900s`、整案安全兜底 `case_timeout=14400s` 与输出磁盘上限 `--max-output-bytes`；默认不再用任意的 Git 次数、调查秒数或读取字节数提前截断正常调查（需要严格压测时仍可用 `--investigation-seconds`、`--max-git-operations`、`--max-model-turns`、`--max-read-bytes` 显式开启）。生产模型通过控制器工具访问源码，不提供原生 shell。固定提交对象缓存可通过 `--cache-root` 指定，验证 PASS 不缓存。
 
 所选仓库内部也按阶段定位：先读取直接路径及版本目录归一化候选；缺少完整 diff 侧文本线索时，再查询邻近目录，最后才扩大到仓库文件名或标识符搜索。同名但内容无关的文件会继续触发扩展。各阶段共享每来源单元、每仓库的候选文件读取上限。`location.json` 记录检索范围和 `DEFERRED`，表示尚未搜索；文本匹配不证明语义相同、依赖齐全或漏洞不存在。模型仍须查明调用方、其他实现和跨仓依赖，排除结论继续接受独立复核。
 

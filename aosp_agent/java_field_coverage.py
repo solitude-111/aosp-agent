@@ -22,6 +22,17 @@ def _member_fields(body, name, field_type):
                     for node in decl.named_children if node.type == 'variable_declarator')]
 
 
+def _not_shadowed_in_method(node, name):
+    method = owner(node, METHODS)
+    return method is not None and not any(
+        n.type in ('formal_parameter', 'spread_parameter', 'variable_declarator', 'catch_formal_parameter',
+                   'enhanced_for_statement', 'lambda_expression', 'inferred_parameters')
+        and (txt(n.child_by_field_name('name')) == name
+             or (n.type in ('lambda_expression', 'inferred_parameters')
+                 and re.search(r'\b' + re.escape(name) + r'\b', txt(n.child_by_field_name('parameters') or n))))
+        for n in walk(method))
+
+
 def _bound(node, declared, field_type, receiver, same_file):
     body = owner(node, TYPES)
     if body is None:
@@ -30,14 +41,7 @@ def _bound(node, declared, field_type, receiver, same_file):
         return same_file and body == declared
     if not re.fullmatch(r'[A-Za-z_$][\w$]*', receiver) or len(_member_fields(body, receiver, field_type)) != 1:
         return False
-    method = owner(node, METHODS)
-    return method is not None and not any(
-        n.type in ('formal_parameter', 'spread_parameter', 'variable_declarator', 'catch_formal_parameter',
-                   'enhanced_for_statement', 'lambda_expression', 'inferred_parameters')
-        and (txt(n.child_by_field_name('name')) == receiver
-             or (n.type in ('lambda_expression', 'inferred_parameters')
-                 and re.search(r'\b' + re.escape(receiver) + r'\b', txt(n.child_by_field_name('parameters') or n))))
-        for n in walk(method))
+    return _not_shadowed_in_method(node, receiver)
 
 
 def _state_use(node):
@@ -55,6 +59,13 @@ def _state_use(node):
     return None, None
 
 
+def _enclosing_type_decl(body):
+    parent = body.parent
+    if parent is not None and body.type == 'enum_body_declarations':
+        parent = parent.parent
+    return parent
+
+
 def field_evidence(region, parsed, related):
     match = re.fullmatch(r'(?:[\w$]+\.)*([\w$]+)\.([\w$]+)', region['symbol'])
     if not match:
@@ -64,8 +75,8 @@ def field_evidence(region, parsed, related):
     allowed = set().union(*(lines for first, last, lines in blocks
                            if region['line_start'] <= first <= last <= region['line_end']))
     declarations = [(body, decl) for body in walk(declaration_source.tree.root_node)
-                    if body.type in TYPES and body.parent.parent == declaration_source.tree.root_node
-                    and method_name(body.parent) == field_type
+                    if body.type in TYPES and _enclosing_type_decl(body) is not None
+                    and method_name(_enclosing_type_decl(body)) == field_type
                     for decl in _member_fields(body, name, 'boolean')
                     if not any(child.type == 'static' for part in decl.named_children if part.type == 'modifiers'
                                for child in part.children)]
@@ -77,8 +88,6 @@ def field_evidence(region, parsed, related):
     for path, (_, candidate, changes) in related.items():
         if package_name(candidate.tree) != package:
             continue
-        # A different explicitly imported or nested class with this name
-        # makes a simple receiver type ambiguous.
         if path != region['path'] and any(
                 (n.type == 'import_declaration' and re.search(r'\.' + re.escape(field_type) + r'\s*;', txt(n)))
                 or (n.type in ('class_declaration', 'interface_declaration', 'record_declaration', 'enum_declaration')
@@ -87,16 +96,24 @@ def field_evidence(region, parsed, related):
             continue
         changed = set().union(*(lines for _, _, lines in changes))
         for node in walk(candidate.tree.root_node):
-            if (node.type != 'field_access' or candidate.first(node) not in changed
-                    or txt(node.child_by_field_name('field')) != name):
+            if candidate.first(node) not in changed:
                 continue
-            receiver = txt(node.child_by_field_name('object'))
-            if not _bound(node, body, field_type, receiver, path == region['path']):
+            if node.type == 'field_access' and txt(node.child_by_field_name('field')) == name:
+                receiver = txt(node.child_by_field_name('object'))
+                if not _bound(node, body, field_type, receiver, path == region['path']):
+                    continue
+            elif (node.type == 'identifier' and txt(node) == name and path == region['path']
+                  and node.parent is not None
+                  and not (node.parent.type == 'field_access' and node.parent.child_by_field_name('field') == node)
+                  and not (node.parent.type == 'variable_declarator' and node.parent.child_by_field_name('name') == node)
+                  and owner(node, TYPES) == body and _not_shadowed_in_method(node, name)):
+                receiver = 'this'
+            else:
                 continue
             role, anchor = _state_use(node)
             if role:
                 uses.append({'role': role, 'path': path, 'receiver': receiver,
-                             'receiver_class_line': candidate.first(owner(node, TYPES).parent),
+                             'receiver_class_line': candidate.first(_enclosing_type_decl(owner(node, TYPES))),
                              'evidence': candidate.snippet(anchor),
                              'method': candidate.snippet(owner(node, METHODS))})
     bindings = {}

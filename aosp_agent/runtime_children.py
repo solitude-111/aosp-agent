@@ -25,7 +25,7 @@ def process_identity(pid):
         try:
             # comm may contain spaces and parentheses; starttime is field 22.
             stat = (Path('/proc') / str(pid) / 'stat').read_text()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             return None
         fields = stat.rsplit(')', 1)[1].split()
         boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -147,7 +147,20 @@ def verify_run_children(root):
     """Guard all sessions, including read-only routing/impact/review runtimes."""
     root = Path(root).resolve()
     verified = []
-    for directory in sorted(root.rglob('runtime-children')):
+    found_dirs = []
+    for base, dirs, _ in os.walk(root, followlinks=False):
+        base_path = Path(base)
+        pruned = []
+        for d in sorted(dirs):
+            candidate = base_path / d
+            if d == 'runtime-children':
+                found_dirs.append(candidate)
+                continue
+            if d in ('.git', 'workspace', 'worktree', 'tool-runtime') or d.startswith('replay-'):
+                continue
+            pruned.append(d)
+        dirs[:] = pruned
+    for directory in sorted(found_dirs):
         if directory.is_symlink() or not directory.resolve().is_relative_to(root) or not directory.is_dir():
             raise RecoveryBlocked('runtime child receipt directory is unsafe')
         for path in sorted(directory.glob('*.json')):

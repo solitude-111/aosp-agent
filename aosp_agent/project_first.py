@@ -55,7 +55,7 @@ def checkout_catalog(root, pinned_heads=None):
 
 
 class ModelTurnLimit:
-    def __init__(self, factory=None, limit=48, ledger=None):
+    def __init__(self, factory=None, limit=512, ledger=None):
         self.factory, self.limit, self.used = factory, limit, 0
         self.ledger = ledger
         if ledger is not None:
@@ -113,11 +113,11 @@ class ProjectFirstAgent:
                  model=None, mapping_model=None, model_provider=None, turn_timeout=900,
                  runtime_factory=None, validation=None, joint_validation=None, auto_validation=True,
                  build_runner=None, cache_root=None, max_projects=12, max_rounds=3,
-                 investigation_seconds=900, max_git_operations=2000, max_model_turns=48,
+                 investigation_seconds=14400, max_git_operations=1_000_000, max_model_turns=512,
                  project_hints=None, read_budget=None, max_output_bytes=256 * 1024 * 1024,
-                 resumed_assessment=None, locate_first=False, max_read_bytes=64 * 1024 * 1024,
-                 case_timeout=7200, candidate_attempts=None, location_attempts=None,
-                 impact_attempts=None, report_corrections=6, execution_budget=None,
+                 resumed_assessment=None, locate_first=False, max_read_bytes=64 * 1024 * 1024 * 1024,
+                 case_timeout=14400, candidate_attempts=None, location_attempts=None,
+                 impact_attempts=None, report_corrections=128, execution_budget=None,
                  max_stage_extensions=1, extension_seconds=300, prepared_case=None):
         self.patch = patch if isinstance(patch, bytes) else Path(patch).read_bytes()
         self.units = diff_units(self.patch.decode())

@@ -14,9 +14,9 @@ AGENT_KEYS = {
     'impact_attempts', 'report_corrections', 'auto_validation', 'locate_first',
     'max_stage_extensions', 'extension_seconds',
 }
-PREPARATION_DEFAULTS = {'local_command_timeout': 60, 'fetch_timeout': 180, 'max_fetches': 128, 'max_ref_queries': 4096,
-    'max_fetch_file_bytes': 512 * 1024 * 1024, 'max_cache_bytes': 32 * 1024**3,
-    'min_free_bytes': 2 * 1024**3, 'max_seconds': 3600, 'allow_fetch': True}
+PREPARATION_DEFAULTS = {'local_command_timeout': 60, 'fetch_timeout': 300, 'max_fetches': 128, 'max_ref_queries': 4096,
+    'max_fetch_file_bytes': 4 * 1024**3, 'max_cache_bytes': 32 * 1024**3,
+    'min_free_bytes': 2 * 1024**3, 'max_seconds': 7200, 'allow_fetch': True}
 REQUIRED_PATHS = {'source_root', 'donor_root', 'cache_root', 'isolation_root', 'run_root'}
 TOP_KEYS = REQUIRED_PATHS | {'version', 'manifest_origin', 'manifest_name', 'allowed_upstreams',
     'donor_map', 'agent', 'preparation', 'build', 'credential_reference', 'batch_limits', 'retry_policy',

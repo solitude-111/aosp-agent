@@ -5,7 +5,6 @@ import json
 from pathlib import Path
 
 from .case import load_cases
-from .engine import AospBackportAgent
 from .lifecycle import LeaseBusy, RecoveryBlocked
 
 
@@ -19,19 +18,19 @@ def scope_options(parser, *, exhaustive=True):
     parser.add_argument('--cache-root', type=Path)
     parser.add_argument('--max-projects', type=int, default=12)
     parser.add_argument('--max-rounds', type=int, default=3)
-    parser.add_argument('--investigation-seconds', type=float, default=900)
-    parser.add_argument('--max-git-operations', type=int, default=2000,
-                        help='investigation budget for controller Git and SDK tool invocations')
-    parser.add_argument('--max-model-turns', type=int, default=48)
-    parser.add_argument('--max-read-bytes', type=int, default=64 * 1024 * 1024,
-                        help='case-wide model tool I/O limit, separate from log/artifact bytes')
-    parser.add_argument('--case-timeout', type=float, default=7200,
-                        help='cumulative active execution seconds, including migration and builds')
+    parser.add_argument('--investigation-seconds', type=float, default=14400)
+    parser.add_argument('--max-git-operations', type=int, default=1_000_000,
+                        help='safety upper bound for Git and SDK tool invocations')
+    parser.add_argument('--max-model-turns', type=int, default=512)
+    parser.add_argument('--max-read-bytes', type=int, default=64 * 1024 * 1024 * 1024,
+                        help='case-wide model tool I/O safety upper bound, separate from log/artifact bytes')
+    parser.add_argument('--case-timeout', type=float, default=14400,
+                        help='cumulative active execution seconds safety net, including migration and builds')
     parser.add_argument('--candidate-attempts', type=int, default=None,
                         help='case-wide write-model turns; explicit value overrides --max-attempts (default 6)')
     parser.add_argument('--location-attempts', type=int, default=None)
     parser.add_argument('--impact-attempts', type=int, default=None)
-    parser.add_argument('--report-corrections', type=int, default=6)
+    parser.add_argument('--report-corrections', type=int, default=128)
     parser.add_argument('--max-stage-extensions', type=int, default=1)
     parser.add_argument('--extension-seconds', type=float, default=300)
     parser.add_argument('--max-output-bytes', type=int, default=256 * 1024 * 1024,
@@ -49,7 +48,7 @@ def routing_options(args):
 def exit_status(status):
     return {'DISCOVERED': 0, 'AFFECTED': 0, 'NOT_AFFECTED': 0, 'ALREADY_FIXED': 0, 'VALIDATED': 0,
             'PATCH_UNVERIFIED': 3, 'NEEDS_REVIEW': 7, 'INCONCLUSIVE': 4, 'INPUT_UNRESOLVED': 4, 'BLOCKED': 4,
-            'VALIDATION_FAILED': 5, 'MIGRATION_INCOMPLETE': 6, 'CANCELLED': 130}.get(status, 2)
+            'INTERRUPTED': 4, 'VALIDATION_FAILED': 5, 'MIGRATION_INCOMPLETE': 6, 'CANCELLED': 130}.get(status, 2)
 
 
 def _main() -> int:

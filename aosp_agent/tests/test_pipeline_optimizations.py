@@ -1,0 +1,495 @@
+"""Regressions for pipeline gate relaxations, convergence fixes, and turn-based budgets."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from aosp_agent.activation_binding import package_name, parse_source
+from aosp_agent.artifact_roles import donor_test_definition
+from aosp_agent.assessment_repair import apply_repair, digest
+from aosp_agent.donor import verify_source_sequence
+from aosp_agent.engine import AospBackportAgent, AssessmentError
+from aosp_agent.execution_budget import DEFAULT_LIMITS
+from aosp_agent.impact_proof import AssessmentGroundingError, CausalityChecks
+from aosp_agent.java_field_coverage import field_evidence
+from aosp_agent.java_regions import JavaSource
+from aosp_agent.location_handoff import (
+    BackendHandoff,
+    LOCATION_SCHEMA,
+    _coalesce_duplicate_edits,
+    _merge_seeded_units,
+    _retain_confirmed_edits,
+    ground_flag_support,
+    ground_locations,
+    select_edits,
+)
+from aosp_agent.mapped_coverage import _cpp_equivalent_evidence
+from aosp_agent.mapping_plan import MappingPlan, MappingPlanner, _excerpt, _ground_diff_excerpt
+from aosp_agent.patch_repair import find_most_similar_block, repair_hunk
+from aosp_agent.patches import split_hunks
+from aosp_agent.platform_evidence import definition_present, signature_call_present
+from aosp_agent.sdk_runtime import CodexRuntime, CodexRuntimeError
+try:
+    from engine_fixtures import GitFixture, git
+except ImportError:
+    from aosp_agent.tests.engine_fixtures import GitFixture, git
+
+
+def _unified_diff(path: str, before: str, after: str) -> str:
+    import difflib
+    lines = list(difflib.unified_diff(
+        before.splitlines(keepends=True),
+        after.splitlines(keepends=True),
+        fromfile='a/' + path,
+        tofile='b/' + path,
+    ))
+    return f'diff --git a/{path} b/{path}\n' + ''.join(lines)
+
+
+class PipelineOptimizationsTest(unittest.TestCase):
+    def test_turn_based_default_limits_remove_arbitrary_volume_cutoffs(self):
+        self.assertEqual(DEFAULT_LIMITS['investigation_rounds'], 3)
+        self.assertEqual(DEFAULT_LIMITS['candidate_turns'], 6)
+        self.assertGreaterEqual(DEFAULT_LIMITS['execution_seconds'], 14400)
+        self.assertGreaterEqual(DEFAULT_LIMITS['investigation_seconds'], 14400)
+        self.assertGreaterEqual(DEFAULT_LIMITS['tool_operations'], 1_000_000)
+        self.assertGreaterEqual(DEFAULT_LIMITS['io_bytes'], 64 * 1024**3)
+
+    def test_excerpt_normalizes_whitespace_and_narrows_unique_subrange(self):
+        lines = [
+            '\t\tint a = 1;',
+            '\t\t\t\tstruct file *f = get_file(p);',
+            '\t\treturn 0;',
+        ]
+        ev_ws = {'path': 'repo/fs/open.c', 'line_start': 1, 'line_end': 3,
+                 'excerpt': '  int a = 1;\n    struct file *f = get_file(p);\n  return 0;'}
+        _excerpt(lines, ev_ws)
+        self.assertEqual((ev_ws['line_start'], ev_ws['line_end']), (1, 3))
+
+        ev_sub = {'path': 'repo/fs/open.c', 'line_start': 1, 'line_end': 3,
+                  'excerpt': 'struct file *f = get_file(p);'}
+        _excerpt(lines, ev_sub)
+        self.assertEqual((ev_sub['line_start'], ev_sub['line_end']), (2, 2))
+
+        with self.assertRaises(AssessmentError):
+            _excerpt(lines, {'path': 'repo/fs/open.c', 'line_start': 1, 'line_end': 3,
+                             'excerpt': 'nonexistent_call();'})
+
+    def test_diff_excerpt_allows_same_commit_sibling_unit_and_blocks_cross_step(self):
+        u1 = {'id': 'f001-h001', 'source_id': 's001', 'old_path': 'A.java', 'new_path': 'A.java',
+              'before': {10: '  oldCall();'}, 'after': {10: '  newCall();'}}
+        u2 = {'id': 'f002-h001', 'source_id': 's001', 'old_path': 'B.java', 'new_path': 'B.java',
+              'before': {20: '\thelperOld();', 21: '\treturn;'}, 'after': {20: '\thelperNew();'}}
+        u3 = {'id': 'f003-h001', 'source_id': 's002', 'old_path': 'C.java', 'new_path': 'C.java',
+              'before': {5: 'otherStep();'}, 'after': {}}
+        ev = {'origin': 'patch_before', 'path': 'B.java', 'line_start': 20, 'line_end': 21,
+              'excerpt': 'helperOld();'}
+        _ground_diff_excerpt(u1, [u1, u2, u3], ev)
+        self.assertEqual((ev['line_start'], ev['line_end']), (20, 20))
+
+        with self.assertRaises(AssessmentError):
+            _ground_diff_excerpt(u1, [u1, u2, u3], {
+                'origin': 'patch_before', 'path': 'C.java', 'line_start': 5, 'line_end': 5,
+                'excerpt': 'otherStep();',
+            })
+
+    def test_backend_handoff_target_content_resolves_kernel_cred_prefix_collision(self):
+        files = {
+            'kernel/cred.c': 'const struct cred *override_creds();\n',
+            'security/selinux/hooks.c': 'static int selinux_mmap_file();\n',
+        }
+        primary_repo = SimpleNamespace(key='kernel', head='deadbeef', files=set(files), read=lambda p: files[p])
+        controller = SimpleNamespace(
+            by_key={'kernel': primary_repo},
+            repos=[primary_repo],
+            _owner=MappingPlanner([primary_repo], [])._owner,
+            backend_impact_seed=None,
+            record={},
+        )
+        handoff = BackendHandoff(controller, {'primary_repository': 'kernel'})
+        self.assertIn('override_creds', handoff.target_content('kernel/cred.c'))
+        self.assertIn('override_creds', handoff.target_content('kernel/kernel/cred.c'))
+        self.assertIn('selinux_mmap_file', handoff.target_content('security/selinux/hooks.c'))
+        self.assertIn('selinux_mmap_file', handoff.target_content('kernel/security/selinux/hooks.c'))
+
+    def test_unanchored_test_new_file_is_dropped_while_production_new_file_blocks(self):
+        src_files = {'src/Prod.java': 'class Prod {\n  void run() {}\n}\n'}
+        repo = SimpleNamespace(key='frameworks/base', files=set(src_files), read=lambda p: src_files[p])
+        units = [{'id': 'f001-h001', 'supported': True, 'old_path': 'src/Prod.java', 'new_path': 'src/Prod.java',
+                  'before': {2: '  void run() {}'}, 'after': {2: '  void run() {}'}, 'patch': ''}]
+        controller = SimpleNamespace(
+            units=units,
+            repos=[repo],
+            mapper=MappingPlanner([repo], units),
+            _owner=MappingPlanner([repo], units)._owner,
+            record={},
+        )
+        base_raw = {
+            'primary_repository': 'frameworks/base',
+            'units': [{
+                'id': 'f001-h001',
+                'targets': [{'path': 'frameworks/base/src/Prod.java', 'symbol': 'run',
+                             'line_start': 2, 'line_end': 2, 'action': 'edit',
+                             'relationship': 'same_function', 'reason': 'fix'}],
+                'evidence': [{'origin': 'target', 'path': 'frameworks/base/src/Prod.java',
+                              'line_start': 2, 'line_end': 2, 'excerpt': 'void run() {}', 'claim': 'entry'}],
+                'location_notes': 'ok',
+            }],
+            'repository_requests': [],
+            'new_files': [{
+                'path': 'frameworks/base/tests/FooTests.java',
+                'anchor_path': 'frameworks/base/tests/ExistingTests.java',
+                'reason': 'upstream unit test',
+            }],
+        }
+        grounded = ground_locations(controller, base_raw)
+        self.assertEqual(grounded['new_files'], [])
+        self.assertEqual(controller.record['dropped_unanchored_test_files'],
+                         ['frameworks/base/tests/FooTests.java'])
+
+        bad_prod = {**base_raw, 'new_files': [{
+            'path': 'frameworks/base/src/NewHelper.java',
+            'anchor_path': 'frameworks/base/tests/ExistingTests.java',
+            'reason': 'helper',
+        }]}
+        with self.assertRaises(AssessmentError):
+            ground_locations(controller, bad_prod)
+
+    def test_seeded_unit_merge_retain_edits_and_select_edits_dedup(self):
+        controller = SimpleNamespace(
+            units=[{'id': 'u1'}, {'id': 'u2'}],
+            repos=[SimpleNamespace(key='repo', head='abc')],
+            backend_impact_seed={'targets': {'repo': 'abc'}},
+            location_feedback={'location_gaps': []},
+            location_seed={
+                'primary_repository': 'repo',
+                'units': [
+                    {'id': 'u1', 'targets': [{'path': 'repo/A.java', 'line_start': 1, 'line_end': 5,
+                                              'symbol': 'f', 'action': 'edit', 'relationship': 'same_function',
+                                              'reason': 'r'}],
+                     'evidence': [{'origin': 'target', 'path': 'repo/A.java', 'line_start': 2, 'line_end': 2,
+                                   'excerpt': 'x();', 'claim': 'c'}], 'location_notes': 'n1'},
+                    {'id': 'u2', 'targets': [{'path': 'repo/B.java', 'line_start': 1, 'line_end': 5,
+                                              'symbol': 'g', 'action': 'read_dependency', 'relationship': 'caller',
+                                              'reason': 'r'}],
+                     'evidence': [], 'location_notes': 'n2'},
+                ],
+            },
+        )
+        partial = {'primary_repository': 'repo', 'repository_requests': [], 'new_files': [], 'units': [
+            {'id': 'u2', 'targets': [{'path': 'repo/B.java', 'line_start': 1, 'line_end': 5,
+                                      'symbol': 'g', 'action': 'edit', 'relationship': 'caller', 'reason': 'r'}],
+             'evidence': [], 'location_notes': 'updated'},
+        ]}
+        merged = _merge_seeded_units(controller, partial)
+        self.assertEqual([u['id'] for u in merged['units']], ['u1', 'u2'])
+        # Simulate u1 downgraded to read_dependency in replan; _retain_confirmed_edits restores u1 edit ceiling.
+        downgraded = {**merged, 'units': [
+            {**merged['units'][0], 'targets': [{**merged['units'][0]['targets'][0], 'action': 'read_dependency'}]},
+            merged['units'][1],
+        ]}
+        restored, retained = _retain_confirmed_edits(controller, downgraded)
+        self.assertEqual(retained, ['u1'])
+        self.assertEqual(restored['units'][0]['targets'][0]['action'], 'edit')
+
+        coalesced = _coalesce_duplicate_edits(restored, {
+            'edits': [
+                {'unit_id': 'u1', 'target_indices': [1, 1]},
+                {'unit_id': 'u1', 'target_indices': [1]},
+                {'unit_id': 'u2', 'target_indices': [1]},
+            ],
+            'new_files': [],
+        })
+        selected_plan, selected_ids = select_edits(restored, coalesced)
+        self.assertEqual(selected_ids, {'u1', 'u2'})
+        self.assertEqual(selected_plan['writable_paths'], ['repo/A.java', 'repo/B.java'])
+
+    def test_aconfig_flag_support_allows_unedited_consumer_and_auto_exclusion(self):
+        with GitFixture() as fx:
+            (fx.repo / 'Guard.java').write_text('class Guard {\n  void check() { enforce(); }\n}\n')
+            git(fx.repo, 'add', 'Guard.java')
+            git(fx.repo, 'commit', '-qm', 'unguarded target baseline')
+            target_head = git(fx.repo, 'rev-parse', 'HEAD').strip()
+
+            from aosp_agent.discovery import Repository, diff_units
+            donor_diff = (
+                _unified_diff(
+                    'flags/sec.aconfig',
+                    'flag {\n    name: "enforce_guard"\n    namespace: "bluetooth"\n}\n',
+                    '',
+                )
+                + _unified_diff(
+                    'Guard.java',
+                    'class Guard {\n  void check() {\n    if (Flags.enforceGuard()) {\n      enforce();\n    }\n  }\n}\n',
+                    'class Guard {\n  void check() {\n    enforce();\n  }\n}\n',
+                )
+                + _unified_diff(
+                    'Other.java',
+                    'class Other { int x = 1; }\n',
+                    'class Other { int x = 2; }\n',
+                )
+            )
+            units = diff_units(donor_diff)
+            repo = Repository('system/bt', fx.repo, target_head, {'Guard.java': '100644'})
+            controller = SimpleNamespace(units=units, repos=[repo], inventory_issues=[])
+            # Consumer f002-h001 needs NO target edit; only f003-h001 is in edit_ids!
+            receipts = ground_flag_support(
+                controller,
+                [{'unit_id': 'f001-h001', 'supports': ['f002-h001']}],
+                edit_ids={'f003-h001'},
+            )
+            self.assertIn('f001-h001', receipts)
+
+            # Also verify automatic controller fallback when flag_support was omitted in handoff:
+            agent = object.__new__(AospBackportAgent)
+            agent.location_handoff = SimpleNamespace(flag_support={}, controller=controller)
+            agent.mapping_plan = MappingPlan.create({'units': [
+                {'id': u['id'], 'status': 'UNLOCATED', 'targets': []} for u in units
+            ], 'writable_paths': []}, [repo], units, {})
+            agent.mapping_repository = 'system/bt'
+            agent._target_baseline_lines = lambda p: None if p.endswith('.aconfig') else ['line']
+            hunk = split_hunks(donor_diff)[0]
+            res = agent._exclusion_evidence({'id': 'f001-h001', 'reason': 'evidence=no_target_counterpart'}, hunk)
+            self.assertTrue(res['ok'], res)
+
+    def test_c_files_static_inline_headers_sibling_prototypes_and_macro_headers(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            impact = {'evidence': [], 'causal_chain': {'target_fault_state': 'Backing file bypass.'}}
+            agent = SimpleNamespace(
+                worktree=root,
+                record={'assessment': impact},
+                _artifact_baseline_text=lambda p: baselines[p],
+            )
+            baselines = {
+                'file.c': 'int ovl_mmap(struct file *file) {\n  return 0;\n}\n',
+                'security.h': (
+                    'int security_mmap_file(struct file *file);\n'
+                    'static inline int security_file_open(struct file *file) {\n'
+                    '  return 0;\n'
+                    '}\n'
+                ),
+                'lsm_hook_defs.h': 'LSM_HOOK(int, 0, mmap_file, struct file *file)\n',
+            }
+            after_c = 'int ovl_mmap(struct file *file) {\n  int rc = check(file);\n  return rc;\n}\n'
+            (root / 'file.c').write_text(after_c)
+            d_c, err_c = _cpp_equivalent_evidence(
+                agent, 'file.c', split_hunks(_unified_diff('file.c', baselines['file.c'], after_c)),
+                {'symbol': 'ovl_mmap', 'line_start': 1, 'line_end': 3, 'relationship': 'caller'},
+            )
+            self.assertIsNone(err_c)
+            self.assertEqual(d_c['added_executable_lines'], [2, 3])
+
+            # Static inline modification in .h AND sibling prototype addition in .h:
+            after_h = (
+                'int security_mmap_file(struct file *file);\n'
+                'int security_mmap_backing_file(struct file *file);\n'
+                'static inline int security_file_open(struct file *file) {\n'
+                '  if (!file) return -1;\n'
+                '  return 0;\n'
+                '}\n'
+            )
+            (root / 'security.h').write_text(after_h)
+            hunks_h = split_hunks(_unified_diff('security.h', baselines['security.h'], after_h))
+            d_proto, err_proto = _cpp_equivalent_evidence(
+                agent, 'security.h', hunks_h,
+                {'symbol': 'security_mmap_file', 'line_start': 1, 'line_end': 1, 'relationship': 'dependency'},
+            )
+            self.assertIsNone(err_proto)
+            self.assertEqual(d_proto['changed_signature_lines'], [2])
+
+            d_inline, err_inline = _cpp_equivalent_evidence(
+                agent, 'security.h', hunks_h,
+                {'symbol': 'security_file_open', 'line_start': 2, 'line_end': 4, 'relationship': 'dependency'},
+            )
+            self.assertIsNone(err_inline)
+            self.assertEqual(d_inline['added_executable_lines'], [4])
+
+            # X-macro header table (LSM_HOOK):
+            after_macro = (
+                'LSM_HOOK(int, 0, mmap_file, struct file *file)\n'
+                'LSM_HOOK(int, 0, mmap_backing_file, struct file *file)\n'
+            )
+            (root / 'lsm_hook_defs.h').write_text(after_macro)
+            d_macro, err_macro = _cpp_equivalent_evidence(
+                agent, 'lsm_hook_defs.h',
+                split_hunks(_unified_diff('lsm_hook_defs.h', baselines['lsm_hook_defs.h'], after_macro)),
+                {'symbol': 'mmap_file', 'line_start': 1, 'line_end': 1, 'relationship': 'dependency'},
+            )
+            self.assertIsNone(err_macro)
+            self.assertEqual(d_macro['added_executable_lines'], [2])
+
+    def test_apply_repair_accepts_raw_string_for_existing_string_leaf(self):
+        base = {
+            'primary_repository': 'repo',
+            'units': [{'id': 'u1', 'targets': [], 'location_notes': 'old', 'evidence': [
+                {'origin': 'target', 'path': 'repo/A.java', 'line_start': 1, 'line_end': 1,
+                 'excerpt': 'old()', 'claim': 'c'}
+            ]}],
+            'new_files': [],
+            'repository_requests': [],
+        }
+        repaired = apply_repair(base, {
+            'base_sha256': digest(base),
+            'replacements': [{
+                'path': '/units/0/evidence/0/excerpt',
+                'value_json': 'if (now - last < GRACE_MS)',
+            }],
+        }, schema=LOCATION_SCHEMA)
+        self.assertEqual(repaired['units'][0]['evidence'][0]['excerpt'], 'if (now - last < GRACE_MS)')
+
+    def test_causality_validator_batches_multiple_errors(self):
+        checker = CausalityChecks()
+        checker._current_hunks = []
+        bad = {
+            'status': 'AFFECTED',
+            'scope_contract': {
+                'vulnerability_pattern': 'generic_data_flow',
+                'representation_change': 'no_counterpart',
+                'donor_security_invariant': 'inv',
+            },
+            'root_cause': {'category': 'permission_bypass', 'summary': 's'},
+            'proof_steps': [{'id': 'donor_fault', 'resolved': False, 'reasoning': 'r', 'evidence': []}],
+            'evidence': [],
+            'causal_chain': None,
+        }
+        with self.assertRaises(AssessmentGroundingError) as ctx:
+            checker._validate_impact_causality(bad)
+        self.assertGreaterEqual(len(ctx.exception.errors), 3)
+
+    def test_platform_evidence_full_source_and_annotated_package(self):
+        full_java = (
+            '@ParametersAreNonnullByDefault\n'
+            'package java.io;\n'
+            'public class File {\n'
+            '  private final String path;\n'
+            '  public File(String pathname) {\n'
+            '    this.path = pathname;\n'
+            '  }\n'
+            '}\n'
+        )
+        _, tree = parse_source('File.java', full_java)
+        self.assertEqual(package_name(tree), 'java.io')
+        method_only = {'path': 'libcore/File.java', 'line_start': 5, 'line_end': 7,
+                       'excerpt': '  public File(String pathname) {\n    this.path = pathname;\n  }'}
+        self.assertFalse(definition_present('java.io.File(String)', method_only))
+        self.assertTrue(definition_present('java.io.File(String)', method_only, full_source=full_java))
+
+        caller_java = (
+            'package com.example;\n'
+            'import java.io.*;\n'
+            'class Caller {\n'
+            '  File open() { return new File("a"); }\n'
+            '}\n'
+        )
+        call_entry = {'path': 'Caller.java', 'line_start': 4, 'line_end': 4,
+                      'excerpt': '  File open() { return new File("a"); }'}
+        self.assertTrue(signature_call_present('java.io.File(String)', call_entry, full_source=caller_java))
+
+    def test_unqualified_java_field_lifecycle_and_anonymous_inner_callable(self):
+        before = (
+            'package com.android.wm;\n'
+            'class Outer {\n'
+            '  class Tracker {\n'
+            '    void start() { run(); }\n'
+            '    void run() {\n'
+            '      Runnable r = new Runnable() { public void run() {} };\n'
+            '      execute();\n'
+            '    }\n'
+            '    void stop() {}\n'
+            '  }\n'
+            '}\n'
+        )
+        after = (
+            'package com.android.wm;\n'
+            'class Outer {\n'
+            '  class Tracker {\n'
+            '    private boolean mActive;\n'
+            '    void start() { mActive = true; run(); }\n'
+            '    void run() {\n'
+            '      if (mActive) execute();\n'
+            '    }\n'
+            '    void stop() { mActive = false; }\n'
+            '  }\n'
+            '}\n'
+        )
+        from aosp_agent.hunk_scope import change_blocks
+        patch_text = _unified_diff('Outer.java', before, after)
+        blocks = [(first, last, {row['new_line'] for row in rows if row['marker'] == '+'})
+                  for first, last, rows in change_blocks(patch_text)]
+        parsed = (JavaSource('Outer.java', before), JavaSource('Outer.java', after), blocks)
+        detail, err = field_evidence(
+            {'path': 'Outer.java', 'symbol': 'Tracker.mActive', 'line_start': 3, 'line_end': 10},
+            parsed,
+            {'Outer.java': parsed},
+        )
+        self.assertIsNone(err)
+        self.assertEqual({u['role'] for u in detail['state_uses']}, {'set', 'guard_read', 'clear'})
+
+        # Declaration-omitted range inside run() spanning anonymous Runnable must pass MappingPlanner:
+        repo = SimpleNamespace(key='repo', files={'Outer.java'}, read=lambda _: before)
+        planner = MappingPlanner([repo], [])
+        planner._check_target(
+            {'evidence': [{'origin': 'target', 'path': 'repo/Outer.java',
+                           'line_start': 6, 'line_end': 7, 'excerpt': 'execute();'}]},
+            {'path': 'repo/Outer.java', 'symbol': 'run', 'line_start': 6, 'line_end': 7,
+             'action': 'edit', 'relationship': 'same_function'},
+            lambda _: before.splitlines(),
+            {},
+        )
+
+    def test_junit_test_with_private_helper_and_patch_repair_clamping(self):
+        junit_src = (
+            'import org.junit.Test;\n'
+            'public class MyTests {\n'
+            '  private void assertHelper() {}\n'
+            '  @Test public void testCase() { assertHelper(); }\n'
+            '}\n'
+        )
+        self.assertTrue(donor_test_definition('MyTests.java', junit_src))
+
+        start, _ = find_most_similar_block(['short', 'x', 'target_anchor_line'], ['target_anchor_line', 'b', 'c'], 3)
+        self.assertGreaterEqual(start, 1)
+
+        repaired_patch, repairs = repair_hunk({
+            'kind': 'hunk',
+            'patch': '--- a/f.c\n+++ b/f.c\n@@ -1 +1 @@\n-old\n+new\n',
+        }, ['old'])
+        self.assertEqual([r for r in repairs if r['what'] == 'line_numbers'], [])
+        self.assertIn('@@ -1,1 +1,1 @@', repaired_patch)
+
+    def test_donor_sequence_preserves_trailing_blank_context_line(self):
+        patch_with_blank_ctx = 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,2 @@\n-a\n+b\n\n'
+        with self.assertRaisesRegex(ValueError, 'invalid or duplicate'):
+            # Reaches step loop rather than failing line 53 blank-line check!
+            verify_source_sequence([{'id': 'bad', 'patch': patch_with_blank_ctx}], patch_with_blank_ctx)
+
+    def test_codex_runtime_retries_transient_read_only_timeout_once(self):
+        try:
+            from test_sdk_runtime import FakeCodex
+        except ImportError:
+            from aosp_agent.tests.test_sdk_runtime import FakeCodex
+        calls = []
+
+        def make_codex(_config):
+            mode = 'timeout' if not calls else 'completed'
+            calls.append(mode)
+            return FakeCodex(None, mode)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch('openai_codex.AsyncCodex', side_effect=make_codex):
+                with CodexRuntime(root / 'events.jsonl', turn_timeout=0.05, timeout_retries=1) as runtime:
+                    runtime.start(root, 'Read-only check.')
+                    result = runtime.run('Inspect.', read_only=True)
+            self.assertEqual(calls, ['timeout', 'completed'])
+            self.assertEqual(result['status'], 'completed')
+
+
+if __name__ == '__main__':
+    unittest.main()

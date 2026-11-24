@@ -1,6 +1,6 @@
 """Ground repository expansion and per-unit scope claims before final decisions."""
 from .engine import AssessmentError
-from .mapping_plan import MappingEvidenceError, _excerpt
+from .mapping_plan import MappingEvidenceError, _excerpt, _ground_diff_excerpt
 from .discovery import functions
 from pathlib import Path
 
@@ -19,17 +19,7 @@ def ground_evidence(controller, unit_id, evidence):
         repo, path = controller._owner(evidence['path'])
         _excerpt(repo.read(path).splitlines(), evidence)
     else:
-        side = 'before' if evidence['origin'] == 'patch_before' else 'after'
-        path = unit['old_path'] if side == 'before' else unit['new_path']
-        first, last = evidence['line_start'], evidence['line_end']
-        if evidence['path'] != path or last < first or last - first >= len(unit[side]):
-            raise AssessmentError('scope evidence is outside its source diff unit')
-        try:
-            content = '\n'.join(unit[side][n] for n in range(first, last + 1))
-        except KeyError as exc:
-            raise AssessmentError('scope source lines are outside the supplied diff') from exc
-        if content.strip() != evidence['excerpt'].strip():
-            raise AssessmentError('scope source excerpt mismatch')
+        _ground_diff_excerpt(unit, controller.units, evidence)
 
 
 def check_scope(controller, assessment, required=False, *, unit_ids=None):

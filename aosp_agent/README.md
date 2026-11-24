@@ -54,8 +54,8 @@ donor diff 统一生成，不依赖按 CVE 手工配置的必需 hunk 白名单�
 | NOT_AFFECTED | 模型给出不受影响判断且引用通过核实，未迁移 | 0 |
 | INCONCLUSIVE | 证据不足，停止迁移 | 4 |
 | PATCH_UNVERIFIED | 未配置完整检查、仅冒烟通过，或缺少多仓联合验证 | 3 |
-| VALIDATED | 当前候选的生产构建/还原及全部配置检查通过，且当前组合复核完整、各仓均为低风险 | 0 |
-| NEEDS_REVIEW | 构建证据合格，但复核未完成、已过期或有中高风险 | 7 |
+| VALIDATED | 当前候选干净重放、生产构建/还原及全部配置检查通过 | 0 |
+| NEEDS_REVIEW | 显式保留的人工待审状态码（默认策略下构建通过直接进入 VALIDATED，辅助复核保留在 review_status） | 7 |
 | VALIDATION_FAILED | 验证重试耗尽，保留候选和失败证据 | 5 |
 | MIGRATION_INCOMPLETE | 文本迁移的映射覆盖、逐 hunk 证据或新增文件接入未通过 | 6 |
 | FAILED | SDK、证据、路径或执行错误 | 2 |
@@ -94,7 +94,7 @@ donor diff 统一生成，不依赖按 CVE 手工配置的必需 hunk 白名单�
 
 启用验证后，最终可保留的候选执行独立的修复后业务影响复核，包括多来源序列和文本补丁。复核读取整个最终补丁组合及实际验证状态，不预设编译成功；失败标记为 `post_fix_review.status=INCOMPLETE`。成功复核按完整组合摘要关联，任一仓库补丁变化都重新复核，失败记录不作为成功缓存。该模型复核与确定性构建结果分开记录，不能替代运行时安全证据。
 
-交付策略 `build_and_review_v1` 分别保存 `build_validation`、`review_status` 和 `delivery_status`。`post_fix_review.status=COMPLETED` 仅表示复核调用完成；其中任一仓库为 medium/high，仍需审查。构建合格但复核缺失、失败、过期或中高风险时，总状态为 NEEDS_REVIEW，原构建 PASS 和恢复凭据保留。只有当前候选的构建与低风险复核均满足时，交付状态才为 READY_FOR_HANDOFF；它表示可交给后续流程审阅，不授权部署，也不证明安全修复正确。缺少构建证据仍为 PATCH_UNVERIFIED/UNVERIFIED。已失败、恢复阻断或发现范围不完整的任务不能被旧复核升级。
+交付策略分别保存 `build_validation`、`review_status`（辅助信息）和 `delivery_status`。当前候选满足干净重放与生产构建/还原凭据且无未决阻塞项时，总状态即为 `VALIDATED`、交付状态为 `READY_FOR_HANDOFF`；`post_fix_review` 与 `review_status` 记录兼容性、性能和测试建议供人工参考，不再把构建通过的候选降级为 `NEEDS_REVIEW`。它表示可交给后续流程审阅，不授权部署，也不证明安全修复正确。缺少构建证据仍为 PATCH_UNVERIFIED/UNVERIFIED。已失败、恢复阻断或发现范围不完整的任务不能被升级。
 
 CLI 的 run/diff/resume 摘要包含这些独立字段，NEEDS_REVIEW 返回 7；batch 记录 delivery_counts，普通待审查案例不阻断下一行。NEEDS_REVIEW 是已完成候选的终态，resume 不会因此自动重跑；后续修复或复核应显式发起。status 命令保留 saved_status，并按当前策略给出 effective_status 和交付字段，不改写历史记录。
 

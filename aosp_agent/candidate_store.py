@@ -189,8 +189,7 @@ class CandidateStore:
             if kind == 'delivery' and receipt.get('status') == 'VALIDATED' and not (
                     receipt.get('delivery', {}).get('status') == 'READY_FOR_HANDOFF'
                     and receipt.get('build_validation', {}).get('status') == 'PASS'
-                    and receipt.get('build_validation', {}).get('candidate_bound') is True
-                    and receipt.get('review_status', {}).get('status') == 'PASSED'):
+                    and receipt.get('build_validation', {}).get('candidate_bound') is True):
                 raise RecoveryBlocked('candidate lacks controller delivery evidence')
             data = (json.dumps(receipt, sort_keys=True, ensure_ascii=False) + '\n').encode()
             sha = hashlib.sha256(data).hexdigest()

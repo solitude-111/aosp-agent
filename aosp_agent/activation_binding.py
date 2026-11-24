@@ -151,18 +151,27 @@ def python_binder(new_path, new_text, caller_path):
     return bind
 
 
+_TS_LANGUAGES = {}
+
+
 def parse_source(path, text):
     suffix = PurePosixPath(path).suffix
     lang = {'.java': 'java', '.kt': 'kotlin', '.kts': 'kotlin', '.c': 'c', '.h': 'cpp',
-            '.cpp': 'cpp', '.cc': 'cpp', '.cxx': 'cpp', '.hpp': 'cpp'}.get(suffix)
+            '.hh': 'cpp', '.hpp': 'cpp', '.hxx': 'cpp', '.cpp': 'cpp', '.cc': 'cpp', '.cxx': 'cpp'}.get(suffix)
     if lang is None: return None, None
     from tree_sitter import Language, Parser
-    return lang, Parser(Language(importlib.import_module('tree_sitter_' + lang).language())).parse(text.encode())
+    if lang not in _TS_LANGUAGES:
+        _TS_LANGUAGES[lang] = Language(importlib.import_module('tree_sitter_' + lang).language())
+    return lang, Parser(_TS_LANGUAGES[lang]).parse(text.encode())
 
 
 def package_name(tree):
     node = next((n for n in tree.root_node.named_children if n.type in ('package_declaration', 'package_header')), None)
-    return re.sub(r'^package\s+|;\s*$', '', txt(node)).strip()
+    if node is None:
+        return ''
+    cleaned = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', txt(node), flags=re.DOTALL)
+    match = re.search(r'\bpackage\s+([^;]+)', cleaned)
+    return re.sub(r'\s+', '', match.group(1)) if match else ''
 
 
 def declarator_name(node):
