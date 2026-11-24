@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from aosp_agent.activation_binding import package_name, parse_source
-from aosp_agent.artifact_roles import donor_test_definition
+from aosp_agent.artifact_roles import classify, donor_test_definition
 from aosp_agent.assessment_repair import apply_repair, digest
 from aosp_agent.donor import verify_source_sequence
 from aosp_agent.engine import AospBackportAgent, AssessmentError
@@ -458,10 +458,18 @@ class PipelineOptimizationsTest(unittest.TestCase):
             'import org.junit.Test;\n'
             'public class MyTests {\n'
             '  private void assertHelper() {}\n'
-            '  @Test public void testCase() { assertHelper(); }\n'
+            '  String buildFixture() { return "x"; }\n'
+            '  @Test public void testCase() { assertHelper(); buildFixture(); }\n'
             '}\n'
         )
         self.assertTrue(donor_test_definition('MyTests.java', junit_src))
+        role = classify('services/tests/wmtests/src/MyTests.java', junit_src,
+                        baseline_read=lambda _: None, changed_sources={})
+        self.assertEqual(role['role'], 'supplementary_test')
+
+        from aosp_agent.activation_flow import tree_activation
+        large_java = 'class Large {\n' + ('  void m() { new Object(); }\n' * 6000) + '}\n'
+        self.assertIsNone(tree_activation('Large.java', large_java, large_java, set(range(1, 7000)), {'Missing'}))
 
         start, _ = find_most_similar_block(['short', 'x', 'target_anchor_line'], ['target_anchor_line', 'b', 'c'], 3)
         self.assertGreaterEqual(start, 1)

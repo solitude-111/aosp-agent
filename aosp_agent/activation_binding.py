@@ -7,6 +7,7 @@ Dynamic rebinding, reflection, overload dispatch and product linkage are not
 proven. Unsupported forms cannot obtain credit by spelling a file's basename.
 """
 import ast
+from bisect import bisect_right
 from collections import Counter
 import importlib
 from pathlib import PurePosixPath
@@ -241,11 +242,15 @@ def tree_binder(new_path, new_text, caller_path):
                 parts = raw_selector.split('.')
                 selector, method = '.'.join(parts[:-1]), parts[-1]
             imports, import_lines = [], {}
+            root_bytes = tree.root_node.text or b''
+            line_starts = [0, *(m.end() for m in re.finditer(b'\n', root_bytes))]
             for n in tree.root_node.named_children:
                 if n.type in ('import_declaration', 'import'):
                     value = re.sub(r'^import\s+|;\s*$', '', txt(n)).strip()
                     imports.append(value)
-                    import_lines[value] = list(range(n.start_point.row + 1, n.end_point.row + 2))
+                    first_line = bisect_right(line_starts, n.start_byte)
+                    last_line = bisect_right(line_starts, max(n.start_byte, n.end_byte - 1))
+                    import_lines[value] = list(range(first_line, last_line + 1))
             def bound_receipt(symbol, basis):
                 # Only imports of this exact class/function establish this edge;
                 # an unrelated added import cannot activate an unchanged call.

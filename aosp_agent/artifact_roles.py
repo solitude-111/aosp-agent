@@ -116,6 +116,7 @@ def donor_test_definition(path, text):
             if value in known:
                 imports[value.rsplit('.', 1)[-1]] = known[value]
     test_count = 0
+    methods = []
     for node in walk(tree.root_node):
         if node.type in ('class_declaration', 'interface_declaration', 'annotation_type_declaration', 'object_declaration'):
             if txt(node.child_by_field_name('name')) in imports:
@@ -132,17 +133,29 @@ def donor_test_definition(path, text):
             kind = known.get(name) or imports.get(name)
             if kind:
                 kinds.add(kind)
+        methods.append((node, modifiers, kinds))
+    called_in_class = set()
+    for node, modifiers, kinds in methods:
+        is_private = bool(modifiers and any(c.type == 'private' or txt(c) == 'private' for c in modifiers.children))
+        if kinds or is_private:
+            for sub in walk(node):
+                if sub.type in ('method_invocation', 'call_expression'):
+                    callee = txt(sub.child_by_field_name('name') or sub.child_by_field_name('function'))
+                    if callee:
+                        called_in_class.add(callee.rsplit('.', 1)[-1])
+    for node, modifiers, kinds in methods:
         if not kinds:
             is_private = bool(modifiers and any(c.type == 'private' or txt(c) == 'private' for c in modifiers.children))
-            if is_private:
+            is_public = bool(modifiers and any(c.type == 'public' or txt(c) == 'public' for c in modifiers.children))
+            mname = txt(node.child_by_field_name('name'))
+            if is_private or (not is_public and mname and mname in called_in_class):
                 continue
             return False
         test_count += 'test' in kinds
     return bool(test_count)
 
 
-def nearby_test_consumer(path, baseline_read):
-    """Query only ancestor Android.bp files at the pinned target revision."""
+def _ancestor_build_facts(path, baseline_read):
     files, issues = {}, []
     directory = PurePosixPath(path).parent
     for parent in (directory, *directory.parents):
@@ -154,8 +167,16 @@ def nearby_test_consumer(path, baseline_read):
         except (OSError, ValueError, RuntimeError) as exc:
             issues.append({'path': bp, 'reason': str(exc)[:300]})
     if issues:
-        return None
+        return None, None
     report = discover_build(SimpleNamespace(files=files, read=files.__getitem__), [path])
+    return files, report
+
+
+def nearby_test_consumer(path, baseline_read):
+    """Query only ancestor Android.bp files at the pinned target revision."""
+    files, report = _ancestor_build_facts(path, baseline_read)
+    if report is None:
+        return None
     tests = [m for m in report['modules'] if m['role'] == 'test']
     production = [m for m in report['modules'] if m['role'] == 'production']
     if not tests or production or report.get('issues'):
@@ -168,7 +189,20 @@ def nearby_test_consumer(path, baseline_read):
 def classify(path, text, *, baseline_read, changed_sources, executable=False):
     kind = artifact_kind(path, text, executable=executable)
     if kind == 'source':
-        test = assertion_test(path, text, changed_sources) or nearby_test_consumer(path, baseline_read)
+        test = assertion_test(path, text, changed_sources)
+        if not test:
+            files, report = _ancestor_build_facts(path, baseline_read)
+            if report is not None:
+                tests = [m for m in report['modules'] if m['role'] == 'test']
+                production = [m for m in report['modules'] if m['role'] == 'production']
+                if tests and not production and not report.get('issues'):
+                    test = {'basis': 'pinned_test_build_consumer', 'modules': tests,
+                            'build_files': sorted(files), 'scope': 'nearby_literal_build_metadata',
+                            'exclusive_product_ownership_proven': False, 'test_executed': False}
+                elif not production and PurePosixPath(path).suffix in ('.java', '.kt') and donor_test_definition(path, text):
+                    test = {'basis': 'bound_test_definition', 'build_files': sorted(files),
+                            'scope': 'ast_bound_junit_or_kotlin_test',
+                            'exclusive_product_ownership_proven': False, 'test_executed': False}
         if test:
             return {'role': 'supplementary_test', 'evidence': test, 'production_repair_credit': False}
     return {'role': kind, 'production_repair_credit': kind == 'source'}

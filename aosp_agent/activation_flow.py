@@ -5,11 +5,19 @@ deferred bodies and guaranteed prior transfers can disprove a call's local
 reachability. Unknown predicates remain explicit conditions, not product facts.
 """
 import ast
+from bisect import bisect_right
 from collections import Counter
+from functools import lru_cache
 import importlib
 import re
 
 UNKNOWN = object()
+
+
+@lru_cache(maxsize=None)
+def _ts_language(grammar):
+    from tree_sitter import Language
+    return Language(importlib.import_module('tree_sitter_' + grammar).language())
 
 
 def literal_value(text):
@@ -328,13 +336,17 @@ def tree_activation(path, baseline, candidate, changed, names, bind=None):
     grammar = {'java': 'java', 'c': 'c', 'h': 'cpp', 'cc': 'cpp', 'cpp': 'cpp',
                'cxx': 'cpp', 'hpp': 'cpp', 'kt': 'kotlin', 'kts': 'kotlin'}.get(suffix)
     if grammar is None: return None
-    from tree_sitter import Language, Parser
-    parser = Parser(Language(importlib.import_module('tree_sitter_' + grammar).language()))
-    old, tree = parser.parse(baseline.encode()), parser.parse(candidate.encode())
+    from tree_sitter import Parser
+    base_bytes, cand_bytes = baseline.encode(), candidate.encode()
+    line_starts = [0, *(m.end() for m in re.finditer(b'\n', cand_bytes))]
+    parser = Parser(_ts_language(grammar))
+    old, tree = parser.parse(base_bytes), parser.parse(cand_bytes)
     old_keys = Counter(ts_key(n) for n in walk(old.root_node) if n.type in TS_FUNCTIONS and not n.has_error)
     for call in walk(tree.root_node):
         if call.type not in ('call_expression', 'method_invocation', 'object_creation_expression', 'new_expression'): continue
-        call_changed = bool(set(range(call.start_point.row + 1, call.end_point.row + 2)) & changed)
+        start_line = bisect_right(line_starts, call.start_byte)
+        end_line = bisect_right(line_starts, max(call.start_byte, call.end_byte - 1))
+        call_changed = bool(set(range(start_line, end_line + 1)) & changed)
         if not call_changed and bind is None: continue
         if call.type == 'method_invocation':
             selectors = selector_names(call.child_by_field_name('object')) | selector_names(call.child_by_field_name('name'))
@@ -403,7 +415,7 @@ def tree_activation(path, baseline, candidate, changed, names, bind=None):
             binding = bind(call, tree, owner) if bind else None
             if bind and not binding: continue
             if not call_changed and not set(binding.get('caller_binding_lines', [])) & changed: continue
-            return evidence(path, function_parts(owner)[0], call.start_point.row + 1,
+            return evidence(path, function_parts(owner)[0], start_line,
                             binding['symbol'] if binding else sorted(identifiers)[0], conditions, 'tree_sitter_' + grammar, binding)
     return None
 
