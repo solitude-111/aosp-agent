@@ -77,6 +77,7 @@ class DiffBackportAgent:
         self.location_seed, self.backend_impact_seed = location_seed, backend_impact_seed
         self.grounded_location = None
         self.guarded_obligations = []
+        self.catalog_projects = None
         self.read_denied_roots = tuple(read_denied_roots)
         self._model_read_roots = None
         self.record = {'task_id': self.task_id, 'input_patch_sha256': self.digest, 'status': 'INITIALIZING',

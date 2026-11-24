@@ -160,6 +160,16 @@ class PipelineOptimizationsTest(unittest.TestCase):
         with self.assertRaises(AssessmentError):
             ground_locations(controller, bad_prod)
 
+        controller.catalog_projects = {'frameworks/base'}
+        bad_req = {**base_raw, 'new_files': [], 'repository_requests': [{
+            'repository': 'packages/modules/Bluetooth',
+            'unit_id': 'f001-h001',
+            'reason': 'non-existent target repo',
+            'evidence': base_raw['units'][0]['evidence'],
+        }]}
+        with self.assertRaisesRegex(AssessmentError, 'does not exist in the pinned target manifest catalogue'):
+            ground_locations(controller, bad_req)
+
     def test_seeded_unit_merge_retain_edits_and_select_edits_dedup(self):
         controller = SimpleNamespace(
             units=[{'id': 'u1'}, {'id': 'u2'}],

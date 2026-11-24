@@ -515,6 +515,7 @@ class ProjectFirstAgent:
                             backend_impact_seed=backend_impact_seed,
                             **self.donor_options, **self.options)
                         controller.prepared_case = self.prepared_case
+                        controller.catalog_projects = set(self.catalog.projects)
                         self.record['active_round_record'] = str(controller.run_dir / 'run.json'); self._save()
                         try:
                             result = controller.run(inspect_only=inspect_only, max_attempts=max_attempts, verify=verify,

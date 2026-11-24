@@ -120,6 +120,23 @@ def _compact_impact_challenge(details):
     return result
 
 
+def _check_catalog_requests(controller, requests):
+    catalog_projects = getattr(controller, 'catalog_projects', None)
+    if catalog_projects is None:
+        return
+    for index, req in enumerate(requests):
+        repo = req['repository']
+        if repo not in catalog_projects:
+            error = AssessmentError(
+                f"requested repository '{repo}' does not exist in the pinned target manifest catalogue; "
+                'choose an existing project key from project-catalog.json, or leave repository_requests: [] '
+                'and targets: [] when the donor artifact (such as a deleted .aconfig declaration) has no target counterpart'
+            )
+            error.diagnostic = {'category': 'SCOPE_REQUEST_INVALID',
+                                'path': f'/repository_requests/{index}/repository', 'message': str(error)}
+            raise error
+
+
 def ground_locations(controller, raw, *, unassociated=None):
     _shape(raw, LOCATION_SCHEMA)
     source = {unit['id']: unit for unit in controller.units}
@@ -162,6 +179,7 @@ def ground_locations(controller, raw, *, unassociated=None):
 
     controller.mapper._check_all_evidence(validation, source, excluded_unit_evidence=excluded,
                                           normalize_target=normalize_target)
+    _check_catalog_requests(controller, raw['repository_requests'])
     scope = check_scope(controller, {'repository_requests': raw['repository_requests']})
     anchors, writable = set(), set()
     for unit in units:
@@ -613,6 +631,7 @@ name the permitted boundary; the wider quoted range is context.
         if decision == 'AFFECTED':
             self.confirm(child, decision)
         try:
+            _check_catalog_requests(controller, response['repository_requests'])
             requests = check_scope(controller, {'repository_requests': response['repository_requests']}).get('requests', [])
         except (AssessmentError, KeyError) as exc:
             return self.unresolved(child, 'BACKEND_SCOPE_REQUEST_REJECTED', str(exc))
