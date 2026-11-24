@@ -272,13 +272,16 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
                     and txt(parameters.named_children[1]) == name)
         return False
 
-    def any_callable_or_proto(tree):
+    def any_top_level_decl(tree):
         for node in walk(tree.root_node):
             if node.has_error:
                 continue
+            parent = node.parent
+            if parent is None or parent.type not in ('translation_unit', 'declaration_list', 'preproc_ifdef', 'preproc_if'):
+                continue
             if node.type in ('function_definition', 'declaration'):
                 declaration = node.child_by_field_name('declarator')
-                if declaration is not None and (node.type == 'function_definition' or declaration.type == 'function_declarator'):
+                if declaration is not None and declarator_name(declaration):
                     yield node
 
     def declarations(tree):
@@ -288,9 +291,15 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
             if field_mapping:
                 if node.type == 'type_definition' and txt(node.child_by_field_name('declarator')) == name:
                     node = node.child_by_field_name('type')
-                elif txt(node.child_by_field_name('name')) != name:
-                    continue
-                if node.type in ('struct_specifier', 'class_specifier') and node.child_by_field_name('body'):
+                    if node and node.type in ('struct_specifier', 'class_specifier') and node.child_by_field_name('body'):
+                        yield node
+                elif txt(node.child_by_field_name('name')) == name:
+                    if node.type in ('struct_specifier', 'class_specifier') and node.child_by_field_name('body'):
+                        yield node
+                elif (node.type == 'declaration' and node.parent is not None
+                      and node.parent.type in ('translation_unit', 'declaration_list', 'preproc_ifdef', 'preproc_if')
+                      and node.child_by_field_name('declarator') is not None
+                      and declarator_name(node.child_by_field_name('declarator')) == name):
                     yield node
             elif node.type in ('function_definition', 'declaration'):
                 declaration = node.child_by_field_name('declarator')
@@ -317,13 +326,24 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     region_rows = [row for hunk in hunks for first, last, rows in change_blocks(hunk['patch'])
                    if start - 1 <= first and last <= end + 1 for row in rows]
     if len(old) != 1:
-        if len(old) == 0 and is_header and not field_mapping and region_rows:
+        if len(old) == 0 and region_rows:
+            region_added = {row['new_line'] for row in region_rows if row['marker'] == '+' and row.get('new_line') is not None}
+            before_top_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_top_level_decl(before)}
+            new_top_decls = [
+                (n, bisect_right(new_lines, n.start_byte), bisect_right(new_lines, max(0, n.end_byte - 1)))
+                for n in any_top_level_decl(after)
+                if declarator_name(n.child_by_field_name('declarator')) not in before_top_names
+            ]
+            matching_new_top = [
+                (n, nf, nl) for n, nf, nl in new_top_decls
+                if any(nf <= ln <= nl for ln in region_added)
+            ]
             non_comment_added = sorted({
                 row['new_line'] for row in region_rows
                 if row['marker'] == '+' and row.get('new_line') is not None
                 and re.sub(r'/\*.*?\*/|//.*', '', row['text']).strip()
             })
-            if non_comment_added:
+            if non_comment_added and (matching_new_top or (is_header and not field_mapping)):
                 impact = agent.record['assessment']
                 b_lines = baseline.splitlines()
                 e_lines = edited.splitlines()
@@ -331,14 +351,15 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
                 c_last = min(len(e_lines), max(non_comment_added) + 2)
                 return {
                     'kind': 'cpp_equivalent_direct_edit',
-                    'added_executable_lines': non_comment_added,
-                    'changed_field_lines': [],
+                    'added_executable_lines': non_comment_added if not field_mapping else [],
+                    'changed_field_lines': non_comment_added if field_mapping else [],
                     'changed_signature_lines': [],
                     'removed_baseline_lines': [],
                     'baseline': {'first_line': start, 'excerpt': '\n'.join(b_lines[start - 1:end])},
                     'candidate': {'first_line': c_first, 'excerpt': '\n'.join(e_lines[c_first - 1:c_last])},
                     'target_fault': impact['causal_chain']['target_fault_state'],
                     'target_evidence': [entry for entry in impact['evidence'] if entry['revision'] == 'target'],
+                    **({'verification_role': 'test'} if test_mapping else {}),
                 }, None
         return None, 'C++ equivalent repair needs a uniquely named declaration enclosing the pinned edit region'
     prototype = not field_mapping and old[0].type == 'declaration'
@@ -346,7 +367,7 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     after_declarations = list(declarations(after))
     fixed = [node for node in after_declarations
              if node.type == old[0].type and compact(node.child_by_field_name('declarator')) == signature]
-    if not fixed and not field_mapping and len(before_declarations) == len(after_declarations) == 1:
+    if not fixed and (not field_mapping or old[0].type == 'declaration') and len(before_declarations) == len(after_declarations) == 1:
         fixed = after_declarations
     if len(fixed) != 1:
         return None, 'C++ candidate does not retain a uniquely matching declaration'
@@ -364,7 +385,10 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
             return []
         body = declaration.child_by_field_name('body')
         if field_mapping:
-            return [node for node in body.named_children if node.type == 'field_declaration' and not node.has_error]
+            if body is not None:
+                return [node for node in body.named_children if node.type == 'field_declaration' and not node.has_error]
+            return [node for node in walk(declaration) if node.type == 'initializer_pair' or
+                    (node.parent is not None and node.parent.type == 'initializer_list' and not node.has_error)]
         return [node for node in walk(body) if node.type in executable and not node.has_error]
 
     old_nodes, new_nodes = relevant(old[0]), relevant(fixed[0])
@@ -393,9 +417,9 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     sibling_excerpt = None
     if not added_lines and not removed_lines and not signature_lines and not field_mapping and region_rows:
         region_added = {row['new_line'] for row in region_rows if row['marker'] == '+' and row.get('new_line') is not None}
-        before_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_callable_or_proto(before)}
+        before_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_top_level_decl(before)}
         new_siblings = []
-        for node in any_callable_or_proto(after):
+        for node in any_top_level_decl(after):
             d_name = declarator_name(node.child_by_field_name('declarator'))
             n_first = bisect_right(new_lines, node.start_byte)
             n_last = bisect_right(new_lines, max(0, node.end_byte - 1))
@@ -487,11 +511,9 @@ def collect_regions(agent, claims, candidate_patch):
             tracked = getattr(agent, 'record', {})
             cpp_equivalent = (
                 Path(path).suffix in ('.c', '.h', '.hh', '.hpp', '.hxx', '.cc', '.cpp', '.cxx')
-                and region['relationship'] in ('same_function', 'renamed', 'moved', 'caller', 'dependency',
-                                               'data_or_configuration', 'test')
-                and claim['id'] in tracked.get('required_affected_units', ())
-                and tracked.get('assessment', {}).get('scope_contract', {}).get('representation_change')
-                == 'equivalent_representation'
+                and region['relationship'] in ('same_function', 'renamed', 'moved', 'split', 'merged', 'inlined',
+                                               'caller', 'dependency', 'data_or_configuration', 'test')
+                and bool(tracked.get('assessment', {}).get('causal_chain'))
             )
             request = {'id': f"{claim['id']}:{index}", 'mapping': region,
                        'invariant': units[claim['id']]['invariant'], 'donor_patch': donors[claim['id']]['patch']}

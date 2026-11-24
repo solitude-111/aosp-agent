@@ -334,6 +334,32 @@ class PipelineOptimizationsTest(unittest.TestCase):
             self.assertIsNone(err_macro)
             self.assertEqual(d_macro['added_executable_lines'], [2])
 
+            # New top-level helper / global in .cc and top-level struct initializer in .c:
+            baselines['port_api.cc'] = 'int RFCOMM_Open() {\n  return 0;\n}\n'
+            after_cc = (
+                'int RFCOMM_Open() {\n  return 0;\n}\n'
+                'void RFCOMM_ClearSecurityRecord() {\n  reset();\n}\n'
+            )
+            (root / 'port_api.cc').write_text(after_cc)
+            d_new_fn, err_new_fn = _cpp_equivalent_evidence(
+                agent, 'port_api.cc',
+                split_hunks(_unified_diff('port_api.cc', baselines['port_api.cc'], after_cc)),
+                {'symbol': 'RFCOMM_ClearSecurityRecord', 'line_start': 1, 'line_end': 3, 'relationship': 'same_function'},
+            )
+            self.assertIsNone(err_new_fn)
+            self.assertEqual(d_new_fn['added_executable_lines'], [4, 5, 6])
+
+            baselines['hooks.c'] = 'struct lsm_blob_sizes selinux_blob_sizes = {\n  .lbs_file = 8,\n};\n'
+            after_init = 'struct lsm_blob_sizes selinux_blob_sizes = {\n  .lbs_file = 8,\n  .lbs_backing_file = 8,\n};\n'
+            (root / 'hooks.c').write_text(after_init)
+            d_init, err_init = _cpp_equivalent_evidence(
+                agent, 'hooks.c',
+                split_hunks(_unified_diff('hooks.c', baselines['hooks.c'], after_init)),
+                {'symbol': 'selinux_blob_sizes', 'line_start': 1, 'line_end': 3, 'relationship': 'data_or_configuration'},
+            )
+            self.assertIsNone(err_init)
+            self.assertEqual(d_init['changed_field_lines'], [3])
+
     def test_apply_repair_accepts_raw_string_for_existing_string_leaf(self):
         base = {
             'primary_repository': 'repo',

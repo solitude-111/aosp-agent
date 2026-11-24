@@ -334,8 +334,13 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
               + '\nLocation hints: ' + json.dumps(compact_location(location), ensure_ascii=False)
               + '\nDonor diff:\n' + controller.diff + controller._donor_tools_context())
     if controller.location_feedback:
-        prompt += '\nRecheck only these gaps; preserve still-valid locations:\n' + json.dumps(
-            controller.location_feedback, ensure_ascii=False)
+        prompt += (
+            '\nRecheck only these gaps; preserve still-valid locations. '
+            'Any target region reported in location_gaps, migration_scope_error, or coverage_blockers '
+            'as requiring target code modifications (including callers, dispatchers, headers, hook tables, '
+            'or state declarations outside the donor file) MUST be mapped with action: "edit", NOT "read_dependency":\n'
+            + json.dumps(controller.location_feedback, ensure_ascii=False)
+        )
     if controller.location_seed:
         if not controller.location_feedback:
             grounded = ground_locations(controller, controller.location_seed)
@@ -741,6 +746,9 @@ name the permitted boundary; the wider quoted range is context.
             unit['invariant'] = impact['scope_contract']['donor_security_invariant']
         self.location_gaps = response['location_gaps']
         if self.location_gaps:
+            controller.record.setdefault('location_gaps', []).extend(
+                [{'error': gap} if isinstance(gap, str) else gap for gap in self.location_gaps]
+            )
             controller.record.update(replan_required='LOCATION_SCOPE_UNRESOLVED',
                                      completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED',
                                      migration_scope_error=' / '.join(self.location_gaps))
