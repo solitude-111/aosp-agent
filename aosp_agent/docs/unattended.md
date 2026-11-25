@@ -20,7 +20,7 @@ export AOSP_AGENT_PYTHON=/absolute/path/aosp-agent/.venv-sdk/bin/python
 
 ## 当前源码准备边界
 
-主流程直接使用 `source_root` 指向的已有源码，在私有 namespace 中建立每案修改层及输出层。fs-verity、SquashFS、loop 均不是自动入口的前置条件；当前服务器配置没有启用 `source_base`。历史实现与登记说明移至 [底座实验归档](source-base-experiment.md)，不作为本轮操作步骤。
+主流程直接使用 `source_root` 指向的已有源码，在私有 namespace 中建立每案修改层及输出层；目标仓库编译版本由数据集 `target_revision` 指向的预设 manifest 决定。fs-verity、SquashFS、loop 均不是前置条件。
 
 **跨任务源码准备结果复用目前没有生效。** 已有对象会优先使用，只有缺失对象才获取、只有提交不同才切换，但每个新案例仍从空的 `materialized` 集合开始。构建时 `materialize_all()` 会检查完整目标向量；这不能描述为已经实现“仅处理变化仓库”。
 

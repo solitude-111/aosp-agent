@@ -54,6 +54,10 @@ class ExclusionCounterpartChallenge(ExclusionReviewError):
 class ExclusionReviewUnresolved(ExclusionReviewError):
     """No grounded counterevidence can be sent back to mapping."""
 
+    def __init__(self, message, details=()):
+        self.details = list(details)
+        super().__init__(message)
+
 
 @dataclass
 class ExclusionCorrections:
@@ -282,7 +286,11 @@ def review_exclusions(controller, assessment, inventory, attempt):
         details = [u for u in raw['units'] if u['id'] in challenged and u['verdict'] == 'COUNTERPART_POSSIBLE']
         if not details:
             entry['units'] = challenged
-            raise ExclusionReviewUnresolved('independent review did not confirm exclusion for: ' + ', '.join(challenged))
+            unresolved_details = [u for u in raw['units'] if u['id'] in challenged]
+            raise ExclusionReviewUnresolved(
+                'independent review did not confirm exclusion for: ' + ', '.join(challenged),
+                details=unresolved_details,
+            )
         entry.update(status='REMAP_REQUIRED', units=[u['id'] for u in details])
         raise ExclusionCounterpartChallenge(details)
     entry['status'] = ('CONFIRMED_ABSENT' if all(u['status'] != 'ALREADY_FIXED' for u in assessment['units'])

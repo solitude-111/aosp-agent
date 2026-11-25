@@ -1,6 +1,8 @@
 """Read-only location handoff for the verified-donor backport backend."""
 from copy import deepcopy
 import json
+from pathlib import Path
+import re
 
 from .diff_prompts import ASSESSMENT_SCHEMA, EVIDENCE, LINE, STRING, TARGET, array, compact_location, enum, obj
 from .discovery import RepositoryReadConstraintError
@@ -98,7 +100,9 @@ def focused_impact_challenge(record, location, targets):
     """Reuse a location only when the challenged units still have grounded anchors."""
     challenge = record.get('impact_challenge')
     handoff = record.get('location_handoff', {})
-    if (not challenge or record.get('completion_blocked_by') != 'BACKEND_EXCLUSION_CHALLENGED'
+    if (not challenge
+            or record.get('completion_blocked_by') not in ('BACKEND_EXCLUSION_CHALLENGED',
+                                                           'BACKEND_EXCLUSION_UNRESOLVED')
             or record.get('replan_required') != 'IMPACT_RECHECK_REQUIRED'
             or not location or handoff.get('status') != 'READY'
             or handoff.get('scope') == 'READ_ONLY_WITH_GAPS' or handoff.get('targets') != targets
@@ -464,6 +468,116 @@ def _coalesce_duplicate_edits(location, response):
     return {**response, 'edits': [{'unit_id': uid, 'target_indices': idxs} for uid, idxs in merged.items()]}
 
 
+def _promote_selected_reads(controller, location, response, primary):
+    """Promote grounded read_dependency targets in the primary repository directly to edit."""
+    edits = response.get('edits')
+    if not isinstance(edits, list) or not edits:
+        return location
+    source = {unit['id']: unit for unit in controller.units}
+    units_by_id = {row['id']: row for row in location.get('units', [])}
+    needs_copy = False
+    for row in edits:
+        ident, indices = row.get('unit_id'), row.get('target_indices')
+        if ident not in units_by_id or not isinstance(indices, list):
+            continue
+        if not source.get(ident, {}).get('supported', False):
+            continue
+        targets = units_by_id[ident]['targets']
+        for idx in indices:
+            if type(idx) is int and 1 <= idx <= len(targets) and targets[idx - 1]['action'] == 'read_dependency':
+                needs_copy = True
+                break
+    if not needs_copy:
+        return location
+    promoted = deepcopy(location)
+    p_units = {row['id']: row for row in promoted['units']}
+    java_sources, import_units, donor_members, donor_sources = {}, {}, {}, {}
+    existing_owners = {
+        controller._owner(t['path'])[0].key
+        for u in promoted['units']
+        for t in u['targets']
+        if t['action'] == 'edit'
+    }
+    promoted_targets = []
+    for row in edits:
+        ident, indices = row.get('unit_id'), row.get('target_indices')
+        if ident not in p_units or not isinstance(indices, list) or not source.get(ident, {}).get('supported', False):
+            continue
+        unit = p_units[ident]
+        for idx in indices:
+            if type(idx) is not int or not 1 <= idx <= len(unit['targets']):
+                continue
+            target = unit['targets'][idx - 1]
+            if target['action'] != 'read_dependency':
+                continue
+            repo, rel = controller._owner(target['path'])
+            if repo.key != primary and primary not in existing_owners:
+                continue
+            candidate_target = {**target, 'action': 'edit'}
+            if candidate_target['path'].endswith('.java'):
+                try:
+                    lines = repo.read(rel).splitlines()
+                    if ident not in import_units:
+                        donor = source[ident]
+                        import_units[ident] = donor['supported'] and import_changes(donor['patch']) is not None
+                    def adds_callable(_id=ident):
+                        if _id not in donor_members:
+                            donor_members[_id] = donor_adds_callable(controller, source[_id], donor_sources)
+                        return donor_members[_id]
+                    normalize_java_target(unit, candidate_target, lines, java_sources,
+                                          import_units[ident], adds_callable)
+                except (AssessmentError, RepositoryReadConstraintError):
+                    continue
+            unit['targets'][idx - 1] = candidate_target
+            existing_owners.add(repo.key)
+            promoted_targets.append({'unit_id': ident, 'path': candidate_target['path'],
+                                     'line_start': candidate_target['line_start'],
+                                     'line_end': candidate_target['line_end']})
+    if promoted_targets:
+        controller.record.setdefault('promoted_read_targets', []).extend(promoted_targets)
+    return promoted
+
+
+def _partition_location_gaps(controller, gaps, required):
+    """Separate non-blocking notes on non-required test/auxiliary units from real production scope gaps."""
+    from .engine import _is_test_or_fixture_path
+    if not gaps:
+        return [], []
+    units_by_id = {u['id']: u for u in controller.units}
+    aux_ids, aux_names, prod_names = set(), set(), set()
+    for uid, unit in units_by_id.items():
+        donor_path = unit.get('new_path') or unit.get('old_path') or ''
+        is_aux = (uid not in required and (
+            not unit.get('supported', True)
+            or donor_path.endswith('.aconfig')
+            or _is_test_or_fixture_path(donor_path)
+        ))
+        name = Path(donor_path).name if donor_path else ''
+        if is_aux:
+            aux_ids.add(uid)
+            if name:
+                aux_names.add(name)
+        elif name:
+            prod_names.add(name)
+    blocking, auxiliary = [], []
+    unit_id_re = re.compile(r'\b(?:s\d+[:-])?f\d{3}-h\d{3}\b')
+    for gap in gaps:
+        text = gap if isinstance(gap, str) else json.dumps(gap, ensure_ascii=False)
+        cited = set(unit_id_re.findall(text))
+        if cited:
+            if cited <= aux_ids:
+                auxiliary.append(gap)
+                continue
+            blocking.append(gap)
+            continue
+        if (aux_names and any(name in text for name in aux_names)
+                and not any(name in text for name in prod_names)):
+            auxiliary.append(gap)
+        else:
+            blocking.append(gap)
+    return blocking, auxiliary
+
+
 def select_edits(location, response):
     """Restrict the location ceiling to the backend's selected grounded regions."""
     assessment = deepcopy(location)
@@ -594,12 +708,13 @@ If more evidence is needed, name a specific file or directory in the path argume
 search result or a timed-out read cannot establish absence.
 Check all relevant donor changes, including read-only support.
 After an AFFECTED decision, select the edits with 1-based target_indices within
-each unit. Use donor unit IDs in edits, and select only candidate edit locations.
+each unit. Use donor unit IDs in edits; you may select grounded edit or read_dependency locations
+in the primary repository when the confirmed fix requires modifying them (treat edits as the
+allowed writable ceiling).
 Check that the selected regions can change the confirmed fault. For a shared-state
 fault, check where the target stores and consumes that state before selecting edits.
-If the needed change is in a read-only location, identify the unit, path and range
-in location_gaps so the location checker can reconsider it.
-List location_gaps only for missing required edit locations. For a missing project, return repository_requests
+List location_gaps only when a required production edit has NO grounded location in the unit's
+targets at all; do not list absent or unported test/auxiliary units in location_gaps. For a missing project, return repository_requests
 with pinned evidence, and keep impact UNKNOWN if that dependency is required for
 the causal conclusion. The repair_obligations IDs come only from the Guarded obligations list
 below. If that list is empty, return repair_obligations: []. For an AFFECTED edit plan, include
@@ -653,6 +768,22 @@ name the permitted boundary; the wider quoted range is context.
             try:
                 review_exclusions(controller, proposals, controller.record['repositories'], 1)
             except ExclusionReviewUnresolved as exc:
+                details = getattr(exc, 'details', None) or []
+                if details and len(details) <= 8:
+                    controller.record['impact_challenge'] = _compact_impact_challenge(details)
+                elif not details:
+                    mapped_units = [u['id'] for u in self.location['units'] if u['targets']][:8]
+                    if mapped_units:
+                        controller.record['impact_challenge'] = [
+                            {'id': uid, 'operation': '', 'dispute': str(exc)[:1800],
+                             'locations': [], 'unresolved_assumptions': []}
+                            for uid in mapped_units]
+                if not self.impact_challenge and controller.record.get('impact_challenge'):
+                    controller.record['replan_required'] = 'IMPACT_RECHECK_REQUIRED'
+                    if focused_impact_challenge(
+                            {**controller.record, 'completion_blocked_by': 'BACKEND_EXCLUSION_UNRESOLVED'},
+                            self.location, {repo.key: repo.head for repo in controller.repos}) is None:
+                        controller.record['replan_required'] = 'LOCATION_SCOPE_UNRESOLVED'
                 return self.unresolved(child, 'BACKEND_EXCLUSION_UNRESOLVED', str(exc))
             except ExclusionCounterpartChallenge as exc:
                 if len(exc.details) <= 8:
@@ -679,10 +810,13 @@ name the permitted boundary; the wider quoted range is context.
         required = affected_fault_units(impact, controller.units)
         verified_no_edit = {}
         try:
-            assessment, ids = select_edits(self.location, _coalesce_duplicate_edits(self.location, response))
+            coalesced = _coalesce_duplicate_edits(self.location, response)
+            primary = getattr(self, 'primary', self.location.get('primary_repository', ''))
+            effective_location = _promote_selected_reads(controller, self.location, coalesced, primary)
+            assessment, ids = select_edits(effective_location, coalesced)
             missing = required - ids
             if missing:
-                with_edit_anchor = {unit['id'] for unit in self.location['units']
+                with_edit_anchor = {unit['id'] for unit in effective_location['units']
                                     if any(target['action'] == 'edit' for target in unit['targets'])}
                 no_edit_anchor = missing - with_edit_anchor
                 if no_edit_anchor:
@@ -744,7 +878,11 @@ name the permitted boundary; the wider quoted range is context.
             child.record['no_target_edit_support'] = list(self.flag_support.values())
         for unit in assessment['units']:
             unit['invariant'] = impact['scope_contract']['donor_security_invariant']
-        self.location_gaps = response['location_gaps']
+        blocking_gaps, auxiliary_gaps = _partition_location_gaps(controller, response['location_gaps'], required)
+        if auxiliary_gaps:
+            controller.record['auxiliary_location_notes'] = auxiliary_gaps
+            child.record['auxiliary_location_notes'] = auxiliary_gaps
+        self.location_gaps = blocking_gaps
         if self.location_gaps:
             controller.record.setdefault('location_gaps', []).extend(
                 [{'error': gap} if isinstance(gap, str) else gap for gap in self.location_gaps]

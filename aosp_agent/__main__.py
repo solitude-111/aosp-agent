@@ -68,8 +68,10 @@ def _main() -> int:
     scope_options(diff)
     diff.add_argument('--target-revision', help='versioned repo manifest tag/commit; never falls back to checkout HEAD')
     diff.add_argument("--inspect-only", action="store_true")
-    diff.add_argument('--locate-first', action='store_true',
-                      help='hand off grounded locations to the existing backend for impact assessment')
+    diff.add_argument('--locate-first', dest='locate_first', action='store_true', default=None,
+                      help='hand off grounded locations to the backend for impact assessment (default when donor is supplied)')
+    diff.add_argument('--no-locate-first', dest='locate_first', action='store_false',
+                      help='disable location handoff and use single-turn legacy mapping')
     diff.add_argument("--model", default=None,
                       help="model id; default falls back to ~/.codex/config.toml (GLM via ZAI provider)")
     diff.add_argument("--model-provider")
@@ -104,6 +106,10 @@ def _main() -> int:
     run.add_argument("--no-auto-validation", action="store_true")
     run.add_argument("--no-codex", "--inspect-only", dest="no_codex", action="store_true",
                      help="discover pinned source candidates without starting a model; reports DISCOVERED")
+    run.add_argument('--locate-first', dest='locate_first', action='store_true', default=None,
+                     help='use location handoff frontend (default)')
+    run.add_argument('--no-locate-first', dest='locate_first', action='store_false',
+                     help='disable location handoff frontend')
     run.add_argument("--no-mechanical", action="store_true",
                      help="skip the pre-model mechanical hunk application (debug)")
     run.add_argument("--impact-only", action="store_true",
@@ -125,8 +131,10 @@ def _main() -> int:
     batch.add_argument('--turn-timeout', type=float, default=900)
     batch.add_argument('--max-attempts', type=int, default=None)
     batch.add_argument('--inspect-only', action='store_true')
-    batch.add_argument('--locate-first', action='store_true',
-                       help='use the same location handoff as diff')
+    batch.add_argument('--locate-first', dest='locate_first', action='store_true', default=True,
+                       help='use location handoff frontend (default)')
+    batch.add_argument('--no-locate-first', dest='locate_first', action='store_false',
+                       help='disable location handoff frontend')
     batch.add_argument('--impact-only', action='store_true')
     batch.add_argument('--verify', action='store_true')
     batch.add_argument('--no-auto-validation', action='store_true')
@@ -240,11 +248,13 @@ def _main() -> int:
         from .project_first import ProjectFirstAgent
         agent = None
         try:
-            if args.exhaustive_discovery and (args.target_revision or args.locate_first):
+            if args.exhaustive_discovery and (args.target_revision or args.locate_first is True):
                 raise ValueError('--target-revision and --locate-first require project-first routing')
+            effective_locate_first = (bool(args.donor_repo) if args.locate_first is None else args.locate_first)
             controller = DiffBackportAgent if args.exhaustive_discovery else ProjectFirstAgent
             options = ({'max_output_bytes': args.max_output_bytes} if args.exhaustive_discovery else
-                       {**routing_options(args), 'target_revision': args.target_revision, 'locate_first': args.locate_first})
+                       {**routing_options(args), 'target_revision': args.target_revision,
+                        'locate_first': effective_locate_first})
             agent = controller(args.patch, args.target_root, args.run_root, model=args.model,
                 model_provider=args.model_provider, turn_timeout=args.turn_timeout,
                 validation=json.loads(args.validation.read_text()) if args.validation else None,
@@ -292,6 +302,8 @@ def _main() -> int:
         return {"INHERIT": 0, "CONDITIONAL": 1, "RE_TEST": 2}.get(result.get("verdict"), 3)
     case = cases[args.cve]
     try:
+        if args.exhaustive_discovery and args.locate_first is True:
+            raise ValueError('--locate-first requires project-first routing')
         from .mapped_run import from_case
         agent = from_case(case, args.source_root, args.run_root, donor_root=args.donor_root,
             exhaustive_discovery=args.exhaustive_discovery,
@@ -300,7 +312,8 @@ def _main() -> int:
             build_runner=args.build_runner,
             joint_validation=json.loads(args.joint_validation.read_text()) if args.joint_validation else None,
             validation=json.loads(args.validation.read_text()) if args.validation else None,
-            **({'max_output_bytes': args.max_output_bytes} if args.exhaustive_discovery else routing_options(args)))
+            **({'max_output_bytes': args.max_output_bytes} if args.exhaustive_discovery else
+               {**routing_options(args), 'locate_first': args.locate_first is not False}))
         result = agent.run(inspect_only=args.no_codex, verify=args.verify,
             max_attempts=(args.max_attempts or 6) if args.exhaustive_discovery else args.max_attempts,
             mechanical=not args.no_mechanical, impact_only=args.impact_only)

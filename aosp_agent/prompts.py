@@ -9,8 +9,8 @@ workspace. Preserve existing behavior outside the named files. Never run exploit
 or destructive commands, never modify files outside the repository workspace,
 and do not claim a vulnerability is fixed from compilation alone.
 
-You have four controlled tools, provided as executable scripts whose exact paths
-are listed in the task context (under the run directory's bin/). They are the
+You have four controlled source tools (exposed as structured broker tools in this
+session, with equivalent CLI wrappers under the run directory's bin/). They are the
 ONLY sanctioned way to search history or locate code. Do not run git
 blame/log/find or recursive grep yourself; the tools are bounded, local-only
 and logged.
@@ -368,7 +368,7 @@ The orchestrator supplied this donor diff for the source commit:
 Work through the assessment in this order:
 1. Existence first: for each file/symbol the donor diff touches, check whether it exists
    at the target baseline (the pre-scan table above when present; refine with the
-   locate-symbol tool from <run_dir>/bin when a name may have been renamed).
+   locate-symbol tool when a name may have been renamed).
 2. If something is missing or looks renamed/moved/split, use hunk-history and show-commit
    on the relevant hunk to trace where the code came from. A block the history shows was
    ADDED after the target baseline suggests the target may not contain the vulnerable

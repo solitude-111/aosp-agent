@@ -539,6 +539,180 @@ class PipelineOptimizationsTest(unittest.TestCase):
             self.assertEqual(calls, ['timeout', 'completed'])
             self.assertEqual(result['status'], 'completed')
 
+    def test_multi_region_edit_ceiling_allows_untouched_sibling_and_isolates_claim_reviews(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            before = (
+                'class Svc {\n'
+                '  private void first() {\n'
+                '    consume();\n'
+                '  }\n'
+                '  private void second() {\n'
+                '    helper();\n'
+                '  }\n'
+                '}\n'
+            )
+            after = before.replace('    consume();', '    if (!allowed()) return;\n    consume();')
+            (root / 'Svc.java').write_text(after)
+            donor = _unified_diff(
+                'Svc.java',
+                'class Donor {\n  void entry() {\n    consume();\n  }\n}\n',
+                'class Donor {\n  void entry() {\n    enforcePolicy();\n    consume();\n  }\n}\n',
+            )
+            hunk = split_hunks(donor)[0]
+            unit = {
+                'id': 'f001-h001',
+                'status': 'AFFECTED',
+                'invariant': 'Guard consume() before execution.',
+                'targets': [
+                    {'path': 'repo/Svc.java', 'symbol': 'first', 'line_start': 2, 'line_end': 4,
+                     'action': 'edit', 'relationship': 'same_function', 'reason': 'primary sink'},
+                    {'path': 'repo/Svc.java', 'symbol': 'second', 'line_start': 5, 'line_end': 7,
+                     'action': 'edit', 'relationship': 'caller', 'reason': 'candidate ceiling region'},
+                ],
+            }
+            cand_patch = _unified_diff('Svc.java', before, after)
+            review_calls = []
+
+            class FakeReviewRuntime:
+                def __init__(self, reply):
+                    self.reply = reply
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def start(self, *a, **kw): pass
+                def run(self, prompt, read_only, output_schema):
+                    review_calls.append(prompt)
+                    return {'status': 'completed', 'final_response': json.dumps(self.reply)}
+
+            agent = object.__new__(AospBackportAgent)
+            agent.record = {}
+            agent.case = SimpleNamespace(files=('Svc.java',))
+            agent._current_hunks = [hunk]
+            agent.worktree = agent.run_dir = root
+            agent.mapping_plan = MappingPlan.create(
+                {'units': [unit], 'writable_paths': ['repo/Svc.java']},
+                [SimpleNamespace(key='repo', head='pinned')], [hunk], {},
+            )
+            agent.mapping_repository = 'repo'
+            agent._target_baseline_lines = lambda _p: before.splitlines()
+            agent._artifact_baseline_text = lambda _p: before
+            agent.runtime_factory = lambda **kw: FakeReviewRuntime({
+                'regions': [{'id': 'f001-h001:1', 'verdict': 'COVERED',
+                             'reason': 'first() guards consume().', 'candidate_lines': [3]}],
+            })
+            agent.model = agent.model_provider = None
+            agent.turn_timeout = 10
+            agent.model_scope = lambda **kw: None
+            agent._json = lambda *a: None
+            agent._sweep_tool_usage = lambda: None
+            agent._event = lambda *a, **kw: None
+            agent.audit_diff = lambda **kw: {}
+            agent._render_patch = lambda _audit: cand_patch
+
+            ledger = agent._check_hunk_results(
+                'HUNK-RESULT f001-h001 implemented Guarded primary sink.',
+                ['Svc.java'], cand_patch, review_mapped=True,
+            )
+            self.assertTrue(ledger['ok'], ledger['feedback'])
+            self.assertEqual(len(review_calls), 1)
+            # Zero touched regions must still fail!
+            agent._render_patch = lambda _audit: ''
+            untouched_ledger = agent._check_hunk_results(
+                'HUNK-RESULT f001-h001 implemented Nothing edited.',
+                ['Svc.java'], '', review_mapped=True,
+            )
+            self.assertFalse(untouched_ledger['ok'])
+
+    def test_partition_auxiliary_location_gaps_and_unresolved_exclusion_recheck_and_inherit(self):
+        from aosp_agent.exclusion_review import ExclusionReviewUnresolved
+        from aosp_agent.inherit import extract_hunk_positions
+        from aosp_agent.location_handoff import (
+            _partition_location_gaps,
+            _promote_selected_reads,
+            focused_impact_challenge,
+        )
+
+        # Pure deletion hunk range in inherit.py:
+        del_diff = 'diff --git a/A.java b/A.java\n--- a/A.java\n+++ b/A.java\n@@ -12,3 +12,0 @@\n-x\n-y\n-z\n'
+        self.assertEqual(extract_hunk_positions(del_diff), {'A.java': [(12, 12)]})
+
+        # Auxiliary test/aconfig location_gaps vs production location_gaps:
+        controller = SimpleNamespace(
+            units=[
+                {'id': 'f001-h001', 'supported': True, 'old_path': 'services/core/java/Tracker.java',
+                 'new_path': 'services/core/java/Tracker.java', 'patch': ''},
+                {'id': 'f002-h001', 'supported': True, 'old_path': 'services/tests/wmtests/TrackerTests.java',
+                 'new_path': 'services/tests/wmtests/TrackerTests.java', 'patch': ''},
+                {'id': 'f003-h001', 'supported': True, 'old_path': 'flags/wm.aconfig',
+                 'new_path': 'flags/wm.aconfig', 'patch': ''},
+            ],
+            repos=[SimpleNamespace(key='frameworks/base', head='abc', files={'services/core/java/Tracker.java'},
+                                   read=lambda _p: 'class Tracker {\n  void check() {}\n}\n')],
+            _owner=lambda p: (SimpleNamespace(key='frameworks/base', head='abc',
+                                              files={'services/core/java/Tracker.java'},
+                                              read=lambda _p: 'class Tracker {\n  void check() {}\n}\n'),
+                              p.removeprefix('frameworks/base/')),
+            record={'repositories': {}, 'location_handoff': {'status': 'READY',
+                    'targets': {'frameworks/base': 'abc'}, 'unmapped_units': []}},
+        )
+        blocking, aux = _partition_location_gaps(
+            controller,
+            [
+                'f002-h001: TrackerTests.java has no target test counterpart',
+                'TrackerTests.java test fixture absent in Android 12',
+                'f003-h001: wm.aconfig flag file does not exist',
+                'f001-h001: missing caller edit site in Tracker.java',
+            ],
+            required={'f001-h001'},
+        )
+        self.assertEqual(len(aux), 3)
+        self.assertEqual(blocking, ['f001-h001: missing caller edit site in Tracker.java'])
+
+        # Direct promotion of grounded read_dependency target in primary repo:
+        loc = {
+            'primary_repository': 'frameworks/base',
+            'units': [{'id': 'f001-h001', 'targets': [{
+                'path': 'frameworks/base/services/core/java/Tracker.java',
+                'symbol': 'check', 'line_start': 2, 'line_end': 2,
+                'action': 'read_dependency', 'relationship': 'same_function', 'reason': 'r',
+            }], 'evidence': [{'origin': 'target',
+                              'path': 'frameworks/base/services/core/java/Tracker.java',
+                              'line_start': 2, 'line_end': 2, 'excerpt': 'void check() {}', 'claim': 'c'}],
+                'location_notes': 'n'}],
+            'new_files': [], 'repository_requests': [],
+        }
+        promoted = _promote_selected_reads(
+            controller, loc,
+            {'edits': [{'unit_id': 'f001-h001', 'target_indices': [1]}]},
+            'frameworks/base',
+        )
+        self.assertEqual(promoted['units'][0]['targets'][0]['action'], 'edit')
+
+        # ExclusionReviewUnresolved triggers IMPACT_RECHECK_REQUIRED + focused_impact_challenge:
+        handoff = object.__new__(BackendHandoff)
+        handoff.controller = controller
+        handoff.location = loc
+        handoff.primary = 'frameworks/base'
+        handoff.impact_challenge = None
+        handoff.unresolved = lambda child, blocked, msg='': (
+            controller.record.update(completion_blocked_by=blocked), False)[1]
+        detail = {'id': 'f001-h001', 'verdict': 'UNKNOWN', 'security_operation': 'op',
+                  'blocking_analysis': 'Target entry still reachable.', 'blocking_evidence': [],
+                  'state_flow_evidence': [], 'evidence': [], 'unresolved_assumptions': ['Check caller']}
+        with patch('aosp_agent.exclusion_review.review_exclusions',
+                   side_effect=ExclusionReviewUnresolved('unresolved', details=[detail])):
+            handoff.accept(
+                SimpleNamespace(record={}),
+                {'status': 'NOT_AFFECTED', 'reasoning': 'r',
+                 'scope_contract': {'donor_security_invariant': 'inv' * 10}},
+                {'repository_requests': []},
+                impact_only=False,
+            )
+        self.assertEqual(controller.record['replan_required'], 'IMPACT_RECHECK_REQUIRED')
+        challenge = focused_impact_challenge(controller.record, loc, {'frameworks/base': 'abc'})
+        self.assertIsNotNone(challenge)
+        self.assertEqual(challenge[0]['id'], 'f001-h001')
+
 
 if __name__ == '__main__':
     unittest.main()

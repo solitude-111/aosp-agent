@@ -22,7 +22,7 @@ python3 -m venv .venv-sdk
 
 模型后端为 GLM（智谱）：`~/.codex/config.toml` 配置 ZAI provider（`glm-5.3`、`model_reasoning_effort`）与 `~/.codex/models.json` 模型目录，API key 写在 config.toml 的 `experimental_bearer_token`。agent 不指定 `--model`/`--model-provider`/effort 时全部回落到该配置；显式传参仅用于单次覆盖。
 
-SDK 执行层为 `sdk_runtime.py`，使用 `AsyncCodex`、官方 streaming turn、明确 sandbox、结构化输出、超时中断和 JSONL 事件。它没有 Chat Completions 自动降级；旧 `direct_api.py` 仅保留历史代码，不由当前主流程调用。官方说明：[Codex SDK](https://learn.chatgpt.com/docs/codex-sdk)。
+SDK 执行层为 `sdk_runtime.py`，使用 `AsyncCodex`、官方 streaming turn、明确 sandbox、结构化输出、超时中断和 JSONL 事件，没有 Chat Completions 自动降级。官方说明：[Codex SDK](https://learn.chatgpt.com/docs/codex-sdk)。
 
 ## 当前流程
 

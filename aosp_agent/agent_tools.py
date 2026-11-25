@@ -642,56 +642,8 @@ def cmd_show_commit(ctx: RunContext, args) -> int:
     return _finish(ctx, 'show-commit', args, _truncate_head(output), extra=extra)
 
 
-def _locate_block_in_commit(show_text: str, context_lines: list[str]):
-    """Most-similar block of the commit diff for the hunk context (R8)."""
-    if not context_lines:
-        return None
-    best = None
-    best_distance = None
-    current_path = None
-    block_lines: list[str] = []
-    old_start = None
-
-    def consider():
-        nonlocal best, best_distance
-        if current_path is None or not block_lines:
-            return
-        contexts, _ = extract_context(
-            [line for line in block_lines if not line.startswith(("+++", "---"))])
-        if len(contexts) < len(context_lines):
-            return
-        line, distance = find_most_similar_block(context_lines, contexts, len(context_lines))
-        if best_distance is None or distance < best_distance:
-            best_distance = distance
-            best = (current_path, (old_start or 1) + line - 1,
-                    "\n".join(contexts[line - 1:line - 1 + len(context_lines)]))
-
-    lines = show_text.splitlines()
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.startswith("+++ b/"):
-            consider()
-            current_path = line[6:]
-            block_lines = []
-            old_start = None
-        elif line.startswith("@@") and current_path is not None:
-            consider()
-            match = re.match(r"@@ -(\d+)", line)
-            old_start = int(match.group(1)) if match else None
-            block_lines = []
-        elif current_path is not None and line.startswith((" ", "+", "-")):
-            block_lines.append(line)
-        index += 1
-    consider()
-    return best
-
-
-def _write_wrappers(run_dir: Path) -> None:
-    """Generate the four thin wrapper scripts for model turns (P2.2)."""
-    # These read tools depend only on the standard library. Use the actual
-    # interpreter executable, avoiding virtualenv launcher symlinks that can
-    # traverse unreadable aliases under a restricted filesystem profile.
+def _write_wrappers(run_dir: Path, *, bundle_runtime: bool = True) -> None:
+    """Generate the four thin wrapper scripts for diagnostic/legacy CLI turns."""
     python = Path(sys.executable).resolve()
     git_binary = shutil.which('git')
     if not git_binary:
@@ -699,15 +651,15 @@ def _write_wrappers(run_dir: Path) -> None:
     git_binary = Path(git_binary).resolve()
     from .sandbox_scope import git_library_path
     library_env = shlex.quote('AOSP_AGENT_GIT_LIBRARY_PATH=' + git_library_path(git_binary))
-    # Copy only agent Python modules into this run's readable surface. Importing
-    # a package from an otherwise denied project parent can fail, while granting
-    # that parent would expose datasets, sibling runs and local documents.
-    project_root = run_dir / 'tool-runtime'
-    package = project_root / 'aosp_agent'
-    package.mkdir(parents=True, exist_ok=True)
-    for source in Path(__file__).resolve().parent.glob('*.py'):
-        from .output_budget import write_bytes
-        write_bytes(package / source.name, source.read_bytes())
+    if bundle_runtime:
+        project_root = run_dir / 'tool-runtime'
+        package = project_root / 'aosp_agent'
+        package.mkdir(parents=True, exist_ok=True)
+        for source in Path(__file__).resolve().parent.glob('*.py'):
+            from .output_budget import write_bytes
+            write_bytes(package / source.name, source.read_bytes())
+    else:
+        project_root = Path(__file__).resolve().parent.parent
     bin_dir = run_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for command in ("locate-symbol", "view-code", "hunk-history", "show-commit"):

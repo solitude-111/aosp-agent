@@ -30,6 +30,55 @@ class NativeDiagnosticScope(ModelScope):
     def config_overrides(self):
         return super().config_overrides() + ('features.shell_tool=true',)
 
+    def filesystem(self, read_only=True):
+        fs = dict(super().filesystem(read_only))
+        if sys.platform != 'linux':
+            return fs
+        from codex_cli_bin import bundled_codex_path
+        fs.setdefault(str(Path(bundled_codex_path()).resolve()), 'read')
+        arg0 = Path.home() / '.codex/tmp/arg0'
+        arg0.mkdir(parents=True, exist_ok=True)
+        fs.setdefault(str(arg0.resolve()), 'read')
+        allow_paths = [Path(k) for k, v in fs.items() if k != ':root' and v in ('read', 'write')]
+        deny_dirs = sorted(
+            [Path(k) for k, v in fs.items() if k != ':root' and v == 'deny' and Path(k).is_dir()],
+            key=lambda p: len(p.parts),
+        )
+        for denied in deny_dirs:
+            descendants = [a for a in allow_paths if a != denied and a.is_relative_to(denied)]
+            if not descendants:
+                continue
+            fs.pop(str(denied), None)
+            chain_dirs = {denied}
+            for desc in descendants:
+                cur = desc.parent
+                while cur != denied and cur.is_relative_to(denied):
+                    chain_dirs.add(cur)
+                    cur = cur.parent
+            for directory in sorted(chain_dirs, key=lambda p: len(p.parts)):
+                if not directory.is_dir():
+                    continue
+                for child in directory.iterdir():
+                    if child.is_symlink():
+                        continue
+                    resolved = child.resolve()
+                    if any(a == resolved or a.is_relative_to(resolved) for a in allow_paths):
+                        continue
+                    fs.setdefault(str(resolved), 'deny')
+        if not read_only:
+            for writable in [Path(k) for k, v in list(fs.items()) if k != ':root' and v == 'write']:
+                if writable.is_file() and not writable.is_symlink():
+                    parent = writable.parent
+                    fs.pop(str(writable), None)
+                    fs[str(parent)] = 'write'
+                    for sibling in parent.iterdir():
+                        if sibling == writable or sibling.is_symlink():
+                            continue
+                        s_key = str(sibling.resolve())
+                        if fs.get(s_key) not in ('write', 'deny'):
+                            fs[s_key] = 'read'
+        return fs
+
 
 class ModelScopeTest(unittest.TestCase):
     def test_scope_rejects_broad_root_and_writes_outside_explicit_read_scope(self):

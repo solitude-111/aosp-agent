@@ -598,6 +598,8 @@ class ProjectFirstAgent:
                         return self._finish(result)
                     self.record.update(status='REPLANNING', stage='REPLANNING')
                     self._save()
+                if result.get('completion_blocked_by') == 'BACKEND_EXCLUSION_UNRESOLVED':
+                    return self._finish(result)
                 return self._finish(result, blocked='REPLANNING_BUDGET_EXHAUSTED')
         except RecoveryBlocked as exc:
             self.record.update(status='BLOCKED', impact_decision='UNKNOWN',

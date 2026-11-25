@@ -61,7 +61,7 @@ def configure_child(controller, key, child):
                         commit_message=child.commit_message,
                         mapping_plan_sha256=controller.mapping_plan.sha256)
     child._write_record()
-    _write_wrappers(child.run_dir)
+    _write_wrappers(child.run_dir, bundle_runtime=False)
     # Audit the immutable plan and other repositories after every backend
     # model turn, not just after the complete per-repository run.
     original_turn = child._turn

@@ -613,13 +613,14 @@ class DiffBackportAgent:
             _write(self.run_dir / 'inspection.json', {'hunks': self.units, 'source_diff': self.diff})
             self._save()
             if self.donor['status'] in ('VERIFIED', 'VERIFIED_SEQUENCE'):
-                from .agent_tools import _write_wrappers
                 if self.donor['status'] == 'VERIFIED':
                     self.record.update({key: self.donor[key] for key in ('source_commit', 'source_parent', 'donor_git')})
                 else:
                     self.record['tool_source_repositories'] = {s['id']: s for s in self.donor['steps']}
                 self._save()
-                _write_wrappers(self.run_dir)
+                if not self.locate_first:
+                    from .agent_tools import _write_wrappers
+                    _write_wrappers(self.run_dir, bundle_runtime=False)
             locator = Locator(self.repos, self.units)
             from .retrieval import ACTIVE_BUDGET, BudgetExceeded
             budget = ACTIVE_BUDGET.get()

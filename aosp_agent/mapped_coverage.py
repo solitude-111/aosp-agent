@@ -515,6 +515,13 @@ def collect_regions(agent, claims, candidate_patch):
                                                'caller', 'dependency', 'data_or_configuration', 'test')
                 and bool(tracked.get('assessment', {}).get('causal_chain'))
             )
+            if row.get('untouched_ceiling'):
+                if cpp_equivalent and candidate_hunks:
+                    gaps = _cpp_read_dependency_changes(agent, claim['id'], path, candidate_hunks, targets, edits)
+                    if gaps:
+                        row.pop('untouched_ceiling', None)
+                        row.update(reconsider_locations=gaps, error=gaps[0]['error'])
+                continue
             request = {'id': f"{claim['id']}:{index}", 'mapping': region,
                        'invariant': units[claim['id']]['invariant'], 'donor_patch': donors[claim['id']]['patch']}
             if not cpp_equivalent:
@@ -836,30 +843,45 @@ def review_regions(agent, claims, candidate_patch):
     if not pending and not contract:
         return
     requests = collect_regions(agent, pending, candidate_patch) if pending else []
-    rows = [r for c in pending for r in c['target_evidence'].get('regions', []) if not r['ok']]
-    if any('coverage_request' not in row for row in rows):
-        return  # A structural blocker already prevents this candidate from reaching build.
-    try:
-        review = _review(agent, requests, candidate_patch, contract) if requests or contract else {}
-    except (AssessmentError, json.JSONDecodeError) as exc:
-        for row in rows:
-            row['error'] = str(exc)
-        if contract:
-            agent.record['repair_obligation_review'] = {'status': 'UNRESOLVED', 'error': str(exc)}
-        return
-    by_id = {request['id']: request for request in requests}
-    for row in rows:
-        result = review.get(row['coverage_request'])
-        if result is None:
-            row['error'] = 'mapped coverage review exceeds its bounded source window'
-        else:
-            row['review'] = result
-            row.update(ok=result['verdict'] == 'COVERED', error=None if result['verdict'] == 'COVERED' else result['reason'])
-            locations = _reconsider_locations(agent, row['coverage_request'].split(':', 1)[0],
-                                               by_id[row['coverage_request']], result)
-            if locations:
-                row['reconsider_locations'] = locations
+    active_rows = [r for c in pending for r in c['target_evidence'].get('regions', [])
+                   if not r['ok'] and not r.get('untouched_ceiling')]
+    reviewable_rows = [r for r in active_rows if 'coverage_request' in r]
+    has_structural_blocker = any('coverage_request' not in r for r in active_rows)
+    effective_contract = contract if not has_structural_blocker else []
+    if reviewable_rows or effective_contract:
+        try:
+            review = _review(agent, requests, candidate_patch, effective_contract)
+        except (AssessmentError, json.JSONDecodeError) as exc:
+            for row in reviewable_rows:
+                row['error'] = str(exc)
+            if effective_contract:
+                agent.record['repair_obligation_review'] = {'status': 'UNRESOLVED', 'error': str(exc)}
+            return
+        by_id = {request['id']: request for request in requests}
+        for row in reviewable_rows:
+            result = review.get(row['coverage_request'])
+            if result is None:
+                row['error'] = 'mapped coverage review exceeds its bounded source window'
+            else:
+                row['review'] = result
+                row.update(ok=result['verdict'] == 'COVERED',
+                           error=None if result['verdict'] == 'COVERED' else result['reason'])
+                locations = _reconsider_locations(agent, row['coverage_request'].split(':', 1)[0],
+                                                   by_id[row['coverage_request']], result)
+                if locations:
+                    row['reconsider_locations'] = locations
+    elif contract and has_structural_blocker:
+        agent.record['repair_obligation_review'] = {
+            'status': 'UNRESOLVED', 'error': 'structural region blocker prevented guarded repair review'}
     for claim in pending:
         evidence = claim['target_evidence']
-        if evidence.get('regions') and all(r['ok'] for r in evidence['regions']):
+        regions = evidence.get('regions') or []
+        if not regions:
+            continue
+        touched = [r for r in regions if not r.get('untouched_ceiling')]
+        if touched and all(r['ok'] for r in touched):
+            for r in regions:
+                if r.get('untouched_ceiling'):
+                    r.update(ok=True, error=None, match='untouched candidate ceiling region')
+        if all(r['ok'] for r in regions):
             evidence.update(ok=True, error=None, match='evidence in every grounded mapping region')

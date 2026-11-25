@@ -76,12 +76,6 @@ def project_origin(manifest_origin, project):
     return safe_origin(urljoin(base, project.name))
 
 
-def verify_active_source_view(source_root, vector, descriptor):
-    """Resolve audit credit only from a live, verified immutable source view."""
-    from .prepared_source_base import verify_active_source_view as verify
-    return verify(source_root, vector, descriptor)
-
-
 class LinuxOverlays:
     """Mount only inside the launcher's private namespace, preserving each upper."""
     def __init__(self, parent_namespace=None):
@@ -276,7 +270,6 @@ class PreparedCatalog(ProjectCatalog):
         self.prepared = prepared
 
     def pin(self, key):
-        self.prepared.ensure_writable([key])
         self.prepared.materialize(key)
         return super().pin(key)
 
@@ -290,13 +283,6 @@ class PreparedCase:
         self.environment = record['environment']
         self.materialized = set(record.get('materialized', []))
         self.mounted = []
-        self.source_view = None
-
-    def ensure_writable(self, keys):
-        if self.source_view is not None:
-            self.source_view.ensure_writable(keys)
-            self.environment['source_view'] = self.source_view.descriptor
-            self.save()
 
     def save(self):
         self.record['materialized'] = sorted(self.materialized)
@@ -306,11 +292,8 @@ class PreparedCase:
         if key in self.materialized:
             return
         project = self.catalog.projects[key]
-        self.ensure_writable([key])
         self.manager._materialize(project)
         self.materialized.add(key)
-        if self.source_view is not None:
-            self.record['materialized_projects'] = sorted(set(self.record.get('materialized_projects', [])) | {key})
         self.save()
 
     def materialize_all(self):
@@ -318,18 +301,10 @@ class PreparedCase:
             self.manager._check_build_inventory(self)
             for key in sorted(self.catalog.projects, key=lambda value: (value.count('/'), value)):
                 if key not in self.materialized:
-                    if self.source_view is None:
-                        self.manager._materialize(self.catalog.projects[key])
-                        self.materialized.add(key)
-                        if len(self.materialized) % 25 == 0: self.save()
-                    else:
-                        self.materialize(key)
-            if self.source_view is not None:
-                self.source_view.refresh_manifest_files(self.record['frozen'].get('manifest_files', []))
-                self.environment['source_view'] = self.source_view.descriptor
-                self.source_view.verify(self.environment['project_pins'], self.environment['source_view'])
-            else:
-                self.manager._manifest_files(self.record['frozen'].get('manifest_files', []))
+                    self.manager._materialize(self.catalog.projects[key])
+                    self.materialized.add(key)
+                    if len(self.materialized) % 25 == 0: self.save()
+            self.manager._manifest_files(self.record['frozen'].get('manifest_files', []))
             self.environment['materialized_vector_sha256'] = digest(self.environment['project_pins'])
         finally:
             self.save()
@@ -370,10 +345,6 @@ class PreparedCase:
     def validation_view(self, validation_pins):
         if set(validation_pins) != set(self.environment['project_pins']) or any(not SHA.fullmatch(v) for v in validation_pins.values()):
             raise PreparationError('VALIDATION_VECTOR_INVALID', 'validation view requires a complete fixed project vector')
-        if self.source_view is not None:
-            with self._base_validation_view(validation_pins) as environment:
-                yield environment
-            return
         try:
             self._require_materialized_legacy_parent()
         except (RecoveryBlocked, OSError) as exc:
@@ -414,33 +385,6 @@ class PreparedCase:
             except BaseException as exc:
                 raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'validation overlay did not restore') from exc
 
-    @contextmanager
-    def _base_validation_view(self, validation_pins):
-        from .prepared_source_base import SourceBaseView
-        import uuid
-        self.materialize_all()
-        layer = Path(self.record['layer_root']) / ('validation-' + uuid.uuid4().hex)
-        view = SourceBaseView(self, self.source_view.base, pins=validation_pins, layer=layer, parent=self.source_view)
-        differences = {key: {'original': self.environment['project_pins'][key], 'validation': sha}
-                       for key, sha in validation_pins.items() if sha != self.environment['project_pins'][key]}
-        try:
-            view.activate()
-            view.ensure_writable(sorted(differences))
-            for key in sorted(differences):
-                self.manager._materialize(replace(self.catalog.projects[key], revision=validation_pins[key]))
-            view.refresh_manifest_files(self.record['frozen'].get('manifest_files', []))
-            environment = {**self.environment, 'project_pins': dict(validation_pins),
-                'original_project_pins': dict(self.environment['project_pins']),
-                'validation_differences': differences, 'source_view': view.descriptor,
-                'source_layer': str(view.layer), 'derived_validation_environment': True,
-                'output_layer': str(view.layer / 'output_root'),
-                'target_vector_sha256': digest(validation_pins), 'materialized_vector_sha256': digest(validation_pins)}
-            view.verify(validation_pins, view.descriptor)
-            write_receipt(layer / 'environment.json', environment)
-            yield environment
-        finally:
-            view.close()
-
 
 class PreparationManager:
     def __init__(self, config, *, parent_namespace=None, overlays=None):
@@ -451,39 +395,9 @@ class PreparationManager:
         self.ref_queries, self.ref_advertisements = 0, {}
         self.local_ref_queries, self.remote_ref_queries = 0, 0
         self.active = None
-        self._source_base = None
         self.accounting_path = None
         self._git_bin = shutil.which('git')
         if not self._git_bin: raise PreparationBlocked('GIT_UNAVAILABLE', 'Git executable is unavailable')
-
-    def _get_source_base(self):
-        if 'source_base' not in self.config:
-            return None
-        if self._source_base is None:
-            from .source_base import open_source_base
-            base = open_source_base(self.config['source_base'])
-            try:
-                controlled = [Path(self.config[key]) for key in ('source_root', 'cache_root', 'isolation_root', 'run_root')]
-                controlled += [Path(self.config['build'][key]) for key in ('output_root', 'tmp_root', 'baseline_cache')
-                               if self.config.get('build', {}).get(key)]
-                mount = Path(base.mount_root).resolve()
-                if any(mount.is_relative_to(path) or path.is_relative_to(mount) for path in controlled):
-                    raise PreparationBlocked('SOURCE_BASE_PATH_OVERLAP', 'immutable base must not overlap source, build or control directories')
-                hidden = [Path(self.config['source_root'])]
-                hidden += [Path(self.config['build'][key]) for key in ('output_root', 'tmp_root') if self.config['build'].get(key)]
-                if any(Path(value).is_relative_to(path) for value in (base.spec['image'], self.config['source_base']['receipt']) for path in hidden):
-                    raise PreparationBlocked('SOURCE_BASE_PATH_OVERLAP', 'source view would hide its immutable image or registration')
-                self._source_base = base
-            except BaseException:
-                base.close()
-                raise
-        self._source_base.revalidate()
-        return self._source_base
-
-    def _close_source_base(self):
-        if self._source_base is not None:
-            self._source_base.close()
-            self._source_base = None
 
     def serialized_config(self):
         return self.config
@@ -975,12 +889,6 @@ class PreparationManager:
 
     def _check_build_inventory(self, prepared):
         from .build_environment import BuildEnvironmentBlocked
-        if prepared.source_view is not None:
-            base = prepared.source_view.base
-            if set(base.projects) != set(prepared.catalog.projects):
-                raise BuildEnvironmentBlocked('source-base project layout differs; register a compatible base explicitly')
-            prepared.environment.update(extra_projects=[], profile_gaps=[])
-            return
         root = Path(self.config['source_root'])
         listed = root / '.repo/project.list'
         if listed.is_file():
@@ -1009,7 +917,6 @@ class PreparationManager:
         path = Path(frozen_receipt).resolve() if frozen_receipt else Path(run_dir) / 'preparation-frozen.json'
         accounting = Path(accounting_root).resolve() if accounting_root is not None else path.parent
         self._load_accounting(accounting / 'preparation-budget.json', existing=require_existing or path.exists())
-        base = self._get_source_base()
         input_digest = digest(lines)
         if path.exists():
             saved = json.loads(path.read_text())
@@ -1040,19 +947,7 @@ class PreparationManager:
                         pin = project.revision
                     else:
                         url = project_origin(origin, project)
-                        sealed = base.projects.get(project.key, {}) if base is not None else {}
-                        reference_pin = sealed.get('references', {}).get(project.revision)
-                        if (reference_pin and sealed.get('origin')
-                                and self._origin_identity(sealed['origin']) == self._origin_identity(url)):
-                            pin = reference_pin
-                            proof = {'method': 'immutable_source_base_reference', 'base_id': base.base_id,
-                                     'base_receipt_sha256': self.config['source_base']['receipt_sha256'],
-                                     'origin': url, 'requested_revision': project.revision, 'resolved_oid': pin,
-                                     'fresh_remote_advertisement': False}
-                            reference = digest(proof)
-                            self.ref_advertisements[reference] = proof
-                        else:
-                            pin, reference = self._advertise(url, project.revision, ref_memo, original=source / project.key)
+                        pin, reference = self._advertise(url, project.revision, ref_memo, original=source / project.key)
                         ref_receipts[project.key] = reference
                     projects.append(asdict(replace(project, revision=pin)))
                 provenance = {**catalog.provenance, 'requested_revision': task.target_revision,
@@ -1082,32 +977,6 @@ class PreparationManager:
 
     def _activate(self, prepared):
         if self.active is not None: raise PreparationBlocked('ISOLATION_BUSY', 'another case overlay is still active')
-        if 'source_base' in self.config:
-            from .prepared_source_base import SourceBaseView
-            try:
-                base = self._get_source_base()
-                prepared.source_view = SourceBaseView(prepared, base)
-                prepared.source_view.activate()
-                self.active = prepared
-                # Only immutable, identical snapshots inherit the initial audit.
-                # Writable layers and differing revisions retain their own receipt.
-                reused = {key for key, pin in prepared.environment['project_pins'].items()
-                          if base.project_pins.get(key) == pin}
-                prepared.materialized.update(reused)
-                prepared.record['reused_projects'] = sorted(reused)
-                prepared.environment['source_view'] = prepared.source_view.descriptor
-                prepared.environment['source_layer'] = str(prepared.source_view.layer)
-                prepared.environment['output_layer'] = str(prepared.source_view.layer / 'output_root')
-                prepared.record.update(state='ACTIVE', process_id=os.getpid(),
-                    mount_namespace=os.readlink('/proc/self/ns/mnt') if sys.platform == 'linux' else 'test')
-                prepared.save()
-                return
-            except BaseException:
-                if prepared.source_view is not None:
-                    prepared.source_view.close()
-                self.active = None
-                self._close_source_base()
-                raise
         try:
             for root, name in self._overlay_roots():
                 if name != 'source': Path(root).mkdir(parents=True, exist_ok=True)
@@ -1126,8 +995,6 @@ class PreparationManager:
             raise
 
     def prepare(self, task, row_dir):
-        if 'source_base' in self.config:
-            self._get_source_base()  # Fail before donor work; never fall back to a full source scan.
         if task.target_revision not in self.frozen:
             error = getattr(self, 'freeze_errors', {}).get(task.target_revision, {})
             raise PreparationError(error.get('kind', 'TARGET_REVISION_UNAVAILABLE'), error.get('message', 'target manifest could not be frozen'))
@@ -1240,10 +1107,7 @@ class PreparationManager:
 
     def release(self, prepared):
         try:
-            if prepared.source_view is not None:
-                prepared.source_view.close()
-            else:
-                for root in reversed(prepared.mounted): self.overlays.unmount(root)
+            for root in reversed(prepared.mounted): self.overlays.unmount(root)
             prepared.mounted.clear()
         except BaseException as exc:
             prepared.record.update(state='RESTORE_BLOCKED', restoration='UNVERIFIED')
@@ -1252,7 +1116,6 @@ class PreparationManager:
         prepared.record.update(state='RELEASED', restoration='PASS')
         prepared.save()
         self.active = None
-        self._close_source_base()
 
     @contextmanager
     def activate_receipt(self, path):

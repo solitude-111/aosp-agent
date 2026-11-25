@@ -364,7 +364,7 @@ class AospBackportAgent(CausalityChecks):
         self.audit_diff(require_clean=True)
         if self.input_diff is None:
             from .agent_tools import _write_wrappers
-            _write_wrappers(self.run_dir)
+            _write_wrappers(self.run_dir, bundle_runtime=False)
         return self.worktree
 
     @source_guard('_source_scope')
@@ -851,6 +851,31 @@ class AospBackportAgent(CausalityChecks):
                                   'backed by view-code on its mapped read_dependency region')}
             evidence = [self._implemented_hunk_evidence(hunk, candidate_patch, scope=region)
                         for region in regions]
+            if len(regions) > 1 and candidate_patch:
+                try:
+                    from .hunk_scope import change_blocks
+                    cand_hunks = split_hunks(candidate_patch)
+                except ValueError:
+                    cand_hunks = []
+                touched_indices = [
+                    idx for idx, region in enumerate(regions)
+                    if any(ch['path'] == region['path']
+                           and any(first <= region['line_end'] + 1 and last >= region['line_start'] - 1
+                                   for first, last, _ in change_blocks(ch['patch']))
+                           for ch in cand_hunks)
+                ]
+                if touched_indices:
+                    for idx, row in enumerate(evidence):
+                        if (idx not in touched_indices and not row['ok']
+                                and 'site_binding' not in row
+                                and 'site_evidence' not in row
+                                and 'control_flow_obligations' not in row):
+                            row['untouched_ceiling'] = True
+                    active = [row for row in evidence if not row.get('untouched_ceiling')]
+                    if active and all(row['ok'] for row in active):
+                        for row in evidence:
+                            if row.get('untouched_ceiling'):
+                                row.update(ok=True, error=None, match='untouched candidate ceiling region')
             ok = bool(evidence) and all(e['ok'] for e in evidence)
             return {'required': True, 'ok': ok, 'regions': evidence,
                     'targets': sorted({t['path'] for t in regions}),

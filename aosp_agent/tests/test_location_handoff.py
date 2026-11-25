@@ -211,17 +211,18 @@ class LocationHandoffTest(unittest.TestCase):
                     error = outcome['source_audit_errors']['repo']
                     self.assertEqual((error['status'], error['type']), ('UNVERIFIED', 'TimeoutExpired'))
 
-    def test_read_only_region_cannot_be_promoted_to_an_edit(self):
+    def test_grounded_read_dependency_in_primary_repo_promotes_directly_to_edit(self):
         with GitFixture() as fx:
             candidate = location()
             candidate['units'][0]['targets'][0]['action'] = 'read_dependency'
             response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
-            outcome, calls, scopes = self.execute(fx, response, located=candidate)
+            outcome, calls, scopes = self.execute(fx, response, located=candidate, extras=[
+                ('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.', write_counter(FIXED))])
+            self.assertEqual(outcome['status'], 'PATCH_UNVERIFIED', outcome)
             self.assertEqual(outcome['impact_decision'], 'AFFECTED')
-            self.assertEqual(outcome['migration']['status'], 'INTERRUPTED')
-            self.assertIn('backend edit exceeds grounded location scope', outcome['migration_scope_error'])
-            self.assertTrue(all(call['read_only'] for call in calls))
-            self.assertTrue(all(not paths for _, paths in scopes))
+            self.assertEqual([Path(path).name for path in scopes[-1][1]], ['counter.py'])
+            round_record = json.loads(Path(outcome['final_round_record']).read_text())
+            self.assertEqual(round_record['promoted_read_targets'][0]['path'], 'repo/counter.py')
 
     def test_backend_exclusion_needs_independent_confirmation(self):
         with GitFixture() as fx:
@@ -367,19 +368,37 @@ class LocationHandoffTest(unittest.TestCase):
 
     def test_selected_read_dependency_reaches_location_replan_with_pinned_coordinates(self):
         with GitFixture() as fx:
+            root = manifest(fx)
+            peer = fx.source_root / 'peer'
+            peer.mkdir()
+            git(peer, 'init', '-q')
+            (peer / 'helper.py').write_text(BASELINE)
+            git(peer, 'add', 'helper.py')
+            git(peer, 'commit', '-qm', 'pinned helper')
+            peer_pin = git(peer, 'rev-parse', 'HEAD')
+            default = root / 'default.xml'
+            default.write_text(default.read_text().replace('</manifest>',
+                f'<project name="platform/peer" path="peer" revision="{peer_pin}"/></manifest>'))
+            git(root, 'add', 'default.xml')
+            git(root, 'commit', '-qm', 'add pinned dependency')
+            git(root, 'tag', '--force', 'release-target')
             located = location()
-            target = located['units'][0]['targets'][0]
-            target['action'] = 'read_dependency'
-            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
-            outcome, calls, _ = self.execute(fx, response, located=located)
+            located['units'][0]['targets'][0]['action'] = 'read_dependency'
+            peer_target = {**located['units'][0]['targets'][0], 'path': 'peer/helper.py', 'action': 'read_dependency'}
+            located['units'][0]['targets'].append(peer_target)
+            located['units'][0]['evidence'].append({**located['units'][0]['evidence'][0], 'path': 'peer/helper.py'})
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [2]}])
+            outcome, calls, _ = self.execute(fx, response, located=located, prepared_manifest=True, turns={
+                'sdk-routing-1.jsonl': [(routing_fixtures.ProjectFirstTest().plan(('repo', 'peer')), None)],
+            })
             self.assertEqual(outcome['impact_decision'], 'AFFECTED')
             self.assertFalse(outcome.get('patches'))
             self.assertTrue(all(call['read_only'] for call in calls))
             gap, = outcome['location_gaps']
             self.assertEqual(gap['unit_id'], 'f001-h001')
-            self.assertEqual(gap['path'], target['path'])
+            self.assertEqual(gap['path'], peer_target['path'])
             self.assertEqual((gap['line_start'], gap['line_end']),
-                             (target['line_start'], target['line_end']))
+                             (peer_target['line_start'], peer_target['line_end']))
 
     def test_candidate_cannot_claim_confirmed_fault_needs_no_patch(self):
         with GitFixture() as fx:

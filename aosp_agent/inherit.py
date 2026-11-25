@@ -87,8 +87,9 @@ def extract_hunk_positions(diff_text: str) -> dict[str, list[tuple[int, int]]]:
             match = re.search(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
             if match and current_file:
                 start = int(match.group(1))
-                count = int(match.group(2) or 1)
-                positions.setdefault(current_file, []).append((start, start + count - 1))
+                count = int(match.group(2)) if match.group(2) is not None else 1
+                end = start if count == 0 else start + count - 1
+                positions.setdefault(current_file, []).append((start, end))
     return positions
 
 
