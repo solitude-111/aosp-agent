@@ -714,7 +714,9 @@ allowed writable ceiling).
 Check that the selected regions can change the confirmed fault. For a shared-state
 fault, check where the target stores and consumes that state before selecting edits.
 List location_gaps only when a required production edit has NO grounded location in the unit's
-targets at all; do not list absent or unported test/auxiliary units in location_gaps. For a missing project, return repository_requests
+targets at all; do not list absent or unported test/auxiliary units or newer-kernel-only hooks/structs
+absent in target in location_gaps (omit them from edits so migration can exclude them with view-code
+and no_target_counterpart). For a missing project, return repository_requests
 with pinned evidence, and keep impact UNKNOWN if that dependency is required for
 the causal conclusion. The repair_obligations IDs come only from the Guarded obligations list
 below. If that list is empty, return repair_obligations: []. For an AFFECTED edit plan, include

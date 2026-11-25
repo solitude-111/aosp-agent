@@ -27,7 +27,7 @@ def scope_options(parser, *, exhaustive=True):
     parser.add_argument('--case-timeout', type=float, default=14400,
                         help='cumulative active execution seconds safety net, including migration and builds')
     parser.add_argument('--candidate-attempts', type=int, default=None,
-                        help='case-wide write-model turns; explicit value overrides --max-attempts (default 6)')
+                        help='case-wide write-model turns; explicit value overrides --max-attempts (default 8)')
     parser.add_argument('--location-attempts', type=int, default=None)
     parser.add_argument('--impact-attempts', type=int, default=None)
     parser.add_argument('--report-corrections', type=int, default=128)

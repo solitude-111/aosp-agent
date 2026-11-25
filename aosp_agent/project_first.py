@@ -138,7 +138,7 @@ class ProjectFirstAgent:
         from .checkpoint import checkpoint_metadata
         self.record.update(checkpoint_metadata())
         self.prepared_case = prepared_case
-        limits = dict(candidate_turns=candidate_attempts or 6, model_calls=max_model_turns,
+        limits = dict(candidate_turns=candidate_attempts or 8, model_calls=max_model_turns,
             investigation_rounds=max_rounds, tool_operations=max_git_operations,
             io_bytes=max_read_bytes, execution_seconds=case_timeout,
             investigation_seconds=investigation_seconds, report_corrections=report_corrections)
@@ -639,6 +639,10 @@ class ProjectFirstAgent:
                            and self.record.get('repair_obligation_review', {}).get('status') == 'UNRESOLVED'
                            and not result.get('backend_conflicts')
                            and result.get('impact_decision') in (None, 'UNKNOWN', 'AFFECTED'))
+        if not blocked and result.get('status') in ('PATCH_UNVERIFIED', 'VALIDATED', 'NOT_AFFECTED', 'ALREADY_FIXED'):
+            for stale in ('completion_blocked_by', 'migration_scope_error', 'migration_scope_diagnostic',
+                          'backend_scope_retry', 'location_gaps', 'scope_requests', 'coverage_blockers', 'error'):
+                self.record.pop(stale, None)
         for key in ('status', 'impact_decision', 'patches', 'verification', 'joint_verification',
                     'repository_statuses', 'android_module_build', 'patch_replay', 'source_guard', 'error',
                     'analysis_scope', 'inventory_status', 'completion_blocked_by', 'causal_evidence', 'model_read_boundary',

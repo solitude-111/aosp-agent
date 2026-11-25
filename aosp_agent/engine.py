@@ -810,7 +810,7 @@ class AospBackportAgent(CausalityChecks):
             contradictions.append("missing HUNK-RESULT declarations: " + ", ".join(missing))
         if duplicates:
             contradictions.append("duplicate HUNK-RESULT declarations: " + ", ".join(duplicates))
-        if review_mapped and not contradictions and self.mapping_plan:
+        if review_mapped and self.mapping_plan and not missing and not duplicates and not unexpected:
             from .mapped_coverage import review_regions
             review_regions(self, claims, candidate_patch)
         if guarded:
@@ -845,6 +845,35 @@ class AospBackportAgent(CausalityChecks):
             regions = [t for t in self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
                        if t['action'] == 'edit' and t['status'] == 'AFFECTED']
             if not regions:
+                plan_data = self.mapping_plan.data()
+                new_file_entries = (plan_data.get('assessment', {}).get('new_files')
+                                    or plan_data.get('new_files') or [])
+                if new_file_entries and candidate_patch:
+                    prefix = (self.mapping_repository + '/') if self.mapping_repository else ''
+                    new_rels = {
+                        (row['path'] if isinstance(row, dict) else row).removeprefix(prefix)
+                        for row in new_file_entries
+                    }
+                    donor_path = hunk.get('new_path') or hunk.get('path') or ''
+                    matched_new = ({donor_path} & new_rels) or (_version_normalized_paths(donor_path) & new_rels)
+                    if not matched_new and donor_path:
+                        same_name = [p for p in new_rels if Path(p).name == Path(donor_path).name]
+                        if len(same_name) == 1:
+                            matched_new = set(same_name)
+                    if matched_new:
+                        try:
+                            cand_hunks = split_hunks(candidate_patch)
+                        except ValueError:
+                            cand_hunks = []
+                        covered = [
+                            ch['path'] for ch in cand_hunks
+                            if ch['path'] in matched_new
+                            and _changed_diff_lines(ch.get('patch', ''), added=True)
+                        ]
+                        if covered:
+                            return {'required': True, 'ok': True, 'regions': [],
+                                    'targets': sorted(set(covered)),
+                                    'match': f'new file created in mapping plan: {covered[0]}'}
                 return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
                         'error': ('unit has no selected edit region in the mapping plan; declare '
                                   'need_not_ported with evidence=semantic_equivalence or already_present '
@@ -1059,35 +1088,58 @@ class AospBackportAgent(CausalityChecks):
                                         'controller_evidence': auto_receipt}
                             except AssessmentError:
                                 continue
+                absent_construct = False
                 if mapped_targets:
-                    paths = ', '.join(sorted({t['path'] for t in mapped_targets}))
+                    required_ids = set(getattr(self, 'record', {}).get('required_affected_units', ()))
+                    novel = [tok for tok in _novel_tokens(hunk.get('patch', '')) if len(tok) >= 5]
+                    if not has_edit_target and hunk['id'] not in required_ids and novel:
+                        qualified_targets = [
+                            f"{key}/{region['path']}"
+                            for key in self.location_handoff.controller.by_key
+                            for region in self.mapping_plan.targets(key, unit_id=hunk['id'])
+                        ] or [f"{self.mapping_repository}/{t['path']}" for t in mapped_targets]
+                        absent_in_target = all(
+                            not self._token_occurrences(analysis, tok)
+                            for target in qualified_targets
+                            if (analysis := self._target_baseline_analysis(target, qualified=True)) is not None
+                            for tok in novel
+                        )
+                        if absent_in_target and any(
+                            self._target_baseline_analysis(target, qualified=True) is not None
+                            for target in qualified_targets
+                        ):
+                            absent_construct = True
+                if not absent_construct:
+                    if mapped_targets:
+                        paths = ', '.join(sorted({t['path'] for t in mapped_targets}))
+                        return {'ok': False, 'category': category,
+                                'error': (f"no_target_counterpart is false: donor unit {hunk['id']} maps to "
+                                          f"target region(s) in {paths}. Exclude it with "
+                                          "evidence=semantic_equivalence or already_present backed by "
+                                          "view-code on its mapped target region")}
+                    if donor_path and self._target_baseline_lines(donor_path) is None:
+                        if _is_test_or_fixture_path(donor_path):
+                            return {'ok': True, 'category': category, 'tool_uids': [],
+                                    'controller_evidence': 'missing_target_test_path'}
                     return {'ok': False, 'category': category,
-                            'error': (f"no_target_counterpart is false: donor unit {hunk['id']} maps to "
-                                      f"target region(s) in {paths}. Exclude it with "
-                                      "evidence=semantic_equivalence or already_present backed by "
-                                      "view-code on its mapped target region")}
-                if donor_path and self._target_baseline_lines(donor_path) is None:
-                    if _is_test_or_fixture_path(donor_path):
-                        return {'ok': True, 'category': category, 'tool_uids': [],
-                                'controller_evidence': 'missing_target_test_path'}
-                return {'ok': False, 'category': category,
-                        'error': 'target absence has no controller evidence; missing mappings and donor history are insufficient'}
-            targets = self._donor_targets(hunk.get("path", ""))
-            if targets:
-                return {"ok": False, "category": category,
-                        "error": ("no_target_counterpart is false: the controller maps "
-                                  f"donor path {hunk.get('path', '')} to target file(s) "
-                                  f"{', '.join(sorted(targets))}. Port the hunk, or exclude "
-                                  "it with already_present/semantic_equivalence backed by "
-                                  "target tool evidence (metadata_only for metadata hunks)")}
-            application = hunk.get("application_check", {})
-            application_error = str(application.get("stderr") or application.get("stdout") or "")
-            if "does not exist in index" in application_error:
-                reason = re.sub(rf"\bevidence={category}\b",
-                                f"evidence={category} controller=missing_target_path",
-                                reason, count=1)
-                return {"ok": True, "category": category, "tool_uids": [],
-                        "controller_evidence": "missing_target_path", "reason": reason}
+                            'error': 'target absence has no controller evidence; missing mappings and donor history are insufficient'}
+            else:
+                targets = self._donor_targets(hunk.get("path", ""))
+                if targets:
+                    return {"ok": False, "category": category,
+                            "error": ("no_target_counterpart is false: the controller maps "
+                                      f"donor path {hunk.get('path', '')} to target file(s) "
+                                      f"{', '.join(sorted(targets))}. Port the hunk, or exclude "
+                                      "it with already_present/semantic_equivalence backed by "
+                                      "target tool evidence (metadata_only for metadata hunks)")}
+                application = hunk.get("application_check", {})
+                application_error = str(application.get("stderr") or application.get("stdout") or "")
+                if "does not exist in index" in application_error:
+                    reason = re.sub(rf"\bevidence={category}\b",
+                                    f"evidence={category} controller=missing_target_path",
+                                    reason, count=1)
+                    return {"ok": True, "category": category, "tool_uids": [],
+                            "controller_evidence": "missing_target_path", "reason": reason}
 
         tools_match = re.search(r"\btools=([0-9a-f]+(?:\+[0-9a-f]+)*)\b", reason)
         usage = self._tool_usage()
@@ -1178,9 +1230,14 @@ class AospBackportAgent(CausalityChecks):
             start, end = receipt_line(arguments.get('start')), receipt_line(arguments.get('end'))
             if start is None or end is None or start > end:
                 return False
-            return any(arguments.get('path') == region['path']
-                       and start <= region['line_end'] and end >= region['line_start']
-                       for region in regions)
+            return any(
+                arguments.get('path') == region['path'] and (
+                    (start <= region['line_end'] and end >= region['line_start'])
+                    or (_is_test_or_fixture_path(region['path'])
+                        and (region.get('region_kind') == 'imports'
+                             or (region['line_end'] - region['line_start']) <= 5))
+                )
+                for region in regions)
         if command == "hunk-history":
             return arguments.get("hunk_id") == hunk["id"]
         if command == "show-commit":
@@ -1647,6 +1704,19 @@ class AospBackportAgent(CausalityChecks):
                 migration_scope = handoff.accept(self, assessment, response, impact_only=impact_only)
                 if not migration_scope:
                     return
+                if handoff.location_gaps and not impact_only and assessment['status'] == 'AFFECTED':
+                    from .execution_budget import ACTIVE_EXECUTION
+                    _exec = ACTIVE_EXECUTION.get()
+                    _rem = (max(0, _exec.limits['investigation_rounds']
+                                - _exec.snapshot()['consumed'].get('investigation_rounds', 0))
+                            if _exec is not None else 0)
+                    if _rem > 0:
+                        self.record.update(
+                            status='MIGRATION_INCOMPLETE',
+                            final_verification={'status': 'NOT_RUN', 'blocked_by': 'MIGRATION_SCOPE_UNRESOLVED',
+                                                'patch_sha256': None, 'commands': []},
+                        )
+                        return
                 from .retrieval import suspend_investigation_budget
                 if handoff.budget:
                     runtimes.enter_context(handoff.budget.phase('MIGRATION'))
@@ -1859,10 +1929,26 @@ class AospBackportAgent(CausalityChecks):
                         "status": "NOT_RUN", "blocked_by": "HUNK_LEDGER",
                         "patch_sha256": self.record["patch_sha256"], "commands": []}
                     self.record["final_verification"] = self.record["attempt_verifications"][str(attempt)]
-                    if handoff and any(region.get('reconsider_locations')
-                            for claim in claims['claims']
-                            for region in claim.get('target_evidence', {}).get('regions', [])):
-                        return  # Further edits need a new, grounded write scope.
+                    failed_regions = [
+                        region for claim in claims['claims']
+                        for region in claim.get('target_evidence', {}).get('regions', [])
+                        if not region.get('ok')
+                    ]
+                    if handoff and any(region.get('reconsider_locations') for region in failed_regions):
+                        rounds_remaining = (
+                            max(0, execution.limits['investigation_rounds']
+                                - execution.snapshot()['consumed'].get('investigation_rounds', 0))
+                            if execution is not None else 1
+                        )
+                        hard_read_edit = any(
+                            region.get('error', '').startswith('The candidate changes a grounded read dependency')
+                            for region in failed_regions if region.get('reconsider_locations')
+                        )
+                        only_scope_reconsider = failed_regions and all(
+                            region.get('reconsider_locations') for region in failed_regions
+                        )
+                        if hard_read_edit or (rounds_remaining > 0 and only_scope_reconsider):
+                            return  # Further edits need a new, grounded write scope.
                     claim_feedback = claims["feedback"]
                     diagnosis_json = None
                     obligation_review = self.record.get('repair_obligation_review')

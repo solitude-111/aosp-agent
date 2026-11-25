@@ -54,7 +54,7 @@ def _unified_diff(path: str, before: str, after: str) -> str:
 class PipelineOptimizationsTest(unittest.TestCase):
     def test_turn_based_default_limits_remove_arbitrary_volume_cutoffs(self):
         self.assertEqual(DEFAULT_LIMITS['investigation_rounds'], 3)
-        self.assertEqual(DEFAULT_LIMITS['candidate_turns'], 6)
+        self.assertEqual(DEFAULT_LIMITS['candidate_turns'], 8)
         self.assertGreaterEqual(DEFAULT_LIMITS['execution_seconds'], 14400)
         self.assertGreaterEqual(DEFAULT_LIMITS['investigation_seconds'], 14400)
         self.assertGreaterEqual(DEFAULT_LIMITS['tool_operations'], 1_000_000)
@@ -712,6 +712,106 @@ class PipelineOptimizationsTest(unittest.TestCase):
         challenge = focused_impact_challenge(controller.record, loc, {'frameworks/base': 'abc'})
         self.assertIsNotNone(challenge)
         self.assertEqual(challenge[0]['id'], 'f001-h001')
+
+    def test_new_files_coverage_and_absent_hook_exclusion_and_finish_cleanup(self):
+        from aosp_agent.project_first import ProjectFirstAgent
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) new_files unit passes implemented evidence & need_not_ported error does not suppress review_regions:
+            before_prod = 'class Prod {\n  void check() {\n    allow();\n  }\n}\n'
+            after_prod = 'class Prod {\n  void check() {\n    if (isPinned()) return;\n    allow();\n  }\n}\n'
+            after_test = 'public class NewTests {\n  @org.junit.Test public void t() {}\n}\n'
+            (root / 'Prod.java').write_text(after_prod)
+            (root / 'NewTests.java').write_text(after_test)
+            donor_prod = _unified_diff('Prod.java', before_prod, after_prod)
+            donor_test = _unified_diff('NewTests.java', '', after_test)
+            hunks = split_hunks(donor_prod + donor_test)
+            plan = MappingPlan.create(
+                {
+                    'units': [
+                        {'id': hunks[0]['id'], 'status': 'AFFECTED', 'invariant': 'Block pinned.',
+                         'targets': [{'path': 'repo/Prod.java', 'symbol': 'check', 'line_start': 2, 'line_end': 4,
+                                      'action': 'edit', 'relationship': 'same_function', 'reason': 'guard'}]},
+                        {'id': hunks[1]['id'], 'status': 'AFFECTED', 'invariant': 'Add test.',
+                         'targets': []},
+                    ],
+                    'new_files': [{'path': 'repo/NewTests.java', 'anchor_path': 'repo/Prod.java', 'reason': 'test'}],
+                    'writable_paths': ['repo/Prod.java', 'repo/NewTests.java'],
+                },
+                [SimpleNamespace(key='repo', head='pinned')],
+                hunks,
+                {},
+            )
+            agent = object.__new__(AospBackportAgent)
+            agent.record = {'required_affected_units': [hunks[0]['id']]}
+            agent.case = SimpleNamespace(files=('Prod.java', 'NewTests.java'))
+            agent._current_hunks = hunks
+            agent.worktree = agent.run_dir = root
+            agent.mapping_plan = plan
+            agent.mapping_repository = 'repo'
+            agent._target_baseline_lines = lambda p: before_prod.splitlines() if p == 'Prod.java' else None
+            agent._artifact_baseline_text = lambda p: before_prod if p == 'Prod.java' else ''
+            agent.location_handoff = SimpleNamespace(flag_support={}, controller=SimpleNamespace(
+                by_key={'repo': SimpleNamespace(key='repo', files={'Prod.java'}, read=lambda _p: before_prod)}))
+            cand = _unified_diff('Prod.java', before_prod, after_prod) + _unified_diff('NewTests.java', '', after_test)
+            ledger = agent._check_hunk_results(
+                f'HUNK-RESULT {hunks[0]["id"]} implemented Guarded check.\n'
+                f'HUNK-RESULT {hunks[1]["id"]} implemented Created test file.',
+                ['Prod.java', 'NewTests.java'], cand, review_mapped=False,
+            )
+            self.assertTrue(ledger['ok'], ledger['feedback'])
+
+            # 2) Non-required read_dependency hunk adding absent construct in existing file passes no_target_counterpart:
+            hooks_c = 'struct lsm_blob_sizes selinux_blob_sizes = {\n  .lbs_file = 8,\n};\n'
+            hooks_hunk = split_hunks(_unified_diff(
+                'security/selinux/hooks.c',
+                hooks_c,
+                'struct lsm_blob_sizes selinux_blob_sizes = {\n  .lbs_file = 8,\n  .lbs_backing_file = 8,\n};\n',
+            ))[0]
+            (root / 'tool-usage.jsonl').write_text(json.dumps({
+                'uid': 'abc123def456', 'cmd': 'view-code', 'returncode': 0,
+                'args': {'repo': 'target', 'path': 'security/selinux/hooks.c', 'start': '1', 'end': '3'},
+            }) + '\n')
+            c_repo = SimpleNamespace(key='kernel', files={'security/selinux/hooks.c'}, read=lambda _p: hooks_c)
+            c_agent = object.__new__(AospBackportAgent)
+            c_agent.run_dir = root
+            c_agent.record = {'required_affected_units': ['f001-h099']}
+            c_agent.mapping_repository = 'kernel'
+            c_agent.mapping_plan = MappingPlan.create(
+                {'units': [{'id': hooks_hunk['id'], 'status': 'AFFECTED', 'invariant': 'inv',
+                            'targets': [{'path': 'kernel/security/selinux/hooks.c', 'symbol': 'selinux_blob_sizes',
+                                         'line_start': 1, 'line_end': 3, 'action': 'read_dependency',
+                                         'relationship': 'dependency', 'reason': 'no lbs_backing_file in 5.10'}]}],
+                 'writable_paths': []},
+                [SimpleNamespace(key='kernel', head='pinned')], [hooks_hunk], {},
+            )
+            c_agent.location_handoff = SimpleNamespace(
+                flag_support={},
+                controller=SimpleNamespace(by_key={'kernel': c_repo}, _owner=lambda p: (c_repo, p.removeprefix('kernel/'))),
+                target_content=lambda p: hooks_c,
+            )
+            excl = c_agent._exclusion_evidence(
+                {'id': hooks_hunk['id'], 'reason': 'evidence=no_target_counterpart tools=abc123def456'}, hooks_hunk)
+            self.assertTrue(excl['ok'], excl)
+            c_agent.record = {'required_affected_units': [hooks_hunk['id']]}
+            self.assertFalse(c_agent._exclusion_evidence(
+                {'id': hooks_hunk['id'], 'reason': 'evidence=no_target_counterpart tools=abc123def456'}, hooks_hunk)['ok'])
+
+            # 3) _finish clears stale failure fields when a later round succeeds:
+            pfa = object.__new__(ProjectFirstAgent)
+            pfa.record = {
+                'status': 'REPLANNING', 'impact_decision': 'AFFECTED',
+                'completion_blocked_by': 'MIGRATION_SCOPE_UNRESOLVED',
+                'location_gaps': [{'unit_id': 'f002-h001'}],
+                'migration_scope_error': 'old error',
+                'impact_analysis': {'status': 'CONFIRMED'},
+                'rounds': [{'record': str(root / 'r03.json'), 'projects': ['kernel']}],
+            }
+            pfa._save = lambda: None
+            done = pfa._finish({'status': 'PATCH_UNVERIFIED', 'impact_decision': 'AFFECTED'})
+            self.assertNotIn('completion_blocked_by', done)
+            self.assertNotIn('location_gaps', done)
+            self.assertNotIn('migration_scope_error', done)
 
 
 if __name__ == '__main__':
