@@ -1011,6 +1011,29 @@ class AospBackportAgent(CausalityChecks):
                     return {'ok': True, 'category': category, 'tool_uids': [], 'controller_evidence': receipt}
                 mapped_targets = (self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
                                   if self.mapping_plan is not None else [])
+                donor_path = hunk.get('path', '')
+                has_edit_target = any(t.get('action') == 'edit' for t in mapped_targets)
+                if (donor_path and donor_path.endswith('.aconfig') and not has_edit_target
+                        and self._target_baseline_lines(donor_path) is None):
+                    controller = self.location_handoff.controller
+                    units_by_id = {u['id']: u for u in controller.units}
+                    if hunk['id'] in units_by_id and units_by_id[hunk['id']].get('before'):
+                        from .flag_cleanup import check_flag_cleanup
+                        source_unit = units_by_id[hunk['id']]
+                        peers = [u for uid, u in units_by_id.items()
+                                 if uid != hunk['id'] and u.get('before')
+                                 and u.get('source_id') == source_unit.get('source_id')]
+                        for peer in peers:
+                            entries = [{'unit_id': u['id'], 'revision': 'source_parent',
+                                        'line_start': min(u['before']), 'line_end': max(u['before'])}
+                                       for u in (source_unit, peer)]
+                            try:
+                                auto_receipt = check_flag_cleanup(controller, source_unit, [peer], entries)
+                                self.location_handoff.flag_support[hunk['id']] = auto_receipt
+                                return {'ok': True, 'category': category, 'tool_uids': [],
+                                        'controller_evidence': auto_receipt}
+                            except AssessmentError:
+                                continue
                 if mapped_targets:
                     paths = ', '.join(sorted({t['path'] for t in mapped_targets}))
                     return {'ok': False, 'category': category,
@@ -1018,28 +1041,7 @@ class AospBackportAgent(CausalityChecks):
                                       f"target region(s) in {paths}. Exclude it with "
                                       "evidence=semantic_equivalence or already_present backed by "
                                       "view-code on its mapped target region")}
-                donor_path = hunk.get('path', '')
                 if donor_path and self._target_baseline_lines(donor_path) is None:
-                    controller = self.location_handoff.controller
-                    units_by_id = {u['id']: u for u in controller.units}
-                    if donor_path.endswith('.aconfig') and hunk['id'] in units_by_id:
-                        from .flag_cleanup import check_flag_cleanup
-                        source_unit = units_by_id[hunk['id']]
-                        peers = [u for uid, u in units_by_id.items()
-                                 if uid != hunk['id'] and u.get('before')
-                                 and u.get('source_id') == source_unit.get('source_id')]
-                        if source_unit.get('before'):
-                            for peer in peers:
-                                entries = [{'unit_id': u['id'], 'revision': 'source_parent',
-                                            'line_start': min(u['before']), 'line_end': max(u['before'])}
-                                           for u in (source_unit, peer)]
-                                try:
-                                    auto_receipt = check_flag_cleanup(controller, source_unit, [peer], entries)
-                                    self.location_handoff.flag_support[hunk['id']] = auto_receipt
-                                    return {'ok': True, 'category': category, 'tool_uids': [],
-                                            'controller_evidence': auto_receipt}
-                                except AssessmentError:
-                                    continue
                     if _is_test_or_fixture_path(donor_path):
                         return {'ok': True, 'category': category, 'tool_uids': [],
                                 'controller_evidence': 'missing_target_test_path'}

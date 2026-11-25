@@ -255,11 +255,16 @@ class PipelineOptimizationsTest(unittest.TestCase):
             )
             self.assertIn('f001-h001', receipts)
 
-            # Also verify automatic controller fallback when flag_support was omitted in handoff:
+            # Also verify automatic controller fallback when flag_support was omitted in handoff
+            # even if f001-h001 carries a read_dependency context region on Guard.java:
             agent = object.__new__(AospBackportAgent)
             agent.location_handoff = SimpleNamespace(flag_support={}, controller=controller)
             agent.mapping_plan = MappingPlan.create({'units': [
-                {'id': u['id'], 'status': 'UNLOCATED', 'targets': []} for u in units
+                {'id': u['id'], 'status': 'LOCATED' if u['id'] == 'f001-h001' else 'UNLOCATED',
+                 'targets': [{'path': 'system/bt/Guard.java', 'symbol': 'check', 'line_start': 1,
+                              'line_end': 3, 'action': 'read_dependency', 'relationship': 'dependency',
+                              'reason': 'consumer context'}] if u['id'] == 'f001-h001' else []}
+                for u in units
             ], 'writable_paths': []}, [repo], units, {})
             agent.mapping_repository = 'system/bt'
             agent._target_baseline_lines = lambda p: None if p.endswith('.aconfig') else ['line']
