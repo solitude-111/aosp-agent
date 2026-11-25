@@ -23,14 +23,15 @@ REVIEW_SCHEMA = obj({'regions': array(obj({
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['state_evidence'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['needed_target_citations'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['removed_baseline_lines'] = array(LINE)
-MAX_CONTEXT = 48 * 1024
+MAX_CONTEXT = 64 * 1024
 STATEMENTS = {'if_statement', 'return_statement', 'throw_statement',
               'expression_statement', 'local_variable_declaration'}
 
 
-def _direct_sites(source, method, blocks, region):
+def _direct_sites(source, method, blocks, region, baseline_bounds=None):
+    low, high = baseline_bounds or (region['line_start'], region['line_end'])
     changed = set().union(*(lines for first, last, lines in blocks
-                            if region['line_start'] <= first <= last <= region['line_end']))
+                            if low <= first <= last <= high))
     return sorted({source.first(node) for node in walk(method)
                    if node.type in STATEMENTS and source.first(node) in changed})
 
@@ -128,8 +129,12 @@ def _method_evidence(before, after, blocks, region):
     typed = region.get('region_kind') in ('method', 'constructor')
     methods = before.overlapping_callables(start, end) if typed else before.overlapping_methods(start, end)
     named = [m for m in methods if method_name(m) == mapped_name(region['symbol'])]
+    baseline_bounds = None
     if len(methods) == 1 and before.first(methods[0]) <= start <= end <= before.last(methods[0]):
         old = methods[0]
+        # Credit edits anywhere inside this sole mapped method even if the
+        # location mapping quoted only a narrower sub-range inside its body.
+        baseline_bounds = (before.first(old), before.last(old))
     elif len(named) == 1:
         # Older saved plans can span siblings. Credit only the named
         # declaration's intersection with the pinned mapping.
@@ -145,7 +150,7 @@ def _method_evidence(before, after, blocks, region):
     new = matches[0]
     detail = {'baseline': before.snippet(old), 'candidate': after.snippet(new),
               'effective_range': [region['line_start'], region['line_end']]}
-    direct = _direct_sites(after, new, blocks, region)
+    direct = _direct_sites(after, new, blocks, region, baseline_bounds=baseline_bounds)
     if direct:
         return {**detail, 'kind': 'direct_edit', 'added_executable_lines': direct}, None
     if region.get('region_kind') == 'constructor':
@@ -570,7 +575,7 @@ def collect_regions(agent, claims, candidate_patch):
                 row['error'] = error
                 continue
             request.update(detail)
-            region_limit = 16 if cpp_equivalent else 8
+            region_limit = 16
             if len(requests) >= region_limit or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT:
                 row['error'] = 'mapped coverage proof exceeds its bounded source window'
                 continue
@@ -622,8 +627,30 @@ def _compact_cpp_review(payload):
             related[index] = {**hunk, 'patch': ''.join(lines[start:])}
 
 
+def _dedupe_repeated_snippets(requests):
+    """Reference repeated large baseline/candidate method excerpts by first requesting region id."""
+    seen = {}
+    compacted = []
+    for request in requests:
+        entry = dict(request)
+        for role in ('baseline', 'candidate'):
+            snippet = entry.get(role)
+            if (isinstance(snippet, dict) and isinstance(snippet.get('excerpt'), str)
+                    and len(snippet['excerpt']) > 512):
+                key = (role, snippet.get('first_line'), snippet.get('last_line'), snippet['excerpt'])
+                owner = seen.get(key)
+                if owner is not None:
+                    entry[role] = {'first_line': snippet['first_line'],
+                                   'last_line': snippet['last_line'], 'same_as': owner}
+                else:
+                    seen[key] = request['id']
+        compacted.append(entry)
+    return compacted
+
+
 def _review_payload(requests):
     """Store shared C++ evidence once without omitting any bounded excerpts."""
+    requests = _dedupe_repeated_snippets(requests)
     if not any(r['kind'] == 'cpp_equivalent_direct_edit' for r in requests):
         return json.dumps(requests, ensure_ascii=False)
     shared_context, related_hunks, regions = [], [], []
@@ -729,7 +756,7 @@ candidate_lines must cite the declaration first_line, and state_evidence must ci
 indices for the set, guard_read, and clear roles on the same bound receiver. Missing ordering, identity,
 or release proof is UNRESOLVED.
 If behavior depends on an omitted implementation, path, release condition or unproven ordering, use
-UNRESOLVED. Explain the actual obligation in reason. For COVERED, candidate_lines must include
+UNRESOLVED. When baseline or candidate has same_as:<id>, reuse the identically numbered source excerpt shown for region <id>. Explain the actual obligation in reason. For COVERED, candidate_lines must include
 a listed added_executable_lines entry for direct_edit, or the first_line of every guard for
 guarded_callers. For UNRESOLVED the list may be empty.
 Return every supplied id exactly once. Do not edit or claim build or runtime validation.

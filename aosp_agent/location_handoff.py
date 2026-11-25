@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 
+from .case import validate_relative_path
 from .diff_prompts import ASSESSMENT_SCHEMA, EVIDENCE, LINE, STRING, TARGET, array, compact_location, enum, obj
 from .discovery import RepositoryReadConstraintError
 from .engine import AssessmentError
@@ -124,24 +125,75 @@ def _compact_impact_challenge(details):
     return result
 
 
-def _check_catalog_requests(controller, requests):
+def _catalog_request_errors(controller, requests):
     catalog_projects = getattr(controller, 'catalog_projects', None)
     if catalog_projects is None:
-        return
+        return []
+    errors = []
     for index, req in enumerate(requests):
         repo = req['repository']
         if repo not in catalog_projects:
-            error = AssessmentError(
+            message = (
                 f"requested repository '{repo}' does not exist in the pinned target manifest catalogue; "
                 'choose an existing project key from project-catalog.json, or leave repository_requests: [] '
                 'and targets: [] when the donor artifact (such as a deleted .aconfig declaration) has no target counterpart'
             )
-            error.diagnostic = {'category': 'SCOPE_REQUEST_INVALID',
-                                'path': f'/repository_requests/{index}/repository', 'message': str(error)}
-            raise error
+            errors.append({
+                'path': f'/repository_requests/{index}/repository',
+                'error': message,
+                'diagnostic': {'category': 'SCOPE_REQUEST_INVALID',
+                               'path': f'/repository_requests/{index}/repository', 'message': message},
+            })
+    return errors
+
+
+def _check_catalog_requests(controller, requests):
+    errors = _catalog_request_errors(controller, requests)
+    if not errors:
+        return
+    error = AssessmentError(errors[0]['error'] if len(errors) == 1
+                            else '; '.join(entry['error'] for entry in errors))
+    error.diagnostic = errors[0]['diagnostic']
+    raise error
+
+
+def _qualify_unique_repo_paths(controller, raw):
+    """Deterministically prepend `<repo.key>/` when an unprefixed path exists in one admitted repo."""
+    if not isinstance(raw, dict):
+        return raw
+    repos = tuple(getattr(controller, 'repos', ()) or ())
+    if not repos:
+        return raw
+    prefixes = tuple(repo.key + '/' for repo in repos)
+
+    def qualify(path):
+        if not isinstance(path, str) or any(path.startswith(prefix) for prefix in prefixes):
+            return path
+        try:
+            normalized = validate_relative_path(path)
+        except ValueError:
+            return path
+        owners = [repo for repo in repos if normalized in getattr(repo, 'files', ())]
+        return f'{owners[0].key}/{normalized}' if len(owners) == 1 else path
+
+    candidate = deepcopy(raw)
+    for unit in candidate.get('units', ()):
+        if not isinstance(unit, dict):
+            continue
+        for target in unit.get('targets', ()):
+            if isinstance(target, dict) and 'path' in target:
+                target['path'] = qualify(target['path'])
+        for citation in unit.get('evidence', ()):
+            if isinstance(citation, dict) and citation.get('origin') == 'target' and 'path' in citation:
+                citation['path'] = qualify(citation['path'])
+    for row in candidate.get('new_files', ()):
+        if isinstance(row, dict) and 'anchor_path' in row:
+            row['anchor_path'] = qualify(row['anchor_path'])
+    return candidate
 
 
 def ground_locations(controller, raw, *, unassociated=None):
+    raw = _qualify_unique_repo_paths(controller, raw)
     _shape(raw, LOCATION_SCHEMA)
     source = {unit['id']: unit for unit in controller.units}
     if len(raw['units']) != len(source) or {unit['id'] for unit in raw['units']} != set(source):
@@ -181,10 +233,31 @@ def ground_locations(controller, raw, *, unassociated=None):
                 return donor_members[ident]
             normalize_java_target(unit, target, lines, java_sources, import_units[ident], adds_callable)
 
-    controller.mapper._check_all_evidence(validation, source, excluded_unit_evidence=excluded,
-                                          normalize_target=normalize_target)
-    _check_catalog_requests(controller, raw['repository_requests'])
-    scope = check_scope(controller, {'repository_requests': raw['repository_requests']})
+    batched_errors = []
+    try:
+        controller.mapper._check_all_evidence(validation, source, excluded_unit_evidence=excluded,
+                                              normalize_target=normalize_target)
+    except MappingEvidenceError as exc:
+        batched_errors.extend(exc.errors)
+    catalog_errors = _catalog_request_errors(controller, raw['repository_requests'])
+    batched_errors.extend({'path': entry['path'], 'error': entry['error']} for entry in catalog_errors)
+    scope = None
+    try:
+        scope = check_scope(controller, {'repository_requests': raw['repository_requests']})
+    except AssessmentError as exc:
+        if not batched_errors:
+            raise
+        batched_errors.append({'path': '/repository_requests', 'error': str(exc)})
+    if batched_errors:
+        if len(catalog_errors) == 1 and len(batched_errors) == 1:
+            error = AssessmentError(catalog_errors[0]['error'])
+            error.diagnostic = catalog_errors[0]['diagnostic']
+            raise error
+        if len(catalog_errors) == len(batched_errors):
+            error = AssessmentError('; '.join(entry['error'] for entry in catalog_errors))
+            error.diagnostic = catalog_errors[0]['diagnostic']
+            raise error
+        raise MappingEvidenceError(batched_errors[:32])
     anchors, writable = set(), set()
     for unit in units:
         for target in unit['targets']:
@@ -318,9 +391,12 @@ def locate(controller, inventory, location, max_attempts):
     from .retrieval import ACTIVE_BUDGET
     from .sdk_runtime import CodexRuntimeError
 
+    admitted_repos = sorted(repo.key for repo in getattr(controller, 'repos', ()))
     prompt = ('''Locate target code on the pinned commits. Work read-only.
 Return every donor unit ID once. Map its counterpart, callers and dependencies to exact
 repository-prefixed paths and line ranges with short pinned target excerpts inside each range.
+Prefix every target and target evidence path with one of the admitted repository keys listed below
+(<repository-key>/<relative-path>); never emit unprefixed paths.
 Use names observed in the target. When the donor API is missing, look for the older operation,
 its entrypoint or caller. Do not invent a matching declaration. Mark possible edits as edit
 and other evidence as read_dependency. For a needed new helper, quote the boundary between
@@ -331,9 +407,14 @@ unit. For a required dependency, map its region as read_dependency and cite the 
 Report unmapped units with empty targets and a specific
 location_notes. Use the write project's key as primary_repository, or a grounded read project
 when no edit is known. Leave it empty when no anchor exists. Request a missing project only
-with evidence from loaded pinned source or the supplied donor diff. Search bounded paths first.
+with evidence from loaded pinned source or the supplied donor diff. Never guess unverified module,
+split, or APEX repository names in repository_requests (especially Android 14+ .aconfig paths or
+packages/modules/* projects that did not exist in older target baselines): only request a project
+if its exact key exists in the pinned target manifest catalogue; otherwise map targets: [],
+leave repository_requests: [], and explain the absence in location_notes. Search bounded paths first.
 Do not judge affectedness, prove a vulnerability chain, or edit files.
 '''
+              + '\nAdmitted repositories: ' + json.dumps(admitted_repos, ensure_ascii=False)
               + '\nInventory: ' + json.dumps(inventory, ensure_ascii=False)
               + '\nLocation hints: ' + json.dumps(compact_location(location), ensure_ascii=False)
               + '\nDonor diff:\n' + controller.diff + controller._donor_tools_context())
@@ -365,13 +446,19 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             unassociated = []
             try:
                 if raw is None:
-                    raw = _merge_seeded_units(controller, controller._turn(runtime, prompt, LOCATION_SCHEMA, read_only=True))
+                    raw = _qualify_unique_repo_paths(
+                        controller,
+                        _merge_seeded_units(controller, controller._turn(runtime, prompt, LOCATION_SCHEMA, read_only=True)),
+                    )
                 else:
                     if execution is not None:
                         execution.charge('report_corrections', phase='LOCATION')
                     correction = controller._turn(runtime, prompt, REPAIR_SCHEMA, read_only=True)
                     _write(controller.run_dir / f'location-repair-{attempt}.json', correction)
-                    raw = _merge_seeded_units(controller, apply_repair(raw, correction, schema=LOCATION_SCHEMA))
+                    raw = _qualify_unique_repo_paths(
+                        controller,
+                        _merge_seeded_units(controller, apply_repair(raw, correction, schema=LOCATION_SCHEMA)),
+                    )
                 errors = []
                 _write(controller.run_dir / f'location-attempt-{attempt}.json', raw)
                 grounded = ground_locations(controller, raw, unassociated=unassociated)

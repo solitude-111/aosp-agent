@@ -813,6 +813,266 @@ class PipelineOptimizationsTest(unittest.TestCase):
             self.assertNotIn('location_gaps', done)
             self.assertNotIn('migration_scope_error', done)
 
+    def test_stability_fixes_location_batching_java_direct_edit_and_read_dependency_guidance(self):
+        from aosp_agent.location_handoff import _qualify_unique_repo_paths, ground_locations, locate
+        from aosp_agent.mapped_coverage import _method_evidence, _review_payload, collect_regions
+        from aosp_agent.mapping_plan import MappingEvidenceError, MappingPlanner
+        from aosp_agent.java_regions import JavaSource
+        from aosp_agent.hunk_scope import change_blocks
+        from aosp_agent.discovery import Repository, diff_units
+        from aosp_agent.prompts import backport_prompt
+        from aosp_agent.case import Case
+        from engine_fixtures import GitFixture, git
+
+        # 1) Unique unprefixed path auto-qualification + batched evidence & catalog errors in ground_locations:
+        with GitFixture() as fx:
+            source = 'class Prod {\n  void run() {\n    work();\n  }\n}\n'
+            (fx.repo / 'src/Prod.java').parent.mkdir(parents=True, exist_ok=True)
+            (fx.repo / 'src/Prod.java').write_text(source)
+            git(fx.repo, 'add', 'src/Prod.java')
+            git(fx.repo, 'commit', '-qm', 'add Prod.java')
+            head = git(fx.repo, 'rev-parse', 'HEAD')
+            repo = Repository('frameworks/base', fx.repo, head, {'src/Prod.java': '100644'})
+            prod_diff = _unified_diff('src/Prod.java', source, source.replace('work();', 'check();'))
+            units = diff_units(prod_diff)
+            mapper = MappingPlanner([repo], units)
+            from contextlib import nullcontext
+            controller = SimpleNamespace(
+                repos=[repo], units=units, mapper=mapper, _owner=mapper._owner, donor={},
+                catalog_projects={'frameworks/base'}, record={}, run_dir=fx.root,
+                diff=prod_diff, backend_impact_seed={},
+                location_feedback=None, location_seed=None,
+                _donor_tools_context=lambda: '', _save=lambda: None,
+                _runtime=lambda *_a: nullcontext(SimpleNamespace(start=lambda *a: None)),
+            )
+            unprefixed = {
+                'primary_repository': 'frameworks/base',
+                'units': [{
+                    'id': units[0]['id'],
+                    'targets': [{'path': 'src/Prod.java', 'symbol': 'run', 'line_start': 2, 'line_end': 4,
+                                 'action': 'edit', 'relationship': 'same_function', 'reason': 'ok'}],
+                    'evidence': [{'origin': 'target', 'path': 'src/Prod.java', 'line_start': 2, 'line_end': 4,
+                                  'excerpt': 'void run() {', 'claim': 'entry'}],
+                    'location_notes': 'auto qualify',
+                }],
+                'new_files': [],
+                'repository_requests': [],
+            }
+            qualified = ground_locations(controller, unprefixed)
+            self.assertEqual(qualified['units'][0]['targets'][0]['path'], 'frameworks/base/src/Prod.java')
+            # Ambiguous across two repos stays untouched:
+            controller_two = SimpleNamespace(repos=[
+                repo,
+                SimpleNamespace(key='packages/modules/Other', files={'src/Prod.java'}),
+            ])
+            self.assertEqual(_qualify_unique_repo_paths(controller_two, unprefixed)['units'][0]['targets'][0]['path'],
+                             'src/Prod.java')
+
+            # Batched target error + invalid catalog request surface together in one attempt:
+            both_bad = {
+                **unprefixed,
+                'units': [{
+                    **unprefixed['units'][0],
+                    'evidence': [{'origin': 'target', 'path': 'frameworks/base/src/Prod.java',
+                                  'line_start': 2, 'line_end': 4, 'excerpt': 'WRONG EXCERPT', 'claim': 'c'}],
+                }],
+                'repository_requests': [{
+                    'repository': 'packages/modules/Bluetooth',
+                    'unit_id': units[0]['id'],
+                    'reason': 'guess',
+                    'evidence': unprefixed['units'][0]['evidence'],
+                }],
+            }
+            with self.assertRaises(MappingEvidenceError) as raised:
+                ground_locations(controller, both_bad)
+            paths = {err['path'] for err in raised.exception.errors}
+            self.assertTrue(any(p.startswith('/units/0/') for p in paths), paths)
+            self.assertIn('/repository_requests/0/repository', paths)
+
+            # locate() prompt embeds admitted repository keys and anti-hallucination warning:
+            captured = []
+            controller.grounded_location = None
+            controller._protect = lambda p: controller.protected.__setitem__(p, 'sha')
+            controller.protected = {}
+            controller._turn = lambda _rt, p, *_a, **_kw: (captured.append(p), unprefixed)[1]
+            controller.execution_budget = None
+            with TemporaryDirectory() as tmp:
+                controller.run_dir = Path(tmp)
+                loc_hints = {'issues': [], 'source_history': {}, 'target_history': [], 'units': []}
+                grounded = locate(controller, {'repositories': ['frameworks/base']}, loc_hints, 1)
+            self.assertIsNotNone(grounded)
+            self.assertIn('Admitted repositories: ["frameworks/base"]', captured[0])
+            self.assertIn('.aconfig', captured[0])
+
+        # 2) _read_dependency_absent_construct handles pure additions calling existing helpers + aligns prompt/error:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hooks_c = (
+                'struct file_security_struct *selinux_file(const struct file *file);\n'
+                'static int selinux_file_alloc_security(struct file *file) { return 0; }\n'
+                'static int selinux_mmap_file(struct file *file, unsigned long prot) {\n  return 0;\n}\n'
+            )
+            add_absent = _unified_diff(
+                'security/selinux/hooks.c',
+                hooks_c,
+                hooks_c.replace(
+                    'static int selinux_file_alloc_security(struct file *file) { return 0; }',
+                    'static int selinux_file_alloc_security(struct file *file) { return 0; }\n'
+                    'static int selinux_backing_file_alloc(struct file *backing_file, const struct file *user_file) {\n'
+                    '  struct backing_file_security_struct *bfsec = selinux_backing_file(backing_file);\n'
+                    '  bfsec->uf_sid = selinux_file(user_file)->sid;\n'
+                    '  return 0;\n}',
+                ),
+            )
+            mod_existing = _unified_diff(
+                'security/selinux/hooks.c',
+                hooks_c,
+                hooks_c.replace('static int selinux_mmap_file(struct file *file, unsigned long prot)',
+                                'static int selinux_mmap_file(struct file *file, unsigned long reqprot)'),
+            )
+            h_absent = split_hunks(add_absent)[0]
+            h_mod = split_hunks(mod_existing)[0]
+            (root / 'tool-usage.jsonl').write_text(json.dumps({
+                'uid': 'feed1234abcd', 'cmd': 'view-code', 'returncode': 0,
+                'args': {'repo': 'target', 'path': 'security/selinux/hooks.c', 'start': '1', 'end': '5'},
+            }) + '\n')
+            c_repo = SimpleNamespace(key='kernel', files={'security/selinux/hooks.c'}, read=lambda _p: hooks_c)
+            c_agent = object.__new__(AospBackportAgent)
+            c_agent.run_dir = root
+            c_agent.record = {'required_affected_units': []}
+            c_agent.mapping_repository = 'kernel'
+            c_agent.mapping_plan = MappingPlan.create(
+                {'units': [
+                    {'id': h_absent['id'], 'status': 'AFFECTED', 'invariant': 'inv1',
+                     'targets': [{'path': 'kernel/security/selinux/hooks.c', 'symbol': 'selinux_file_alloc_security',
+                                  'line_start': 1, 'line_end': 5, 'action': 'read_dependency',
+                                  'relationship': 'dependency', 'reason': 'no backing file hook'}]},
+                    {'id': h_mod['id'], 'status': 'AFFECTED', 'invariant': 'inv2',
+                     'targets': [{'path': 'kernel/security/selinux/hooks.c', 'symbol': 'selinux_mmap_file',
+                                  'line_start': 3, 'line_end': 5, 'action': 'read_dependency',
+                                  'relationship': 'same_function', 'reason': 'existing hook'}]},
+                ], 'writable_paths': []},
+                [SimpleNamespace(key='kernel', head='pinned')], [h_absent, h_mod], {},
+            )
+            c_agent.location_handoff = SimpleNamespace(
+                flag_support={},
+                controller=SimpleNamespace(by_key={'kernel': c_repo}, _owner=lambda p: (c_repo, p.removeprefix('kernel/'))),
+                target_content=lambda p: hooks_c,
+            )
+            self.assertTrue(c_agent._exclusion_evidence(
+                {'id': h_absent['id'], 'reason': 'evidence=no_target_counterpart tools=feed1234abcd'}, h_absent)['ok'])
+            self.assertFalse(c_agent._exclusion_evidence(
+                {'id': h_mod['id'], 'reason': 'evidence=no_target_counterpart tools=feed1234abcd'}, h_mod)['ok'])
+            impl_err = c_agent._implemented_hunk_evidence(h_absent, 'dummy')['error']
+            self.assertIn('no_target_counterpart', impl_err)
+
+            bp = backport_prompt(
+                Case(cve='CVE-TEST', project='kernel', repository='kernel',
+                     source_commit='c1', source_parent='p1', target_commit='HEAD',
+                     files=('security/selinux/hooks.c',)),
+                'assessment', add_absent, 'starting', 'message',
+            )
+            self.assertIn('read_dependency', bp)
+            self.assertIn('no_target_counterpart', bp)
+
+        # 3) Narrow Java method sub-range gets direct_edit, adjacent member insertion doesn't trigger false OUTSIDE_MAPPING,
+        # and >8 Java regions deduplicate identical large method excerpts via same_as:
+        java_before = (
+            'class Starter {\n'
+            '  void helper() {\n    start();\n  }\n'
+            '  int shouldAbort(int uid) {\n'
+            '    int a = 1;\n'
+            '    int b = 2;\n'
+            '    int c = 3;\n'
+            '    // ' + ('x' * 700) + '\n'
+            '    return callSite(uid);\n'
+            '  }\n'
+            '  int callSite(int uid) { return uid; }\n'
+            '}\n'
+        )
+        java_after = java_before.replace('    return callSite(uid);', '    if (uid < 0) return 1;\n    return callSite(uid);')
+        cand_patch = _unified_diff('Starter.java', java_before, java_after)
+        blocks = [(a, b, {row['new_line'] for row in rows if row['marker'] == '+'})
+                  for a, b, rows in change_blocks(cand_patch)]
+        sub_region = {'path': 'Starter.java', 'symbol': 'shouldAbort', 'line_start': 5, 'line_end': 6,
+                      'region_kind': 'method', 'action': 'edit', 'relationship': 'same_function'}
+        detail, err = _method_evidence(JavaSource('Starter.java', java_before),
+                                       JavaSource('Starter.java', java_after), blocks, sub_region)
+        self.assertIsNone(err)
+        self.assertEqual(detail['kind'], 'direct_edit')
+        self.assertTrue(detail['added_executable_lines'])
+
+        # >8 Java regions in collect_regions + _review_payload deduplication:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'Starter.java').write_text(java_after)
+            fake_hunks = []
+            plan_units = []
+            claims = []
+            for idx in range(1, 11):
+                uid = f'f001-h{idx:03d}'
+                fake_hunks.append({'id': uid, 'path': 'Starter.java',
+                                   'old_path': 'Starter.java', 'new_path': 'Starter.java',
+                                   'patch': f'@@ -6,1 +6,1 @@\n-    int a = {idx};\n+    int a = {idx + 10};\n'})
+                plan_units.append({'id': uid, 'status': 'AFFECTED', 'invariant': 'Guard start.',
+                                   'targets': [{'path': 'repo/Starter.java', 'symbol': 'shouldAbort',
+                                                'line_start': 5, 'line_end': 6, 'action': 'edit',
+                                                'relationship': 'same_function', 'reason': 'r'}]})
+                claims.append({'id': uid, 'target_evidence': {
+                    'required': True, 'ok': False,
+                    'regions': [{'ok': False, 'mapping': plan_units[-1]['targets'][0]}],
+                }})
+            j_agent = object.__new__(AospBackportAgent)
+            j_agent.worktree = root
+            j_agent.mapping_repository = 'repo'
+            j_agent._current_hunks = fake_hunks
+            j_agent._artifact_baseline_text = lambda _p: java_before
+            j_agent.mapping_plan = MappingPlan.create(
+                {'units': plan_units, 'writable_paths': ['repo/Starter.java']},
+                [SimpleNamespace(key='repo', head='pinned')], fake_hunks, {},
+            )
+            reqs = collect_regions(j_agent, claims, cand_patch)
+            self.assertEqual(len(reqs), 10)
+            payload = json.loads(_review_payload(reqs))
+            self.assertEqual(payload[1]['baseline']['same_as'], 'f001-h001:1')
+            self.assertEqual(payload[1]['candidate']['same_as'], 'f001-h001:1')
+
+        # Partial in-scope bind_changes with adjacent pure addition does not block with site_binding OUTSIDE_MAPPING:
+        tracker_before = (
+            'class Tracker {\n'
+            '  boolean hasVisible(int uid) {\n'
+            '    return match(uid, null);\n'
+            '  }\n'
+            '  boolean match(int uid, Object pred) { return false; }\n'
+            '}\n'
+        )
+        tracker_after = tracker_before.replace('    return match(uid, null);', '    return match(uid, wpc -> true);')
+        tracker_after = tracker_after.replace('  }\n', '  }\n  boolean hasVisibleNotPinned(int uid) {\n    return match(uid, null);\n  }\n', 1)
+        cand_tracker = _unified_diff('Tracker.java', tracker_before, tracker_after)
+        dh = split_hunks(cand_tracker)[0]
+        with TemporaryDirectory() as tmp:
+            t_root = Path(tmp)
+            (t_root / 'Tracker.java').write_text(tracker_after)
+            t_agent = object.__new__(AospBackportAgent)
+            t_agent.worktree = t_agent.run_dir = t_root
+            t_agent.record = {}
+            t_agent.case = SimpleNamespace(files=('Tracker.java',))
+            t_agent._current_hunks = [dh]
+            t_agent.mapping_repository = 'repo'
+            t_agent._artifact_baseline_text = lambda _p: tracker_before
+            t_agent._target_baseline_lines = lambda _p: tracker_before.splitlines()
+            t_agent.mapping_plan = MappingPlan.create(
+                {'units': [{'id': dh['id'], 'status': 'AFFECTED', 'invariant': 'Keep predicate.',
+                            'targets': [{'path': 'repo/Tracker.java', 'symbol': 'hasVisible',
+                                         'line_start': 2, 'line_end': 4, 'region_kind': 'method',
+                                         'action': 'edit', 'relationship': 'same_function', 'reason': 'r'}]}],
+                 'writable_paths': ['repo/Tracker.java']},
+                [SimpleNamespace(key='repo', head='pinned')], [dh], {},
+            )
+            ev = t_agent._implemented_hunk_evidence(dh, cand_tracker)
+            self.assertTrue(ev['ok'], ev)
+            self.assertNotIn('site_binding', ev['regions'][0])
+
 
 if __name__ == '__main__':
     unittest.main()

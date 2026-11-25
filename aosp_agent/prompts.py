@@ -660,12 +660,15 @@ one successful controlled-tool UID as `tools=<uid>[+<uid>]`; cite a target view/
 UID for already_present or semantic_equivalence. semantic_equivalence must name the
 identifier(s) of the equivalent target mechanism and that mechanism must execute on the
 path through the anchor site (the controller falsifies the claim against the target
-baseline: mechanisms in mutually exclusive branches or other functions are rejected). no_target_counterpart is valid only
-when the controller cannot map the donor path to any allowlisted target file — the
-claim is rejected outright when a normalized target file exists, so then port the
-hunk or use another category. When the donor path is genuinely unmapped and its
-applicability check already reported absence, cite `controller=missing_target_path`;
-otherwise cite a hunk-history/show-commit UID.
+baseline: mechanisms in mutually exclusive branches or other functions are rejected). Use
+no_target_counterpart when (a) the controller cannot map the donor path to any allowlisted target
+file (for an absent mapped-nowhere path reported by applicability check, cite
+`controller=missing_target_path`; otherwise cite a hunk-history/show-commit UID or flag-cleanup
+link), or (b) a non-required donor hunk maps only to read-only (`read_dependency`) target region(s)
+whose introduced hook, struct, field, or API does not exist anywhere in those target baseline files
+(cite a `view-code` UID on the mapped `read_dependency` region). When the unit is required in the
+edit plan or when its donor hook/anchor already has a counterpart or equivalent target mechanism,
+port the hunk or use semantic_equivalence / already_present instead.
 The controller verifies UID success and hunk relevance; one verified UID is sufficient,
 and uncertain supplemental UIDs must not be invented. An
 unsupported statement such as “outside CVE scope” is not evidence.

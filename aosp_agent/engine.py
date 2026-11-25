@@ -874,6 +874,14 @@ class AospBackportAgent(CausalityChecks):
                             return {'required': True, 'ok': True, 'regions': [],
                                     'targets': sorted(set(covered)),
                                     'match': f'new file created in mapping plan: {covered[0]}'}
+                absent_construct = self._read_dependency_absent_construct(hunk)
+                if absent_construct:
+                    return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
+                            'error': ('unit has no selected edit region in the mapping plan and its '
+                                      'introduced construct appears absent in the mapped target file; '
+                                      'declare need_not_ported with evidence=no_target_counterpart backed '
+                                      'by a view-code UID on its mapped read_dependency region (or '
+                                      'semantic_equivalence / already_present if equivalent target code handles it)')}
                 return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
                         'error': ('unit has no selected edit region in the mapping plan; declare '
                                   'need_not_ported with evidence=semantic_equivalence or already_present '
@@ -967,8 +975,32 @@ class AospBackportAgent(CausalityChecks):
                         start=scope['line_start'] if scope else 1,
                         end=scope['line_end'] if scope else None, indexed=analysis['site_index'])
                     if binding['status'] in ('AMBIGUOUS', 'OUTSIDE_MAPPING'):
-                        result['site_binding'] = binding
-                        continue
+                        matched_scope = None
+                        if binding['status'] == 'OUTSIDE_MAPPING' and scope is not None:
+                            unscoped = bind_changes(hunk.get('patch', ''), baseline,
+                                                    start=1, end=len(baseline) + 1,
+                                                    indexed=analysis['site_index'])
+                            if unscoped['status'] == 'BOUND':
+                                unit_regions = (
+                                    [r for r in self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
+                                     if r['action'] == 'edit' and r['status'] == 'AFFECTED' and r['path'] == target]
+                                    if self.mapping_plan is not None else [scope]
+                                )
+                                in_scope = [b for b in unscoped['blocks']
+                                            if scope['line_start'] <= b['line_start'] <= b['line_end'] <= scope['line_end']]
+                                outside = [b for b in unscoped['blocks'] if b not in in_scope]
+                                if in_scope and all(
+                                    any(r['line_start'] <= b['line_start'] <= b['line_end'] <= r['line_end']
+                                        for r in unit_regions)
+                                    or (not _changed_diff_lines(b['patch'], added=False)
+                                        and scope['line_start'] <= b['line_start'] <= scope['line_end'] + 1)
+                                    for b in outside
+                                ):
+                                    matched_scope = in_scope
+                        if matched_scope is None:
+                            result['site_binding'] = binding
+                            continue
+                        binding = {'status': 'BOUND', 'blocks': matched_scope}
                     if binding['status'] == 'BOUND':
                         region = scope or {'path': target, 'line_start': 1, 'line_end': len(baseline) + 1}
                         evidence = [self._implemented_hunk_evidence(
@@ -1040,6 +1072,65 @@ class AospBackportAgent(CausalityChecks):
         result["error"] = "no mapped target semantic evidence"
         return result
 
+    def _read_dependency_absent_construct(self, hunk: dict[str, Any],
+                                          mapped_targets: list[dict[str, Any]] | None = None) -> bool:
+        """True when a non-required read_dependency hunk introduces constructs absent in mapped target files."""
+        if not self.location_handoff or self.mapping_plan is None:
+            return False
+        if mapped_targets is None:
+            mapped_targets = self.mapping_plan.targets(self.mapping_repository, unit_id=hunk['id'])
+        if not mapped_targets or any(t.get('action') == 'edit' for t in mapped_targets):
+            return False
+        required_ids = set(getattr(self, 'record', {}).get('required_affected_units', ()))
+        if hunk['id'] in required_ids:
+            return False
+        patch = hunk.get('patch', '')
+        novel = [tok for tok in _novel_tokens(patch) if len(tok) >= 5]
+        if not novel:
+            return False
+        qualified_targets = [
+            f"{key}/{region['path']}"
+            for key in self.location_handoff.controller.by_key
+            for region in self.mapping_plan.targets(key, unit_id=hunk['id'])
+        ] or [f"{self.mapping_repository}/{t['path']}" for t in mapped_targets]
+        analyses = [
+            analysis for target in qualified_targets
+            if (analysis := self._target_baseline_analysis(target, qualified=True)) is not None
+        ]
+        if not analyses:
+            return False
+        removed_lines = _changed_diff_lines(patch, added=False)
+        for line in removed_lines:
+            norm = _normalized_code_line(_strip_comments(line))
+            if not norm:
+                continue
+            rem_tokens = [tok for tok in _semantic_tokens([_strip_comments(line)]) if len(tok) >= 5]
+            for analysis in analyses:
+                if norm in analysis['normalized'] or (
+                    rem_tokens and all(self._token_occurrences(analysis, tok) for tok in rem_tokens)
+                ):
+                    return False
+        if all(not self._token_occurrences(analysis, tok) for analysis in analyses for tok in novel):
+            return True
+        if removed_lines:
+            return False
+        added_lines = _changed_diff_lines(patch, added=True)
+        declared = {
+            match.group(1)
+            for line in added_lines
+            for match in _DECLARED_SOURCE_IDENTIFIER_RE.finditer(line)
+        }
+        if any(self._token_occurrences(analysis, sym) for analysis in analyses for sym in declared):
+            return False
+        characteristic = [
+            tok for tok in novel
+            if ('_' in tok or any(ch.isupper() for ch in tok[1:])) and len(tok) >= 8
+        ]
+        return any(
+            all(not self._token_occurrences(analysis, tok) for analysis in analyses)
+            for tok in characteristic
+        )
+
     def _exclusion_evidence(self, claim: dict[str, Any],
                             hunk: dict[str, Any] | None) -> dict[str, Any]:
         reason = claim.get("reason") or ""
@@ -1088,27 +1179,7 @@ class AospBackportAgent(CausalityChecks):
                                         'controller_evidence': auto_receipt}
                             except AssessmentError:
                                 continue
-                absent_construct = False
-                if mapped_targets:
-                    required_ids = set(getattr(self, 'record', {}).get('required_affected_units', ()))
-                    novel = [tok for tok in _novel_tokens(hunk.get('patch', '')) if len(tok) >= 5]
-                    if not has_edit_target and hunk['id'] not in required_ids and novel:
-                        qualified_targets = [
-                            f"{key}/{region['path']}"
-                            for key in self.location_handoff.controller.by_key
-                            for region in self.mapping_plan.targets(key, unit_id=hunk['id'])
-                        ] or [f"{self.mapping_repository}/{t['path']}" for t in mapped_targets]
-                        absent_in_target = all(
-                            not self._token_occurrences(analysis, tok)
-                            for target in qualified_targets
-                            if (analysis := self._target_baseline_analysis(target, qualified=True)) is not None
-                            for tok in novel
-                        )
-                        if absent_in_target and any(
-                            self._target_baseline_analysis(target, qualified=True) is not None
-                            for target in qualified_targets
-                        ):
-                            absent_construct = True
+                absent_construct = self._read_dependency_absent_construct(hunk, mapped_targets)
                 if not absent_construct:
                     if mapped_targets:
                         paths = ', '.join(sorted({t['path'] for t in mapped_targets}))
