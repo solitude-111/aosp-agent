@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from aosp_agent import discovery
 from aosp_agent.discovery import diff_units
+from aosp_agent.execution_budget import ExecutionBudget
+from aosp_agent.mapping_plan import MappingPlan
 from aosp_agent.project_catalog import Project, ProjectCatalog
 from aosp_agent.project_first import ProjectFirstAgent
 from engine_fixtures import GitFixture, git, BASELINE, FIXED
@@ -18,6 +20,54 @@ import test_diff_workflow as workflow
 
 
 class ProjectFirstTest(unittest.TestCase):
+    def test_replan_keeps_confirmed_edit_selection_and_clears_prior_blocker(self):
+        from aosp_agent.diff_engine import DiffBackportAgent
+        with GitFixture() as fx:
+            agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=self.catalog(fx),
+                                      repository_keys=['repo'], locate_first=True)
+            evidence = {'origin': 'target', 'path': 'repo/counter.py', 'line_start': 1,
+                        'line_end': 2, 'excerpt': BASELINE.strip(), 'claim': 'Pinned implementation.'}
+            target = {'path': 'repo/counter.py', 'line_start': 1, 'line_end': 2, 'symbol': 'clamp',
+                      'action': 'read_dependency', 'relationship': 'dependency', 'reason': 'Check the old implementation.'}
+            raw = {'primary_repository': 'repo', 'repository_requests': [], 'new_files': [], 'units': [
+                {'id': 'f001-h001', 'targets': [target], 'evidence': [evidence], 'location_notes': 'Grounded.'}]}
+
+            def run_round(controller, **kwargs):
+                if controller.run_dir.name == 'r01':
+                    checked = copy.deepcopy(raw)
+                    checked.update(writable_paths=['repo/counter.py'])
+                    unit = checked['units'][0]
+                    unit.update(invariant='Keep the count bounded.', status='AFFECTED')
+                    unit['targets'][0]['action'] = 'edit'
+                    controller.grounded_location = raw
+                    repositories = [SimpleNamespace(key='repo', head=fx.target)]
+                    controller.mapping_plan = MappingPlan.create(checked, repositories, controller.units, {})
+                    return {'status': 'VALIDATION_FAILED', 'impact_decision': 'AFFECTED',
+                            'completion_blocked_by': 'MIGRATION_SCOPE_UNRESOLVED'}
+                self.assertEqual(controller.location_seed['units'][0]['targets'][0]['action'], 'edit')
+                self.assertNotIn('invariant', controller.location_seed['units'][0])
+                return {'status': 'VALIDATION_FAILED', 'impact_decision': 'AFFECTED',
+                        'obligation_repairs_exhausted': True}
+
+            with patch.object(DiffBackportAgent, 'run', new=run_round):
+                result = agent.run()
+            self.assertEqual(len(result['rounds']), 2)
+            self.assertNotIn('completion_blocked_by', result)
+            self.assertEqual(result['effective_stage_limits']['candidate_attempts'], 8)
+
+    def test_a_resumed_case_keeps_its_previously_resolved_candidate_budget(self):
+        import hashlib
+        with GitFixture() as fx:
+            budget = ExecutionBudget(fx.run_root / 'previous', hashlib.sha256(self.source()).hexdigest(),
+                                     limits={'candidate_turns': 6})
+            budget.configure(budget.limits, {'candidate_attempts': 6, 'location_attempts': 3,
+                'impact_attempts': 3, 'max_stage_extensions': 1, 'extension_seconds': 300})
+            agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=self.catalog(fx),
+                                      repository_keys=['repo'], execution_budget=budget)
+            with patch.object(agent, '_run', return_value=agent.record):
+                result = agent.run()
+            self.assertEqual(result['effective_stage_limits']['candidate_attempts'], 6)
+
     def test_initial_routing_semantic_error_is_corrected_before_any_project_read(self):
         with GitFixture() as fx:
             catalog = self.catalog(fx)

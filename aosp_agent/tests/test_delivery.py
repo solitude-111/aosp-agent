@@ -84,6 +84,11 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(result['delivery_status'], 'READY_FOR_HANDOFF')
             self.assertEqual(result['review_status']['status'], 'STALE')
             self.assertEqual(result['build_validation']['status'], 'PASS')
+            missing = copy.deepcopy(result)
+            missing.pop('patch_replay')
+            update_delivery(missing)
+            self.assertEqual(missing['status'], 'PATCH_UNVERIFIED')
+            self.assertFalse(missing['build_validation']['replay_ok'])
             # A failed clean-target replay blocks VALIDATED even with build PASS.
             result['patch_replay'] = 'fail'
             agent._write_record()

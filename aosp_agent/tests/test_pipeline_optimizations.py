@@ -538,6 +538,7 @@ class PipelineOptimizationsTest(unittest.TestCase):
                     result = runtime.run('Inspect.', read_only=True)
             self.assertEqual(calls, ['timeout', 'completed'])
             self.assertEqual(result['status'], 'completed')
+            self.assertGreaterEqual(result['elapsed_seconds'], 0.05)
 
     def test_multi_region_edit_ceiling_allows_untouched_sibling_and_isolates_claim_reviews(self):
         with TemporaryDirectory() as tmp:
@@ -694,6 +695,7 @@ class PipelineOptimizationsTest(unittest.TestCase):
         handoff.location = loc
         handoff.primary = 'frameworks/base'
         handoff.impact_challenge = None
+        handoff.unknown_recheck = None
         handoff.unresolved = lambda child, blocked, msg='': (
             controller.record.update(completion_blocked_by=blocked), False)[1]
         detail = {'id': 'f001-h001', 'verdict': 'UNKNOWN', 'security_operation': 'op',

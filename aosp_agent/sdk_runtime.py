@@ -156,13 +156,13 @@ class CodexRuntime:
                  timeout_retries: int | None = None):
         if turn_timeout <= 0:
             raise ValueError("turn_timeout must be positive")
-        if timeout_retries is not None and (isinstance(timeout_retries, bool) or timeout_retries < 0):
+        if timeout_retries is not None and (type(timeout_retries) is not int or timeout_retries < 0):
             raise ValueError("timeout_retries must be a nonnegative integer")
         self.events_path = Path(events_path).resolve()
         self.model = model
         self.model_provider = model_provider
         self.turn_timeout = float(turn_timeout)
-        self.timeout_retries = (1 if turn_timeout >= 30 else 0) if timeout_retries is None else int(timeout_retries)
+        self.timeout_retries = (1 if turn_timeout >= 30 else 0) if timeout_retries is None else timeout_retries
         self.codex_path = codex_path
         self.reasoning_effort = reasoning_effort
         self.read_scope = read_scope
@@ -319,8 +319,9 @@ class CodexRuntime:
                        if self._deepseek_schema_compat and output_schema is not None
                        else output_schema)
         retries_left = self.timeout_retries if read_only and self._turn_count == 0 else 0
+        started = time.monotonic()
         while True:
-            started = time.monotonic()
+            attempt_started = time.monotonic()
             self._log("turn_requested", thread_id=self._thread.id, prompt=prompt,
                       sandbox="read_only" if read_only else "workspace_write",
                       permissions=self.read_scope.profile(read_only) if self.read_scope else None,
@@ -362,7 +363,7 @@ class CodexRuntime:
                             "JSON schema exactly: one JSON object only, valid syntax, no Markdown "
                             "fences, no commentary, no trailing characters.")
             result = self._call(self._consume(correction, read_only, wire_schema),
-                                timeout=max(0, self.turn_timeout - (time.monotonic() - started)))
+                                timeout=max(0, self.turn_timeout - (time.monotonic() - attempt_started)))
             output, failure = self._validated_output(result, output_schema, validator)
             if failure is not None:
                 error = CodexRuntimeError("Codex output does not satisfy the requested JSON schema: "

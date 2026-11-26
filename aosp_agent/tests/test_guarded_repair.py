@@ -6,7 +6,7 @@ import unittest
 
 from aosp_agent.discovery import diff_units
 from aosp_agent.engine import AospBackportAgent
-from aosp_agent.guarded_repair import guard_obligations, review_covers_contract
+from aosp_agent.guarded_repair import guard_obligations, review_covers_contract, review_source
 from aosp_agent.mapping_plan import MappingPlan
 from test_diff_workflow import QueueRuntime, diff
 
@@ -40,6 +40,17 @@ UPSTREAM = diff_units(diff(PATH, PARENT, FIX))[0]
 
 
 class GuardedRepairTest(unittest.TestCase):
+    def test_review_windows_identify_distinct_methods_even_in_one_diff_hunk(self):
+        before = 'class Controller {\n    void reset() { x = 0; }\n    void run() { use(x); }\n}\n'
+        after = before.replace('x = 0;', 'x = 1;').replace('use(x);', 'use(x + 1);')
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / PATH).write_text(after)
+            plan = SimpleNamespace(data=lambda: {'assessment': {'units': []}})
+            agent = SimpleNamespace(worktree=root, mapping_repository='repo', mapping_plan=plan)
+            windows = review_source(agent, [], diff(PATH, before, after))['candidate_windows']
+        methods = {(m['name'], m['line_start'], m['line_end']) for w in windows for m in w['methods']}
+        self.assertEqual(methods, {('reset', 2, 2), ('run', 3, 3)})
     def test_all_unchanged_guarded_statements_are_extracted(self):
         obligations = guard_obligations(UPSTREAM, PARENT, FIX)
         self.assertEqual([o['behavior']['excerpt'] for o in obligations], ['reconcile();', 'retainUntilSafe();'])

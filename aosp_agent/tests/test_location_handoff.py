@@ -29,6 +29,28 @@ def impact_reply(fx, decision, edits=None):
             'repository_requests': [], 'location_gaps': [], 'new_files': [], 'flag_cleanup_support': []}
 
 
+def source_gap_reply(fx):
+    reply = impact_reply(fx, 'UNKNOWN')
+    reply['impact']['proof_steps'][1]['resolved'] = True
+    reply['impact']['proof_steps'][2]['resolution'] = 'The pinned return is known, but the caller is unverified.'
+    reply['impact_gap'] = {'proof_step_id': 'downstream_harm', 'anchor_evidence_index': 1,
+                           'evidence_needed': 'pinned_source',
+                           'behavior_to_verify': 'Does the caller use the returned count directly?'}
+    return reply
+
+
+def cite_caller(fx, report, path, line):
+    impact = report['impact']
+    excerpt = (fx.repo / path).read_text().splitlines()[line - 1]
+    impact['evidence'].append({'revision': 'target', 'path': 'repo/' + path,
+                               'line_start': line, 'line_end': line, 'excerpt': excerpt,
+                               'claim': 'The caller compares the returned count directly.'})
+    index = len(impact['evidence'])
+    impact['proof_steps'][2]['evidence'].append(index)
+    if impact['status'] == 'AFFECTED':
+        impact['causal_chain']['target_harm_evidence'].append(index)
+
+
 def unassociated_reference(fx):
     path = 'verify_contract.py'
     excerpt = (fx.repo / path).read_text().splitlines()[0]
@@ -99,6 +121,33 @@ class LocationHandoffTest(unittest.TestCase):
             round_record = json.loads(Path(outcome['final_round_record']).read_text())
             self.assertEqual(round_record['source_search_paths'], {'repo': ['counter.py']})
 
+    def test_mapped_joint_failure_keeps_its_receipt_without_text_backend_retry(self):
+        with GitFixture() as fx:
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            failure = {'status': 'FAIL', 'commands': [
+                {'stage': 'android_module_build', 'returncode': 1, 'covers': ['repo']}]}
+            with patch('aosp_agent.joint_validation.verify_joint', return_value=failure), \
+                    patch('aosp_agent.text_backend.migrate_repository') as retry:
+                outcome, _, _ = self.execute(fx, response, verify=True, max_attempts=2, extras=[
+                    ('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.', write_counter(FIXED))])
+            retry.assert_not_called()
+            record = json.loads(Path(outcome['final_round_record']).read_text())
+            self.assertEqual(record['joint_verification'], failure)
+            self.assertEqual(record['status'], 'VALIDATION_FAILED')
+
+    def test_review_citations_alone_do_not_spend_another_candidate_turn(self):
+        from aosp_agent.engine import AospBackportAgent
+        with GitFixture() as fx:
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            report = {'ok': False, 'claims': [], 'contradictions': ['Ungrounded citation.'],
+                      'missing_declaration': False, 'citation_errors_only': True}
+            with patch.object(AospBackportAgent, '_check_hunk_results', return_value=report):
+                outcome, calls, _ = self.execute(fx, response, max_attempts=2, extras=[
+                    ('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.', write_counter(FIXED))])
+            self.assertEqual([call['read_only'] for call in calls].count(False), 1)
+            self.assertEqual(outcome['completion_blocked_by'], 'COVERAGE_REVIEW_UNRESOLVED')
+            self.assertEqual(outcome['patches']['repo']['replay'], 'pass')
+
     def test_unassociated_reference_is_logged_and_excluded_from_handoff(self):
         with GitFixture() as fx:
             candidate = location()
@@ -164,6 +213,95 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertIn('Return only base_sha256 and replacements', calls[2]['prompt'])
             record = Path(outcome['final_round_record']).parent
             self.assertEqual(json.loads((record / 'grounded-location.json').read_text()), location())
+
+    def test_unknown_with_grounded_gap_rechecks_before_opening_writes(self):
+        with GitFixture() as fx:
+            unknown = source_gap_reply(fx)
+            affected = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            cite_caller(fx, affected, 'check_upper.py', 3)
+            outcome, calls, scopes = self.execute(fx, unknown, max_rounds=2, extras=[
+                (affected, None),
+                ('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.', write_counter(FIXED)),
+            ])
+            self.assertEqual(outcome['status'], 'PATCH_UNVERIFIED', outcome)
+            self.assertEqual(outcome['impact_decision'], 'AFFECTED')
+            self.assertEqual([call['read_only'] for call in calls], [True, True, True, True, False])
+            self.assertTrue(all(not writable for _, writable in scopes[:-1]))
+            self.assertIn(unknown['impact_gap']['behavior_to_verify'], calls[3]['prompt'])
+            self.assertIn(unknown['impact']['evidence'][0]['claim'], calls[3]['prompt'])
+            first, last = (json.loads(Path(item['record']).read_text()) for item in outcome['rounds'])
+            self.assertEqual(first['replan_required'], 'IMPACT_RECHECK_REQUIRED')
+            self.assertEqual(first['impact_decision'], 'UNKNOWN')
+            self.assertTrue(last['location_reused'])
+            self.assertEqual(last['impact_recheck']['proof_step_id'], 'downstream_harm')
+            self.assertNotIn('gap', outcome['impact_analysis'])
+
+    def test_same_gap_without_new_evidence_stops_even_if_the_verdict_changes(self):
+        for decision in ('UNKNOWN', 'AFFECTED'):
+            with self.subTest(decision=decision), GitFixture() as fx:
+                unknown = source_gap_reply(fx)
+                repeated = (source_gap_reply(fx) if decision == 'UNKNOWN' else
+                            impact_reply(fx, decision, [{'unit_id': 'f001-h001', 'target_indices': [1]}]))
+                repeated['impact']['evidence'][0].update(path='repo/counter.py', line_start=2,
+                    excerpt=BASELINE.splitlines()[1].strip(), claim='The same return with narrower coordinates.')
+                outcome, calls, scopes = self.execute(fx, unknown, max_rounds=3, extras=[(repeated, None)])
+                self.assertEqual(outcome['status'], 'INCONCLUSIVE', outcome)
+                self.assertEqual(outcome['impact_decision'], 'UNKNOWN')
+                self.assertEqual(outcome['completion_blocked_by'], 'BACKEND_IMPACT_UNRESOLVED')
+                gap = outcome['impact_analysis']['gap']
+                self.assertEqual(gap['status'], 'NO_NEW_EVIDENCE')
+                self.assertEqual(gap['proof_step_id'], 'downstream_harm')
+                self.assertEqual(gap['behavior_to_verify'], unknown['impact_gap']['behavior_to_verify'])
+                self.assertEqual(len(outcome['rounds']), 2)
+                self.assertEqual(len(calls), 4)
+                self.assertTrue(all(call['read_only'] for call in calls))
+                self.assertTrue(all(not writable for _, writable in scopes))
+                self.assertFalse(outcome['patches'])
+                budget = json.loads(Path(outcome['execution_record']).with_name('execution-budget.json').read_text())
+                self.assertEqual(budget['consumed'].get('candidate_turns', 0), 0)
+
+    def test_a_rediscovered_citation_from_an_earlier_round_is_not_new_evidence(self):
+        with GitFixture() as fx:
+            first = source_gap_reply(fx)
+            second = source_gap_reply(fx)
+            third = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            cite_caller(fx, first, 'check_upper.py', 3)
+            cite_caller(fx, second, 'verify_contract.py', 4)
+            cite_caller(fx, third, 'check_upper.py', 3)
+            outcome, calls, _ = self.execute(fx, first, max_rounds=3, extras=[(second, None), (third, None)])
+            self.assertEqual(outcome['impact_decision'], 'UNKNOWN', outcome)
+            self.assertEqual(outcome['impact_analysis']['gap']['status'], 'NO_NEW_EVIDENCE')
+            self.assertIn('repo/check_upper.py', calls[4]['prompt'])
+            self.assertIn('repo/verify_contract.py', calls[4]['prompt'])
+            self.assertTrue(all(call['read_only'] for call in calls))
+
+    def test_impact_gap_without_source_anchor_or_round_closes(self):
+        for reason in ('RUNTIME_EVIDENCE_REQUIRED', 'SOURCE_ANCHOR_UNAVAILABLE', 'NO_REMAINING_ROUND'):
+            with self.subTest(reason=reason), GitFixture() as fx:
+                response = source_gap_reply(fx)
+                if reason == 'RUNTIME_EVIDENCE_REQUIRED':
+                    response['impact_gap']['evidence_needed'] = 'runtime'
+                    response['impact_gap'].pop('anchor_evidence_index')
+                elif reason == 'SOURCE_ANCHOR_UNAVAILABLE':
+                    response['impact_gap']['anchor_evidence_index'] = 2
+                outcome, calls, _ = self.execute(fx, response, max_rounds=1 if reason == 'NO_REMAINING_ROUND' else 3)
+                self.assertEqual(outcome['status'], 'INCONCLUSIVE', outcome)
+                self.assertEqual(outcome['impact_decision'], 'UNKNOWN')
+                self.assertEqual(outcome['impact_analysis']['gap']['status'], reason)
+                self.assertEqual(len(outcome['rounds']), 1)
+                self.assertEqual(len(calls), 3)
+
+    def test_ungrounded_evidence_from_impact_recheck_keeps_unknown(self):
+        with GitFixture() as fx:
+            response = source_gap_reply(fx)
+            invalid = source_gap_reply(fx)
+            invalid['impact']['evidence'][0]['excerpt'] = 'return a different value'
+            outcome, calls, _ = self.execute(fx, response, max_rounds=3, extras=[(invalid, None)])
+            self.assertEqual(outcome['status'], 'INCONCLUSIVE', outcome)
+            self.assertEqual(outcome['impact_decision'], 'UNKNOWN')
+            self.assertEqual(outcome['impact_analysis']['gap']['status'], 'RECHECK_EVIDENCE_REJECTED')
+            self.assertEqual(len(outcome['rounds']), 2)
+            self.assertTrue(all(call['read_only'] for call in calls))
 
     def test_partial_locations_can_reach_impact_without_opening_writes(self):
         with GitFixture() as fx:
@@ -242,7 +380,7 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertIn(('sdk-exclusion-review-1.jsonl', ()), scopes)
 
     def test_exclusion_challenge_rechecks_impact_without_repeating_location(self):
-        for second_status in ('UNKNOWN', 'NOT_AFFECTED'):
+        for second_status in ('UNKNOWN', 'NOT_AFFECTED', 'UNKNOWN_WITH_SOURCE_GAP'):
             with self.subTest(second_status=second_status), GitFixture() as fx:
                 review = {'units': [{
                     'id': 'f001-h001', 'verdict': 'COUNTERPART_POSSIBLE', 'security_operation': 'Limit a caller count.',
@@ -255,22 +393,30 @@ class LocationHandoffTest(unittest.TestCase):
                         'excerpt': BASELINE.splitlines()[1].strip(), 'claim': 'The target returns its input.',
                     }], 'unresolved_assumptions': ['The caller is still unverified.'],
                 }], 'limitations': []}
+                has_gap = second_status == 'UNKNOWN_WITH_SOURCE_GAP'
+                followups = ([(source_gap_reply(fx), None)] * 2 if has_gap else
+                             [(impact_reply(fx, second_status), None)])
                 outcome, calls, scopes = self.execute(fx, impact_reply(fx, 'NOT_AFFECTED'),
-                    max_rounds=3, extras=[(impact_reply(fx, second_status), None)], turns={
+                    max_rounds=3, extras=followups, turns={
                         'sdk-exclusion-review-1.jsonl': [(review, None)] * 2})
                 self.assertEqual(outcome['impact_decision'], 'UNKNOWN', outcome)
                 self.assertEqual(outcome['completion_blocked_by'],
-                                 'BACKEND_IMPACT_UNRESOLVED' if second_status == 'UNKNOWN'
-                                 else 'BACKEND_EXCLUSION_CHALLENGED')
+                                 'BACKEND_EXCLUSION_CHALLENGED' if second_status == 'NOT_AFFECTED'
+                                 else 'BACKEND_IMPACT_UNRESOLVED')
                 self.assertEqual(sum(name == 'sdk-location-handoff.jsonl' for name, _ in scopes), 1)
-                self.assertEqual(len(outcome['rounds']), 2)
+                self.assertEqual(len(outcome['rounds']), 3 if has_gap else 2)
                 self.assertEqual(len(calls), 5 if second_status == 'UNKNOWN' else 6)
                 self.assertIn('Recheck the disputed', calls[4]['prompt'])
                 self.assertIn(review['units'][0]['blocking_analysis'], calls[4]['prompt'])
                 self.assertTrue(all(call['read_only'] for call in calls))
-                final_round = json.loads(Path(outcome['final_round_record']).read_text())
-                self.assertTrue(final_round['location_reused'])
-                self.assertEqual(final_round['impact_recheck']['units'], ['f001-h001'])
+                second = json.loads(Path(outcome['rounds'][1]['record']).read_text())
+                self.assertTrue(second['location_reused'])
+                self.assertEqual(second['impact_recheck']['units'], ['f001-h001'])
+                if has_gap:
+                    third = json.loads(Path(outcome['final_round_record']).read_text())
+                    self.assertTrue(third['location_reused'])
+                    self.assertEqual(third['impact_recheck']['proof_step_id'], 'downstream_harm')
+                    self.assertEqual(outcome['impact_analysis']['gap']['status'], 'NO_NEW_EVIDENCE')
 
     def test_scope_replan_reuses_the_backend_impact_at_unchanged_pins(self):
         with GitFixture() as fx:
@@ -329,6 +475,7 @@ class LocationHandoffTest(unittest.TestCase):
                 handoff = object.__new__(BackendHandoff)
                 handoff.controller = controller
                 handoff.location = located
+                handoff.unknown_recheck = None
                 handoff.confirm = lambda *args: None
                 report = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
                 report['repair_obligations'] = [{'id': 'f001-h001'}]

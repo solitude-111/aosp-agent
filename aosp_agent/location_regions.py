@@ -91,8 +91,8 @@ def normalize_java_target(unit, target, lines, java_sources, import_only, adds_c
 
     callables = source.overlapping_callables(start, end)
     if len(callables) == 1 and source.first(callables[0]) <= start <= end <= source.last(callables[0]):
-        declaration = callables[0]
-        if any(n != declaration and source.first(n) <= start <= end <= source.last(n) for n in source.callables):
+        declaration = source.enclosing_callable(start, end)
+        if declaration is None:
             raise AssessmentError('ambiguous nested Java callable; identify the pinned declaration separately')
         target.update(symbol=method_name(declaration),
                       region_kind='method' if declaration.type == 'method_declaration' else 'constructor')

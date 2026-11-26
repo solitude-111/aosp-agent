@@ -143,6 +143,8 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
             controller.record['repair_obligation_review'] = result['repair_obligation_review']
         if result.get('obligation_repairs_exhausted'):
             controller.record['obligation_repairs_exhausted'] = True
+        if handoff and result.get('completion_blocked_by'):
+            controller.record.setdefault('completion_blocked_by', result['completion_blocked_by'])
         if result.get('obligation_remap_required'):
             controller.record['obligation_remap_required'] = True
             blockers = controller.record.setdefault('coverage_blockers', [])
@@ -152,18 +154,21 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
                         blockers.append({**target, 'obligation_id': row['id'], 'error': row['reason'][:500]})
         if verification[key].get('blocked_by') == 'HUNK_LEDGER':
             blockers = controller.record.setdefault('coverage_blockers', [])
+            plan_edits = {}
+            if controller.mapping_plan is not None:
+                for row in controller.mapping_plan.targets(key):
+                    if row['action'] == 'edit' and row['status'] == 'AFFECTED':
+                        plan_edits.setdefault(row['unit_id'], []).append(row)
             for claim in result.get('hunk_results', []):
                 regions = claim.get('target_evidence', {}).get('regions', [])
-                plan_edits = ([row for row in controller.mapping_plan.targets(key, unit_id=claim['id'])
-                               if row['action'] == 'edit' and row['status'] == 'AFFECTED']
-                              if controller.mapping_plan is not None else [])
+                unit_edits = plan_edits.get(claim['id'], [])
                 for idx, region in enumerate(regions):
                     if region.get('ok'):
                         continue
                     for location in region.get('reconsider_locations', []):
                         if len(blockers) < 16 and location not in blockers:
                             blockers.append(location)
-                    mapping = region.get('mapping') or (plan_edits[idx] if idx < len(plan_edits) else None)
+                    mapping = region.get('mapping') or (unit_edits[idx] if idx < len(unit_edits) else None)
                     if mapping and len(blockers) < 16:
                         entry = {'unit_id': claim['id'], 'path': f"{key}/{mapping['path']}",
                                  'line_start': mapping['line_start'], 'line_end': mapping['line_end'],
@@ -232,10 +237,11 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
     archive_controller_candidates(controller)
     if not impact_only and (not handoff or handoff.migration is not None):
         from .joint_validation import finish_joint
+        # A text-backend repair would skip the verified donor backend's obligations.
         if handoff:
             with suspend_investigation_budget():
-                finish_joint(controller, verify=verify, assessment=assessment, max_attempts=max_attempts)
+                finish_joint(controller, verify=verify)
         else:
-            finish_joint(controller, verify=verify, assessment=assessment, max_attempts=max_attempts)
+            finish_joint(controller, verify=verify)
     controller._save()
     return controller.record

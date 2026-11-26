@@ -11,7 +11,7 @@ from .diff_prompts import LINE, STRING, array, enum, obj
 from .engine import AssessmentError
 from .git_policy import OFFLINE_GIT_ENV
 from .hunk_scope import change_blocks
-from .java_regions import JavaSource, TYPES, TYPE_DECLARATIONS, mapped_name, method_name, owner as _owner
+from .java_regions import CALLABLES, JavaSource, TYPES, TYPE_DECLARATIONS, mapped_name, method_name, owner as _owner
 from .mapping_plan import _excerpt, _shape
 from .patches import split_hunks, text_hunks
 
@@ -33,7 +33,8 @@ def _direct_sites(source, method, blocks, region, baseline_bounds=None):
     changed = set().union(*(lines for first, last, lines in blocks
                             if low <= first <= last <= high))
     return sorted({source.first(node) for node in walk(method)
-                   if node.type in STATEMENTS and source.first(node) in changed})
+                   if node.type in STATEMENTS and source.first(node) in changed
+                   and _owner(node, CALLABLES) == method})
 
 
 def _calls(source, name):
@@ -131,7 +132,9 @@ def _method_evidence(before, after, blocks, region):
     named = [m for m in methods if method_name(m) == mapped_name(region['symbol'])]
     baseline_bounds = None
     if len(methods) == 1 and before.first(methods[0]) <= start <= end <= before.last(methods[0]):
-        old = methods[0]
+        old = before.enclosing_callable(start, end)
+        if old is None:
+            return None, 'map each Java method separately with its pinned declaration and range'
         # Credit edits anywhere inside this sole mapped method even if the
         # location mapping quoted only a narrower sub-range inside its body.
         baseline_bounds = (before.first(old), before.last(old))
@@ -637,7 +640,8 @@ def _dedupe_repeated_snippets(requests):
             snippet = entry.get(role)
             if (isinstance(snippet, dict) and isinstance(snippet.get('excerpt'), str)
                     and len(snippet['excerpt']) > 512):
-                key = (role, snippet.get('first_line'), snippet.get('last_line'), snippet['excerpt'])
+                key = (role, request['mapping']['path'], snippet.get('first_line'),
+                       snippet.get('last_line'), snippet['excerpt'])
                 owner = seen.get(key)
                 if owner is not None:
                     entry[role] = {'first_line': snippet['first_line'],
@@ -679,6 +683,83 @@ def _review_payload(requests):
     return encoded
 
 
+def _review_response(result, schema, request_ids):
+    if result.get('status') != 'completed':
+        raise RuntimeError('mapped coverage review turn did not complete')
+    raw = result.get('output') or json.loads(result.get('final_response', '{}'))
+    _shape(raw, schema)
+    rows = raw['regions']
+    if len(rows) != len(request_ids) or {row['id'] for row in rows} != set(request_ids):
+        raise AssessmentError('mapped coverage review must cover every requested region exactly once')
+    return raw
+
+
+def _invalid_review_citations(rows, requests):
+    invalid = set()
+    for row in rows:
+        if row['verdict'] != 'COVERED':
+            continue
+        request = requests[row['id']]
+        cited = set(row['candidate_lines'])
+        if request['kind'] == 'cpp_equivalent_direct_edit':
+            removed = set(row.get('removed_baseline_lines') or [])
+            allowed = set(request['added_executable_lines'] + request['changed_field_lines']
+                          + request['changed_signature_lines'])
+            valid = bool(cited or removed) and cited <= allowed and removed <= set(request['removed_baseline_lines'])
+        elif request['kind'] == 'direct_edit':
+            valid = bool(cited) and cited <= set(request['added_executable_lines'])
+        elif request['kind'] == 'import_edit':
+            valid = cited == {entry['first_line'] for entry in request['added_imports']}
+        elif request['kind'] in ('type_header_edit', 'member_insertion'):
+            valid = bool(cited) and cited <= set(request['candidate_lines'])
+        elif request['kind'] == 'field_lifecycle':
+            from .java_field_coverage import ROLES, receiver_key
+            uses = request['state_uses']
+            indices = row.get('state_evidence', [])
+            valid = (cited == {request['candidate']['first_line']}
+                     and all(1 <= i <= len(uses) for i in indices)
+                     and {uses[i - 1]['role'] for i in indices} == ROLES
+                     and len({receiver_key(uses[i - 1]) for i in indices}) == 1)
+        else:
+            required = {edge['guard']['first_line'] for edge in request['call_edges']}
+            valid = cited == required
+        if not valid:
+            invalid.add(row['id'])
+    return invalid
+
+
+def _repair_review_citations(runtime, rows, requests):
+    """Retry only bad citations on the same candidate, keeping checked rows."""
+    invalid = _invalid_review_citations(rows, requests)
+    if not invalid:
+        return rows
+    from .sdk_runtime import CodexRuntimeError, charge_report_correction
+    charge_report_correction(phase='MAPPED_COVERAGE')
+    selected = [request for key, request in requests.items() if key in invalid]
+    replacements = {}
+    try:
+        correction = runtime.run(
+            'The candidate is unchanged. Recheck only the regions below whose citations failed validation. '
+            'Apply the original citation rules. For COVERED, cite only the listed changed lines, '
+            'guards or state evidence that support that region. Otherwise return UNRESOLVED. '
+            'Return each supplied region ID exactly once, and do not edit files.\n'
+            + _review_payload(selected), read_only=True, output_schema=REVIEW_SCHEMA)
+        if correction.get('status') == 'completed':
+            revised = _review_response(correction, REVIEW_SCHEMA, invalid)['regions']
+            still_invalid = _invalid_review_citations(revised, requests)
+            replacements = {row['id']: row for row in revised if row['id'] not in still_invalid}
+    except (AssessmentError, json.JSONDecodeError):
+        pass
+    except CodexRuntimeError as exc:
+        if exc.kind != 'INVALID_OUTPUT':
+            raise
+    for ident in invalid:
+        replacements.setdefault(ident, {'id': ident, 'verdict': 'UNRESOLVED', 'candidate_lines': [],
+            'citation_error': True,
+            'reason': 'mapped coverage review cites ungrounded candidate lines for ' + ident})
+    return [replacements.get(row['id'], row) for row in rows]
+
+
 def _review(agent, requests, candidate_patch, contract=()):
     payload = _review_payload(requests)
     schema, extra = REVIEW_SCHEMA, ''
@@ -703,6 +784,7 @@ def _review(agent, requests, candidate_patch, contract=()):
     from .sdk_runtime import CodexRuntime
     factory = agent.runtime_factory or CodexRuntime
     scope = agent.model_scope(read_only=True)
+    by_id = {request['id']: request for request in requests}
     cpp_regions = sum(r['kind'] == 'cpp_equivalent_direct_edit' for r in requests)
     if (contract or cpp_regions) and scope is not None:
         from dataclasses import replace
@@ -762,48 +844,12 @@ guarded_callers. For UNRESOLVED the list may be empty.
 Return every supplied id exactly once. Do not edit or claim build or runtime validation.
 Controller evidence:\n''' + payload + ('\n' + extra if contract else '\nUse the supplied snippets only.'),
                                  read_only=True, output_schema=schema)
+            raw = _review_response(result, schema, by_id)
+            rows = _repair_review_citations(runtime, raw['regions'], by_id)
     finally:
         audit = agent.audit_diff()
         if agent._render_patch(audit) != candidate_patch:
             raise RuntimeError('mapped coverage review modified the exported candidate')
-    if result.get('status') != 'completed':
-        raise RuntimeError('mapped coverage review turn did not complete')
-    raw = result.get('output') or json.loads(result.get('final_response', '{}'))
-    _shape(raw, schema)
-    rows = raw['regions']
-    if len(rows) != len(requests) or {r['id'] for r in rows} != {r['id'] for r in requests}:
-        raise AssessmentError('mapped coverage review must cover every requested region exactly once')
-    by_id = {r['id']: r for r in requests}
-    for row in rows:
-        if row['verdict'] != 'COVERED':
-            continue
-        request = by_id[row['id']]
-        cited = set(row['candidate_lines'])
-        if request['kind'] == 'cpp_equivalent_direct_edit':
-            removed = set(row.get('removed_baseline_lines') or [])
-            allowed = set(request['added_executable_lines'] + request['changed_field_lines']
-                          + request['changed_signature_lines'])
-            valid = bool(cited or removed) and cited <= allowed and removed <= set(request['removed_baseline_lines'])
-        elif request['kind'] == 'direct_edit':
-            allowed = set(request['added_executable_lines'])
-            valid = bool(cited) and cited <= allowed
-        elif request['kind'] == 'import_edit':
-            valid = cited == {entry['first_line'] for entry in request['added_imports']}
-        elif request['kind'] in ('type_header_edit', 'member_insertion'):
-            valid = bool(cited) and cited <= set(request['candidate_lines'])
-        elif request['kind'] == 'field_lifecycle':
-            from .java_field_coverage import ROLES, receiver_key
-            uses = request['state_uses']
-            indices = row.get('state_evidence', [])
-            valid = (cited == {request['candidate']['first_line']}
-                     and all(1 <= i <= len(uses) for i in indices)
-                     and {uses[i - 1]['role'] for i in indices} == ROLES
-                     and len({receiver_key(uses[i - 1]) for i in indices}) == 1)
-        else:
-            required = {edge['guard']['first_line'] for edge in request['call_edges']}
-            valid = cited == required
-        if not valid:
-            raise AssessmentError('mapped coverage review cites ungrounded candidate lines for ' + row['id'])
     patch_sha = hashlib.sha256(candidate_patch.encode()).hexdigest()
     receipt = None
     if contract:

@@ -19,7 +19,7 @@ from .mapping_plan import _shape
 from .project_catalog import Project, ProjectCatalog, catalog_at_revision, catalog_from_checkout
 from .retrieval import ACTIVE_BUDGET, ACTIVE_MODEL_BUDGET, BudgetExceeded, ObjectCache, ReadBudget
 from .lifecycle import run_lease, source_lease, LeaseBusy, RecoveryBlocked
-from .execution_budget import ExecutionBudget, ACTIVE_EXECUTION, MODEL_CONTEXT
+from .execution_budget import DEFAULT_LIMITS, ExecutionBudget, ACTIVE_EXECUTION, MODEL_CONTEXT
 
 
 PREANALYSIS_SCHEMA = obj({'summary': STRING, 'projects': array(obj({'key': STRING, 'reason': STRING})),
@@ -138,7 +138,7 @@ class ProjectFirstAgent:
         from .checkpoint import checkpoint_metadata
         self.record.update(checkpoint_metadata())
         self.prepared_case = prepared_case
-        limits = dict(candidate_turns=candidate_attempts or 8, model_calls=max_model_turns,
+        limits = dict(candidate_turns=candidate_attempts or DEFAULT_LIMITS['candidate_turns'], model_calls=max_model_turns,
             investigation_rounds=max_rounds, tool_operations=max_git_operations,
             io_bytes=max_read_bytes, execution_seconds=case_timeout,
             investigation_seconds=investigation_seconds, report_corrections=report_corrections)
@@ -250,10 +250,10 @@ class ProjectFirstAgent:
     def _merge_round_impact(self, result, round_path):
         self.record['stage'] = result.get('stage', self.record['stage'])
         for key in ('build_environment', 'runtime_build_discovery', 'dependency_evidence_revalidation',
-                    'completion_blocked_by', 'pause_batch'):
+                    'pause_batch'):
             if key in result:
                 self.record[key] = result[key]
-        for key in ('repository_errors', 'source_audit_errors', 'budget_interruption'):
+        for key in ('repository_errors', 'source_audit_errors', 'budget_interruption', 'completion_blocked_by'):
             if key in result:
                 self.record[key] = result[key]
             else:
@@ -381,8 +381,10 @@ class ProjectFirstAgent:
             self._save()
             try:
                 with source_lease(self.target_root, _source_lease) as lease:
+                    defaults = {'candidate_attempts': self.execution.limits['candidate_turns'],
+                                'location_attempts': 3, 'impact_attempts': 3}
                     stages = {key: value if value is not None else max_attempts if max_attempts is not None
-                              else 6 if key == 'candidate_attempts' else 3
+                              else defaults[key]
                               for key, value in self.stage_overrides.items()}
                     stages.update(self.extension_policy)
                     limits = {**self.execution.limits, 'candidate_turns': stages['candidate_attempts']}
@@ -420,7 +422,7 @@ class ProjectFirstAgent:
                     raise BudgetExceeded('case investigation round limit exhausted across resumptions')
                 feedback, assessment_seed, obligation_remaps = None, None, 0
                 location_feedback = location_seed = backend_impact_seed = None
-                from .location_handoff import backend_scope_feedback, focused_impact_challenge
+                from .location_handoff import backend_scope_feedback, focused_impact_challenge, location_payload
                 revalidate_seed = seed_pending_proof = False
                 if self.resumed_assessment is not None and not inspect_only:
                     keys = list(self.resumed_assessment['targets'])
@@ -551,23 +553,40 @@ class ProjectFirstAgent:
                     location_feedback = ({**feedback, 'scope_requests': requests} if location_seed else None)
                     backend_impact_seed = None
                     confirmed = result.get('impact_analysis', {})
-                    if location_seed and confirmed.get('origin') == 'backend' and confirmed['decision'] == 'AFFECTED':
+                    gap = confirmed.get('gap', {})
+                    recheck_gap = (result.get('replan_required') == 'IMPACT_RECHECK_REQUIRED'
+                                   and gap.get('status') == 'RECHECK_REQUIRED')
+                    if (location_seed and confirmed.get('origin') == 'backend'
+                            and (confirmed.get('decision') == 'AFFECTED' or recheck_gap)):
                         path = controller.run_dir / confirmed['assessment_file']
-                        if hashlib.sha256(path.read_bytes()).hexdigest() != confirmed['assessment_sha256']:
+                        data = path.read_bytes()
+                        if hashlib.sha256(data).hexdigest() != confirmed['assessment_sha256']:
                             raise RecoveryBlocked('backend impact changed after grounding')
-                        backend_impact_seed = {'targets': confirmed['targets'], 'assessment': json.loads(path.read_text())}
-                        if feedback.get('coverage_blockers'):
-                            backend_impact_seed['coverage_feedback'] = feedback['coverage_blockers']
-                        scope_feedback = backend_scope_feedback(result, location_seed,
-                            result.get('location_handoff', {}), pins)
-                        if scope_feedback is not None:
+                        backend_impact_seed = {'targets': confirmed['targets']}
+                        if recheck_gap:
+                            backend_impact_seed['unknown_recheck'] = {'gap': gap, 'assessment': json.loads(data)}
+                            backend_impact_seed['location_gaps'] = result.get('location_gaps', [])
                             location_feedback = None
-                            backend_impact_seed['scope_feedback'] = scope_feedback
+                        else:
+                            backend_impact_seed['assessment'] = json.loads(data)
+                            if feedback.get('coverage_blockers'):
+                                backend_impact_seed['coverage_feedback'] = feedback['coverage_blockers']
+                            scope_feedback = backend_scope_feedback(result, location_seed,
+                                result.get('location_handoff', {}), pins)
+                            if scope_feedback is not None:
+                                location_feedback = None
+                                backend_impact_seed['scope_feedback'] = scope_feedback
                     if backend_impact_seed is None and not requests:
                         challenge = focused_impact_challenge(result, location_seed, pins)
                         if challenge is not None:
                             location_feedback = None
                             backend_impact_seed = {'targets': pins, 'challenge': challenge}
+                    if location_feedback is not None and controller.mapping_plan is not None:
+                        # The grounded location can precede promotion of read dependencies.
+                        # Replanning revalidates the edit plan against the pinned source.
+                        previous_plan = controller.mapping_plan.data()
+                        if previous_plan['targets'] == pins:
+                            location_seed = location_payload(previous_plan['assessment'])
                     assessment_seed = None
                     revalidate_seed = seed_pending_proof = False
                     if (not requests and (result.get('coverage_blockers')

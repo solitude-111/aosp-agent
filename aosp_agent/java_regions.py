@@ -54,6 +54,19 @@ class JavaSource:
         matches = [n for n in self.callables if self.first(n) <= end and start <= self.last(n)]
         return [n for n in matches if owner(n, CALLABLES) not in matches]
 
+    def enclosing_callable(self, start, end):
+        """Bind a pinned line range to its innermost unambiguous declaration."""
+        matches = [node for node in self.callables if self.first(node) <= start <= end <= self.last(node)]
+        parents = {owner(node, CALLABLES) for node in matches}
+        leaves = [node for node in matches if node not in parents]
+        if len(leaves) != 1:
+            return None
+        node = leaves[0]
+        bounds = self.first(node), self.last(node)
+        if any(other != node and (self.first(other), self.last(other)) == bounds for other in matches):
+            return None
+        return node
+
     def header_bounds(self, declaration):
         body = declaration.child_by_field_name('body')
         return (self.first(declaration), self.first(body)) if body is not None else None

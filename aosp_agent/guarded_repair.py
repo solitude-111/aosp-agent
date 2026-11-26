@@ -1,7 +1,7 @@
 """Pinned obligations for Java repairs that remove a conjunct from a guard."""
 from .activation_flow import branches, ts_key, txt, walk
 from .discovery import Repository
-from .java_regions import JavaSource, owner
+from .java_regions import JavaSource, method_name, owner
 from .patches import text_hunks
 from .retrieval import LazyTree
 
@@ -137,6 +137,8 @@ Record any compatibility concern that leaves a required path unproven in that pa
 The controller computes each obligation verdict from the paths.
 If the supplied windows cannot resolve a decisive dependency, say what is missing. Use only the
 provided numbered candidate and pinned baseline windows; do not call tools or redo discovery.
+Use the declared method ranges to identify enclosing methods. Source line order across different
+methods does not establish execution order. Cite the call or control flow when it is shown.
 Cite supplied window_id and its 1-based line range. Use the exact coordinates displayed.
 In impact summarize concrete business compatibility effects briefly. This review occurs before
 build; never claim build, runtime, or device verification.
@@ -146,6 +148,22 @@ build; never claim build, runtime, or device verification.
 def review_source(agent, contract, patch):
     """Reuse pinned assessment excerpts and attach real candidate coordinates."""
     from .patches import split_hunks
+
+    def java_source(path, text):
+        if text is None or not path.endswith('.java'):
+            return None
+        source = JavaSource(path, text)
+        return None if source.tree.root_node.has_error else source
+
+    def include_method_ranges(window, source, low, high):
+        if source is not None:
+            ranges = [{'name': method_name(node), 'line_start': start, 'line_end': end}
+                      for node in source.callables
+                      if (start := source.first(node)) <= high and low <= (end := source.last(node))]
+            if ranges:
+                window['methods'] = ranges
+        return window
+
     prefix = agent.mapping_repository + '/'
     units = {o['unit_id'] for o in contract}
     baseline = []
@@ -162,16 +180,27 @@ def review_source(agent, contract, patch):
                 path = entry['path'][len(prefix):]
                 if path not in files:
                     text = agent._artifact_baseline_text(path)
-                    files[path] = text.splitlines() if text is not None else []
+                    files[path] = (text.splitlines() if text is not None else [], java_source(path, text))
                 low, high = entry['line_start'], entry['line_end']
-                if 1 <= low <= high <= len(files[path]):
-                    baseline.append({**entry, 'path': path, 'window_id': f'B{len(baseline) + 1}',
-                                     'excerpt': '\n'.join(files[path][low - 1:high])})
+                lines, source = files[path]
+                if 1 <= low <= high <= len(lines):
+                    window = {**entry, 'path': path, 'window_id': f'B{len(baseline) + 1}',
+                              'excerpt': '\n'.join(lines[low - 1:high])}
+                    baseline.append(include_method_ranges(window, source, low, high))
     candidate = []
+    sources = {}
     for unit in split_hunks(patch):
+        path = unit['path']
+        if path not in sources:
+            file = agent.worktree / path
+            text = (file.read_text() if path.endswith('.java') and not file.is_symlink()
+                    and file.is_file() and file.stat().st_size <= 4 * 1024 * 1024 else None)
+            sources[path] = java_source(path, text)
         for hunk in text_hunks(unit['patch']):
-            candidate.append({'path': unit['path'], 'window_id': f'C{len(candidate) + 1}',
-                'lines': [[row['new_line'], row['text']] for row in hunk['lines'] if row['new_line'] is not None]})
+            lines = [[row['new_line'], row['text']] for row in hunk['lines'] if row['new_line'] is not None]
+            window = {'path': path, 'window_id': f'C{len(candidate) + 1}', 'lines': lines}
+            candidate.append(include_method_ranges(window, sources[path], lines[0][0], lines[-1][0])
+                             if lines else window)
     return {'baseline_windows': baseline, 'candidate_windows': candidate}
 
 

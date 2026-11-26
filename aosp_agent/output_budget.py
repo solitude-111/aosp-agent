@@ -260,7 +260,13 @@ def _blocked_record(value, budget):
             ('root', 'path', 'lineage_id', 'input_sha256', 'limits', 'consumed') if key in value['execution_budget']}
     if impact:
         compact['impact_analysis'] = impact
-    return compact if len(json.dumps(compact, ensure_ascii=False, indent=2).encode()) < 4096 else essential
+    if len(json.dumps(compact, ensure_ascii=False, indent=2).encode()) < 4096:
+        return compact
+    if impact and impact['status'] == 'CONFIRMED':
+        receipt = {**essential, 'impact_analysis': impact}
+        if len(json.dumps(receipt, ensure_ascii=False, indent=2).encode()) < 4096:
+            return receipt
+    return essential
 
 
 def write_json(path, value, *, control=False):

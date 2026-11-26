@@ -113,7 +113,8 @@ class CppEquivalentCoverageTest(unittest.TestCase):
                     review['regions'][0]['removed_baseline_lines'] = [1 if mode == 'bad_removed_line' else 2]
                 if mode in ('remap', 'bad_scope_citation'):
                     review['regions'][0]['needed_target_citations'] = [1, 2, 3]
-                runtime = QueueRuntime([(review, None)])
+                needs_correction = mode in ('bad_citation', 'bad_removed_line')
+                runtime = QueueRuntime([(review, None)] * (2 if needs_correction else 1))
                 agent = object.__new__(AospBackportAgent)
                 agent.record = {'required_affected_units': [hunk['id']], 'assessment': {
                     'scope_contract': {'representation_change': 'equivalent_representation'},
@@ -147,7 +148,7 @@ class CppEquivalentCoverageTest(unittest.TestCase):
                 hints = result.get('reconsider_locations', [])
                 self.assertEqual([h['path'] for h in hints], ['repo/store.cc'] if mode == 'remap' else [])
                 self.assertEqual(agent.mapping_plan.files('repo'), (path,))
-                self.assertEqual(len(runtime.calls), 0 if mode == 'comment_only' else 1)
+                self.assertEqual(len(runtime.calls), 0 if mode == 'comment_only' else 1 + needs_correction)
                 if runtime.calls:
                     self.assertTrue(runtime.calls[0]['read_only'])
                     self.assertIn('cpp_equivalent_direct_edit', runtime.calls[0]['prompt'])
@@ -229,7 +230,8 @@ class MappedCoverageTest(unittest.TestCase):
                                  'action': 'edit', 'relationship': relationship, 'reason': 'Enforce the policy before consumption.'}]}
             hunk = split_hunks(DONOR)[0]
             candidate = diff(PATH, before, after)
-            runtime = QueueRuntime([] if review is None else [(review, None)])
+            replies = review if isinstance(review, list) else ([] if review is None else [review])
+            runtime = QueueRuntime([(reply, None) for reply in replies])
             agent = object.__new__(AospBackportAgent)
             agent.case = SimpleNamespace(files=(PATH,))
             agent._current_hunks = [hunk]
@@ -307,12 +309,32 @@ class MappedCoverageTest(unittest.TestCase):
         self.assertIn('missing changed, bound evidence: clear', ledger['feedback'])
         self.assertFalse(calls)
         review['regions'][0]['state_evidence'] = [1, 2]
-        ledger, _ = self.check(BASELINE, after, review, **options)
+        ledger, _ = self.check(BASELINE, after, [review, review], **options)
         self.assertFalse(ledger['ok'])
         self.assertIn('ungrounded candidate lines', ledger['feedback'])
 
     def test_review_cannot_cite_unchanged_candidate_line(self):
         after = BASELINE.replace('        consume();', GUARD + '        consume();')
-        ledger, _ = self.check(BASELINE, after, self.verdict(after, line=1))
+        bad = self.verdict(after, line=1)
+        ledger, _ = self.check(BASELINE, after, [bad, bad])
         self.assertFalse(ledger['ok'])
+        self.assertTrue(ledger['citation_errors_only'])
         self.assertIn('ungrounded candidate lines', ledger['feedback'])
+
+    def test_invalid_citation_is_corrected_without_a_write_turn(self):
+        after = BASELINE.replace('        consume();', GUARD + '        consume();')
+        ledger, calls = self.check(BASELINE, after, [self.verdict(after, line=1), self.verdict(after)])
+        self.assertTrue(ledger['ok'], ledger['feedback'])
+        self.assertEqual([call['read_only'] for call in calls], [True, True])
+
+    def test_unrepaired_review_row_preserves_a_valid_sibling(self):
+        from aosp_agent.mapped_coverage import _repair_review_citations
+        requests = {ident: {'id': ident, 'kind': 'direct_edit', 'added_executable_lines': [2]}
+                    for ident in ('correct', 'incorrect')}
+        rows = [{'id': ident, 'verdict': 'COVERED', 'candidate_lines': [line], 'reason': 'Reviewed.'}
+                for ident, line in (('correct', 2), ('incorrect', 1))]
+        runtime = QueueRuntime([({'regions': [rows[1]]}, None)])
+        reviewed = _repair_review_citations(runtime, rows, requests)
+        self.assertEqual(reviewed[0], rows[0])
+        self.assertEqual(reviewed[1]['verdict'], 'UNRESOLVED')
+        self.assertNotIn('"correct"', runtime.calls[0]['prompt'])

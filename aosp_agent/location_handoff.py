@@ -31,6 +31,10 @@ EDIT_FIELDS = {
     'flag_cleanup_support': array(obj({'unit_id': STRING, 'supports': array(STRING)})),
 }
 BACKEND_SCHEMA = obj({'impact': IMPACT_SCHEMA, **EDIT_FIELDS})
+IMPACT_GAP_SCHEMA = obj({'proof_step_id': STRING, 'behavior_to_verify': STRING,
+                         'evidence_needed': enum('pinned_source', 'runtime')})
+IMPACT_GAP_SCHEMA['properties']['anchor_evidence_index'] = LINE
+BACKEND_SCHEMA['properties']['impact_gap'] = IMPACT_GAP_SCHEMA
 EDIT_SCHEMA = obj(EDIT_FIELDS)
 
 
@@ -429,6 +433,10 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
     if controller.location_seed:
         if not controller.location_feedback:
             grounded = ground_locations(controller, controller.location_seed)
+            seed = controller.backend_impact_seed or {}
+            if (seed.get('unknown_recheck') and seed.get('location_gaps')
+                    and seed['targets'] == {repo.key: repo.head for repo in controller.repos}):
+                controller.record['location_gaps'] = seed['location_gaps']
             save_location(controller, grounded)
             controller.record['location_reused'] = True
             return grounded
@@ -503,12 +511,19 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
     return None
 
 
-def save_location(controller, grounded):
-    from .diff_engine import _write
+def location_payload(grounded):
+    """Serialize a checked location or edit plan as a reusable location report."""
     raw = {key: grounded[key] for key in LOCATION_SCHEMA['properties']}
-    raw['units'] = [{**{key: value for key, value in unit.items() if key != 'status'},
+    unit_fields = LOCATION_SCHEMA['properties']['units']['items']['properties']
+    raw['units'] = [{**{key: unit[key] for key in unit_fields},
                      'targets': [{key: target[key] for key in TARGET['properties']} for target in unit['targets']]}
                     for unit in raw['units']]
+    return raw
+
+
+def save_location(controller, grounded):
+    from .diff_engine import _write
+    raw = location_payload(grounded)
     path = controller.run_dir / 'grounded-location.json'
     _write(path, raw)
     controller._protect(path)
@@ -716,7 +731,8 @@ def ground_flag_support(controller, rows, edit_ids):
         ident, supports = row['unit_id'], set(dict.fromkeys(row['supports']))
         if (ident in receipts or ident in edit_ids or ident not in units
                 or not edit_ids or not supports or not supports <= (set(units) - {ident})):
-            raise AssessmentError('flag cleanup must name a read-only unit and valid consumer units')
+            raise AssessmentError(f'flag_cleanup_support for {ident}: unit_id must name the deleted flag '
+                                  'declaration without a selected edit. supports must name distinct consumer units.')
         linked = [units[key] for key in sorted(supports)]
         # These coordinates come from the verified donor diff, not model text.
         entries = [{'unit_id': unit['id'], 'revision': 'source_parent',
@@ -740,13 +756,16 @@ class BackendHandoff:
         seed = seed if seed and seed['targets'] == targets else {}
         self.accepted_impact = seed.get('assessment')
         self.impact_challenge = seed.get('challenge')
+        self.unknown_recheck = seed.get('unknown_recheck')
         self.scope_feedback = seed.get('scope_feedback') if self.accepted_impact is not None else None
         self.coverage_feedback = (seed.get('coverage_feedback', [])[:8]
                                   if self.accepted_impact is not None else [])
         if self.impact_challenge:
             controller.record['impact_recheck'] = {'units': [item['id'] for item in self.impact_challenge]}
+        if self.unknown_recheck:
+            controller.record['impact_recheck'] = {'proof_step_id': self.unknown_recheck['gap']['proof_step_id']}
 
-    def target_content(self, path):
+    def _target_owner(self, path):
         # Preserve local paths used by the original backend. Fully qualified
         # dependency evidence resolves to the admitted repository's own pin,
         # without misclassifying internal paths like 'kernel/cred.c' inside repo 'kernel'.
@@ -762,11 +781,14 @@ class BackendHandoff:
             qualified = self.primary + '/' + path if (in_unstripped and not in_stripped) else path
         else:
             qualified = self.primary + '/' + path
-        repo, relative = controller._owner(qualified)
+        return controller._owner(qualified)
+
+    def target_content(self, path):
+        repo, relative = self._target_owner(path)
         try:
             return repo.read(relative)
         except RepositoryReadConstraintError as exc:
-            raise AssessmentError('cannot ground target evidence at its pinned repository: ' + qualified) from exc
+            raise AssessmentError(f'cannot ground target evidence at its pinned repository: {repo.key}/{relative}') from exc
 
     def instructions(self, *, reused_impact=False):
         assessment = ('Use the already grounded backend AFFECTED assessment below. Return only the edit '
@@ -775,6 +797,10 @@ class BackendHandoff:
                       + '\nUnits containing the checked donor fault must retain a selected edit: '
                       + json.dumps(sorted(affected_fault_units(self.accepted_impact, self.controller.units)))
                       if reused_impact else 'Use your usual impact analysis in the impact field.')
+        if self.unknown_recheck:
+            assessment = 'Re-evaluate the impact field using the prior grounded proof and the specific missing step.'
+        else:
+            assessment += '\nCheck all relevant donor changes, including read-only support.'
         scope_feedback = ('\nCorrect the rejected backend plan below within the unchanged grounded locations. '
                           'A read-only unit needs no edits entry. Return the requested scope schema; '
                           'do not invent an edit or change the accepted impact. Preserve edits and '
@@ -787,13 +813,30 @@ class BackendHandoff:
                      'Use UNKNOWN and name any material premise still unresolved. Report a location gap only '
                      'if a required edit has no grounded location. The review is evidence to investigate, not a verdict.\n'
                      + json.dumps(self.impact_challenge, ensure_ascii=False) if self.impact_challenge else '')
+        gap_instructions = '' if reused_impact else '''
+For UNKNOWN, omit impact_gap if there is no specific missing behavior to verify.
+Otherwise report one impact_gap with an unresolved proof_step_id, a concrete behavior_to_verify,
+and evidence_needed set to pinned_source or runtime. For pinned_source, set anchor_evidence_index
+to the 1-based index of an existing target excerpt referenced by that proof step. It is the starting
+point, not proof of the missing behavior. Use runtime when the question cannot be answered from source.
+'''
+        if self.unknown_recheck:
+            from .assessment_repair import seed_context
+            gap_instructions += (
+                '\nRecheck only this unresolved proof step. Follow its relevant calls, conditions or state '
+                'transitions on the same pinned target. Keep the grounded citations and their indices. '
+                'Link any new target evidence to the same proof_step_id before reconsidering the impact. '
+                'Keep UNKNOWN if this step lacks new proof, and report any remaining gap. '
+                'Do not repeat location discovery. Leave repository_requests empty for this focused recheck.\n'
+                + json.dumps(self.unknown_recheck['gap'], ensure_ascii=False)
+                + seed_context(self.unknown_recheck['assessment'], self.controller.run_dir / 'impact-recheck-seed.txt',
+                               pending_proof=True))
         return ('''
 The locations below are pinned candidate anchors, not a verdict. Qualify cross-project target evidence with its
 repository key. To read an admitted dependency, use target:<repository-key> and its pinned ref.
 Search and symbol lookup without a path use the grounded files in the requested project.
 If more evidence is needed, name a specific file or directory in the path argument. A limited
 search result or a timed-out read cannot establish absence.
-Check all relevant donor changes, including read-only support.
 After an AFFECTED decision, select the edits with 1-based target_indices within
 each unit. Use donor unit IDs in edits; you may select grounded edit or read_dependency locations
 in the primary repository when the confirmed fix requires modifying them (treat edits as the
@@ -811,13 +854,14 @@ each listed ID exactly once with target indices and disposition edit or already_
 Use empty edits and repair_obligations for UNKNOWN, NOT_AFFECTED or ALREADY_FIXED.
 Do not edit in this analysis turn.
 If needed, select exact new_files already in the proposed scope. For a deleted aconfig
-declaration that is absent from the target, use flag_cleanup_support to link it to
-the selected production hunk(s) that remove the flag check. The controller checks
-the donor delta and target flag references. Return an empty array for either field
-when it does not apply.
+declaration absent from the target, use its donor unit ID as flag_cleanup_support.unit_id.
+Put the donor units that consume the flag in flag_cleanup_support.supports. The declaration
+unit belongs outside edits, while any required changes to consumers belong in edits.
+The controller checks the donor delta and target flag references. Return an empty array
+for either field when it does not apply.
 Select a member_insertion only if a new target member is required. Its insertion_lines
 name the permitted boundary; the wider quoted range is context.
-''' + '\n' + assessment + scope_feedback + challenge + self.coverage_feedback_prompt()
+''' + '\n' + assessment + scope_feedback + challenge + gap_instructions + self.coverage_feedback_prompt()
                 + '\nGrounded locations: ' + json.dumps(self.location, ensure_ascii=False)
                 + '\nUnverified location gaps: ' + json.dumps(self.controller.record.get('location_gaps', []), ensure_ascii=False)
                 + '\nGuarded obligations: ' + json.dumps(self.controller.guarded_obligations, ensure_ascii=False))
@@ -830,6 +874,84 @@ name the permitted boundary; the wider quoted range is context.
                 'to correct the edit plan or report a grounded location gap.\n'
                 + json.dumps(self.coverage_feedback, ensure_ascii=False))
 
+    def _ground_impact_gap(self, impact, proposal):
+        if not proposal or not proposal['behavior_to_verify'].strip():
+            return None
+        step = next((step for step in impact['proof_steps'] if step['id'] == proposal['proof_step_id']), None)
+        if step is None or step['resolved']:
+            return None
+        runtime = proposal['evidence_needed'] == 'runtime'
+        gap = {'proof_step_id': step['id'], 'behavior_to_verify': proposal['behavior_to_verify'].strip()[:1200],
+               'evidence_needed': proposal['evidence_needed']}
+        gap.update(status='RUNTIME_EVIDENCE_REQUIRED' if runtime else 'SOURCE_ANCHOR_UNAVAILABLE',
+                   proof_question=step['question'][:1200], finding=step['resolution'][:1200])
+        index = proposal.get('anchor_evidence_index')
+        if index in step['evidence']:
+            anchor = impact['evidence'][index - 1]
+            if anchor['revision'] == 'target' and anchor['excerpt'].strip():
+                repo, path = self._target_owner(anchor['path'])
+                gap['anchor'] = {'path': f'{repo.key}/{path}', 'line_start': anchor['line_start'],
+                                 'line_end': anchor['line_end']}
+                if not runtime:
+                    gap['status'] = 'READY'
+        return gap
+
+    def _target_lines(self, citations):
+        for citation in citations:
+            if citation.get('origin') == 'target':
+                repo, path = self.controller._owner(citation['path'])
+            elif citation.get('revision') == 'target':
+                repo, path = self._target_owner(citation['path'])
+            else:
+                continue
+            # Grounding already adjusted the coordinates to the trimmed excerpt.
+            lines = citation['excerpt'].strip().splitlines()
+            for line, text in enumerate(lines, citation['line_start']):
+                if text.strip():
+                    yield repo.key, path, line
+
+    def _has_new_gap_evidence(self, impact):
+        ident = self.unknown_recheck['gap']['proof_step_id']
+        step = next((step for step in impact['proof_steps'] if step['id'] == ident), None)
+        if step is None:
+            return False
+        known = set(self._target_lines(self.unknown_recheck['assessment']['evidence']))
+        known.update(self._target_lines(e for unit in self.location['units'] for e in unit['evidence']))
+        checked = (impact['evidence'][i - 1] for i in step['evidence'])
+        return any(line not in known for line in self._target_lines(checked))
+
+    def _accept_unknown(self, child, gap):
+        if self.unknown_recheck:
+            previous_gap = self.unknown_recheck['gap']
+            if gap is None:
+                gap = {**previous_gap, 'status': 'UNRESOLVED_AFTER_RECHECK'}
+            elif gap['status'] == 'READY' and gap['proof_step_id'] != previous_gap['proof_step_id']:
+                gap['status'] = 'UNRESOLVED_AFTER_RECHECK'
+        if gap and gap['status'] == 'READY':
+            from .execution_budget import ACTIVE_EXECUTION
+            execution = ACTIVE_EXECUTION.get()
+            location = self.controller.record.get('location_handoff', {})
+            pins = {repo.key: repo.head for repo in self.controller.repos}
+            if location.get('status') != 'READY' or location.get('targets') != pins:
+                gap['status'] = 'LOCATION_UNAVAILABLE'
+            elif (execution is None or execution.snapshot()['consumed'].get('investigation_rounds', 0)
+                    >= execution.limits['investigation_rounds']):
+                gap['status'] = 'NO_REMAINING_ROUND'
+            else:
+                if self.unknown_recheck:
+                    # Preserve earlier grounded citations without renumbering the new assessment.
+                    from .assessment_repair import digest
+                    assessment = child.record['assessment']
+                    prior = {digest(e): e for e in self.unknown_recheck['assessment']['evidence']}
+                    for e in assessment['evidence']:
+                        prior.pop(digest(e), None)
+                    if prior:
+                        assessment['evidence'].extend(prior.values())
+                        child._json('impact.json', assessment)
+                gap['status'] = 'RECHECK_REQUIRED'
+                self.controller.record['replan_required'] = 'IMPACT_RECHECK_REQUIRED'
+        return self.unresolved(child, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
+
     def accept(self, child, impact, response, *, impact_only):
         from .exclusion_review import (ExclusionCounterpartChallenge, ExclusionReviewError,
                                        ExclusionReviewUnresolved, review_exclusions)
@@ -837,6 +959,17 @@ name the permitted boundary; the wider quoted range is context.
 
         controller = self.controller
         decision = impact['status']
+        gap = self._ground_impact_gap(impact, response.get('impact_gap')) if decision == 'UNKNOWN' else None
+        if self.unknown_recheck:
+            if gap and gap['status'] == 'RUNTIME_EVIDENCE_REQUIRED':
+                return self._accept_unknown(child, gap)
+            previous_gap = self.unknown_recheck['gap']
+            if response['repository_requests']:
+                return self._accept_unknown(child, {**previous_gap, 'status': 'OUTSIDE_PINNED_SCOPE'})
+            if not self._has_new_gap_evidence(impact):
+                if gap and gap['proof_step_id'] == previous_gap['proof_step_id']:
+                    previous_gap = {**previous_gap, 'finding': gap['finding']}
+                return self._accept_unknown(child, {**previous_gap, 'status': 'NO_NEW_EVIDENCE'})
         if decision == 'AFFECTED':
             self.confirm(child, decision)
         try:
@@ -848,7 +981,7 @@ name the permitted boundary; the wider quoted range is context.
             controller.record.update(scope_requests=requests, replan_required='EXPANSION_REQUIRED')
             return self.unresolved(child, 'EXPANSION_REQUIRED')
         if decision == 'UNKNOWN':
-            return self.unresolved(child, 'BACKEND_IMPACT_UNRESOLVED')
+            return self._accept_unknown(child, gap)
         if decision in ('NOT_AFFECTED', 'ALREADY_FIXED'):
             proposals = {**self.location, 'units': [
                 {**unit, 'status': decision, 'reasoning': impact['reasoning'],
@@ -992,15 +1125,19 @@ name the permitted boundary; the wider quoted range is context.
                                                      build_requested=verify and not self.location_gaps)
         self.migration = assessment
 
-    def confirm(self, child, decision):
+    def _impact_receipt(self, child):
         controller = self.controller
         path = child.run_dir / 'impact.json'
         controller._protect(path)
-        controller.record.update(impact_decision=decision, impact_analysis={
-            'status': 'CONFIRMED', 'decision': decision, 'origin': 'backend',
+        return {'origin': 'backend',
             'assessment_file': path.relative_to(controller.run_dir).as_posix(),
             'assessment_sha256': controller.protected[path],
-            'targets': {repo.key: repo.head for repo in controller.repos}})
+            'targets': {repo.key: repo.head for repo in controller.repos}}
+
+    def confirm(self, child, decision):
+        controller = self.controller
+        controller.record.update(impact_decision=decision, impact_analysis={
+            'status': 'CONFIRMED', 'decision': decision, **self._impact_receipt(child)})
         controller._save()
         from .execution_budget import ACTIVE_EXECUTION
         execution = ACTIVE_EXECUTION.get()
@@ -1008,13 +1145,18 @@ name the permitted boundary; the wider quoted range is context.
             execution.record_progress('IMPACT', [{'verified_decision': decision,
                 'targets': controller.record['impact_analysis']['targets']}])
 
-    def unresolved(self, child, reason, detail=None):
+    def unresolved(self, child, reason, detail=None, *, gap=None):
         controller = self.controller
         child.record.update(status='INCONCLUSIVE', completion_blocked_by=reason)
         controller.record['completion_blocked_by'] = reason
         if controller.record['impact_analysis']['status'] != 'CONFIRMED':
             child.record['impact_decision'] = 'unknown'
             controller.record['impact_analysis'] = {'status': 'EVIDENCE_INSUFFICIENT', 'reason': reason}
+            if gap:
+                child.record['impact_gap'] = gap
+                controller.record['impact_analysis']['gap'] = gap
+                if gap['status'] == 'RECHECK_REQUIRED':
+                    controller.record['impact_analysis'].update(self._impact_receipt(child))
         if detail:
             controller.record['migration_scope_error'] = detail
         controller._save()

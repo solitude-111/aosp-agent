@@ -118,3 +118,23 @@ class LocationRegionsTest(unittest.TestCase):
                       for a, b, rows in change_blocks(diff(PATH, source, candidate))]
             detail, _ = _member_evidence(JavaSource(PATH, source), JavaSource(PATH, candidate), blocks, insertion)
             self.assertEqual(bool(detail), accepted)
+
+    def test_nested_anonymous_method_has_its_own_location_and_coverage(self):
+        source = ('class Reader {\n    void schedule() {\n        enqueue(new Runnable() {\n'
+                  '            public void run() {\n                consume();\n            }\n'
+                  '        });\n    }\n}\n')
+        candidate = source.replace('                consume();', '                check();\n                consume();')
+        patch = diff(PATH, source, candidate)
+        before, after = JavaSource(PATH, source), JavaSource(PATH, candidate)
+        blocks = [(a, b, {row['new_line'] for row in rows if row['marker'] == '+'})
+                  for a, b, rows in change_blocks(patch)]
+        for start, end in ((5, 5), (4, 6)):
+            with self.subTest(start=start, end=end), GitFixture() as fx:
+                region, = self.ground(fx, source, patch, [target(start, end, 'consume', 'caller')],
+                                      [citation(source, 5, 5)])
+                self.assertEqual((region['symbol'], region['line_start'], region['line_end']), ('run', start, end))
+                detail, error = _method_evidence(before, after, blocks, region)
+                self.assertIsNone(error)
+                self.assertEqual(detail['added_executable_lines'], [5])
+        outer = {**region, 'symbol': 'schedule', 'line_start': 2, 'line_end': 3}
+        self.assertIsNone(_method_evidence(before, after, blocks, outer)[0])

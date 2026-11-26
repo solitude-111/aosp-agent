@@ -819,6 +819,7 @@ class AospBackportAgent(CausalityChecks):
                 unresolved = [f"{r['id']}: {r['reason']}" for r in receipt.get('obligations', [])
                               if r['verdict'] != 'covered']
                 contradictions.extend(unresolved or [receipt.get('error', 'guarded repair review is unresolved')])
+        citation_failures = 0
         for claim in claims:
             evidence = claim.get('target_evidence')
             if not evidence or not evidence['required'] or evidence['ok']:
@@ -827,12 +828,14 @@ class AospBackportAgent(CausalityChecks):
             if failed:
                 for row in failed:
                     target = row['mapping']
+                    citation_failures += bool(row.get('review', {}).get('citation_error'))
                     contradictions.append(f"{claim['id']}: {target['path']}:{target['line_start']}-"
                                           f"{target['line_end']} ({target['symbol']}): {row['error']}")
             else:
                 contradictions.append(f"{claim['id']}: {evidence['error']}")
         ok = not contradictions
         return {"ok": ok, "claims": claims, "contradictions": contradictions,
+                "citation_errors_only": bool(citation_failures) and citation_failures == len(contradictions),
                 "coverage": coverage, "missing_declaration": False,
                 "feedback": None if ok else
                 ("Your HUNK-RESULT ledger contradicts the supplied donor hunks or exported diff:\n- "
@@ -1646,12 +1649,17 @@ class AospBackportAgent(CausalityChecks):
                     "filtered_hunks": 0,
                     "original_diff_lines": preprocessed["original_diff_lines"]}
                 self._event("donor_diff_preprocessed", **self.record["donor_diff_preprocessed"])
-            impact_request = impact_prompt(self.case, source_diff, self.commit_message,
-                                           symbol_report_text,
-                                           vulnerability_class=preprocessed.get("vulnerability_class"),
-                                           preprocessed=preprocessed["preprocessed"]) + context
             if accepted_impact:
                 impact_request = 'Resolve the migration scope using the accepted assessment. Work read-only.\n' + context
+            elif handoff and handoff.unknown_recheck:
+                impact_request = ('Recheck the single impact proof gap below. Work read-only. A determinate '
+                                  'verdict still requires the full pinned-source proof.\nDonor patch:\n'
+                                  + source_diff + context)
+            else:
+                impact_request = impact_prompt(self.case, source_diff, self.commit_message,
+                                               symbol_report_text,
+                                               vulnerability_class=preprocessed.get("vulnerability_class"),
+                                               preprocessed=preprocessed["preprocessed"]) + context
             handoff_instructions = handoff.instructions(reused_impact=bool(accepted_impact)) if handoff else ''
             impact_request += handoff_instructions
             assessment = None
@@ -1736,6 +1744,11 @@ class AospBackportAgent(CausalityChecks):
                 self._json(f'impact-rejection-{impact_attempt}.json', self.record['impact_report_rejections'][-1])
                 signature = tuple((item['category'], item['path'], item['message']) for item in diagnostics)
                 if impact_attempt == impact_limit or (ledger and signature == previous_failure):
+                    if handoff and handoff.unknown_recheck:
+                        gap = {**handoff.unknown_recheck['gap'], 'status': 'RECHECK_EVIDENCE_REJECTED',
+                               'diagnostic': diagnostic}
+                        handoff.unresolved(self, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
+                        return
                     error = AssessmentError(diagnostic['message'])
                     error.diagnostic = diagnostic
                     error.diagnostics = diagnostics
@@ -2000,6 +2013,9 @@ class AospBackportAgent(CausalityChecks):
                         "status": "NOT_RUN", "blocked_by": "HUNK_LEDGER",
                         "patch_sha256": self.record["patch_sha256"], "commands": []}
                     self.record["final_verification"] = self.record["attempt_verifications"][str(attempt)]
+                    if claims.get('citation_errors_only'):
+                        self.record.update(status='INCONCLUSIVE', completion_blocked_by='COVERAGE_REVIEW_UNRESOLVED')
+                        return
                     failed_regions = [
                         region for claim in claims['claims']
                         for region in claim.get('target_evidence', {}).get('regions', [])

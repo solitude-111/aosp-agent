@@ -20,20 +20,20 @@
     "max_rounds": 3,
     "max_output_bytes": 268435456,
     "case_timeout": 14400,
-    "candidate_attempts": 6,
+    "candidate_attempts": 8,
     "location_attempts": 3,
     "impact_attempts": 3
   },
   "preparation": {
     "allow_fetch": true,
     "local_command_timeout": 60,
-    "fetch_timeout": 180,
+    "fetch_timeout": 300,
     "max_fetches": 128,
     "max_ref_queries": 4096,
     "max_fetch_file_bytes": 4294967296,
     "max_cache_bytes": 34359738368,
     "min_free_bytes": 2147483648,
-    "max_seconds": 3600
+    "max_seconds": 7200
   },
   "batch_limits": {"max_output_bytes": 1073741824},
   "retry_policy": {"max_terminal_retries": 1},

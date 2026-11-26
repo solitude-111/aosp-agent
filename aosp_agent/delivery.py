@@ -2,7 +2,7 @@
 
 This policy summarizes controller-owned evidence; it never executes a check or
 turns model prose into proof of runtime security. Missing/stale evidence fails
-closed. A low-risk review permits handoff, not deployment or a security claim.
+closed. Model review remains advisory metadata for handoff.
 """
 from jsonschema import ValidationError, validate
 
@@ -16,8 +16,8 @@ def _build(record):
     patches = record.get('patches')
     if patches:
         joint = record.get('joint_verification') or {}
-        replay_ok = (all(patch.get('replay', 'pass') == 'pass' for patch in patches.values())
-                     and record.get('patch_replay') != 'fail')
+        replay_ok = (all(patch.get('replay') == 'pass' for patch in patches.values())
+                     and record.get('patch_replay', 'pass') == 'pass')
         if (len(patches) > 1 or joint.get('sufficient_for_validated') is True
                 or joint.get('status') not in (None, 'NOT_CONFIGURED', 'PASS')):
             evidence = joint
@@ -39,7 +39,7 @@ def _build(record):
         evidence = record.get('final_verification') or {}
         current = record.get('patch_sha256')
         bound = bool(current) and evidence.get('patch_sha256') == current
-        replay_ok = record.get('patch_replay', 'pass') == 'pass'
+        replay_ok = record.get('patch_replay') == 'pass'
     sufficient = (bound and replay_ok and evidence.get('status') == 'PASS'
                   and evidence.get('sufficient_for_validated') is True
                   and evidence.get('policy', {}).get('satisfied') is True)
