@@ -68,6 +68,31 @@ class ToolBrokerTest(unittest.TestCase):
             self.assertEqual(budget.bytes_reserved, 0)
             self.assertIsInstance(broker.failure, BudgetExceeded)
 
+    def test_indexed_retry_context_is_recoverable_in_fresh_read_only_turn(self):
+        from aosp_agent.prompt_context import context_sections
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            rows = [f'+ pinned snippet {i:04d} "text"' for i in range(1300)]
+            prompt = context_sections(root, 'retry', [('Current issue', 'missing caller'),
+                                      ('Donor hunk f002-h001', '\n'.join(rows))], focus={'Current issue'})
+            self.assertIn('missing caller', prompt)
+            self.assertNotIn(rows[-1], prompt)
+            index = json.loads(prompt.splitlines()[-1])
+            broker = self.broker(root, read_only=True)
+            restored = []
+            for i, chunk in enumerate(index['sections']):
+                if chunk['section'] != 'Donor hunk f002-h001':
+                    continue
+                result = call(broker, 'aosp_read_file', {'path': index['path'], 'start': chunk['start'],
+                              'end': chunk['end']}, ident=str(i))
+                self.assertTrue(result['success'], result)
+                data = response(result)
+                self.assertFalse(data['truncated'])
+                self.assertEqual(data['sha256'], index['sha256'])
+                restored.extend(data['text'].splitlines())
+            self.assertEqual(restored, rows)
+
     def test_only_exact_candidate_writes_with_current_hash_no_symlink_or_peer(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw).resolve(); candidate = root / 'candidate'; candidate.write_text('original\n')

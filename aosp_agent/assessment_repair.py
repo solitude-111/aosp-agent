@@ -227,6 +227,8 @@ declared field. Moves cannot delete claims, overwrite fields, move required fiel
 Only when a material premise really remains unresolved, update status and proof_steps to UNKNOWN;
 retire_causal_claim:true may then retire the former AFFECTED-only causal_chain. The original claim
 stays in the saved base report. It cannot remove claims while retaining AFFECTED or NOT_AFFECTED.
+If you clear a behavior assumption and retain AFFECTED, link a new or corrected citation to the
+affected causal role. If the material premise remains unverified, set that proof step unresolved.
 Address all reported locations, including duplicate quotations in other sections. Read the pinned source
 only where needed. For an absent or invalid path, find the actual pinned path and update all affected
 references and their ranges and excerpts. Imports/includes/fields use data_or_configuration.

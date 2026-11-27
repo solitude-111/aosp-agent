@@ -98,12 +98,17 @@ class ToolBroker:
         return copy.deepcopy(TOOLS)
 
     def instructions(self):
-        return ('\nController tool policy: native shell, arbitrary commands and apply_patch are unavailable. '
-                'Use aosp_source for fixed-revision reads/search/history (wrapper names in older prompts '
-                'map to its view/locate/history/show operations). Use aosp_read_file/aosp_list_files '
-                'for metadata and candidate files, aosp_replace_text or aosp_write_file for authorized edits. '
-                'Do not execute scripts or validation: the controller runs checks. Limits and read failures '
-                'are not absence evidence. Never repair run metadata or bypass a tool denial.\n'
+        edit_policy = (
+            'During a read-only turn, use read tools only. During a migration write turn, use '
+            'aosp_replace_text or aosp_write_file only on candidate_edit_files. Supply the SHA256 '
+            'from your latest read of that file, or ABSENT when creating an authorized new file.'
+            if self.scope.writable else 'This session is read-only. Use read tools only.'
+        )
+        return ('\nUse the structured tools exposed by the controller. Use aosp_source at the pinned '
+                'repository and revision for source evidence. Use aosp_read_file or aosp_list_files '
+                'for metadata and candidate files. ' + edit_policy
+                + ' The controller runs configured checks. Native shell and apply_patch are unavailable. '
+                'Keep run metadata unchanged. A denied or incomplete read leaves the question open.\n'
                 + json.dumps({'file_read_roots': self.scope.tool_readable, 'candidate_edit_files': self.scope.writable,
                               'source_context': self.scope.tool_context,
                               'explicit_target_repositories': self.scope.tool_repositories}, ensure_ascii=False))

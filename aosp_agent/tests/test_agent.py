@@ -1391,7 +1391,8 @@ class AgentTest(unittest.TestCase):
             impact, backport = runtime.calls[0]["prompt"], runtime.calls[1]["prompt"]
             self.assertIn("bound ordinary count values", impact)  # donor commit message (R1)
             self.assertIn("Existence first", impact)
-            self.assertIn("locate-symbol", impact)
+            self.assertIn("aosp_source", impact)
+            self.assertNotIn("locate-symbol --repo", impact)
             self.assertIn("Starting state produced by the controller", backport)
             self.assertIn("HUNK-RESULT", backport)
             self.assertIn("Strategy T1", backport)

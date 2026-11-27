@@ -752,7 +752,7 @@ class AospBackportAgent(CausalityChecks):
         duplicates = sorted({item for item in claimed_ids
                              if claimed_ids.count(item) > 1})
         unexpected = sorted(set(claimed_ids) - {hunk["id"] for hunk in self._current_hunks})
-        coverage = {"expected": sorted(expected_ids), "claimed": sorted(set(claimed_ids)),
+        coverage = {"expected": sorted(expected_ids), "claimed": sorted(set(claimed_ids)), "accepted": [],
                     "missing": missing, "duplicate": duplicates, "unexpected": unexpected}
         if not claims:
             return {"ok": False, "claims": [], "contradictions": [], "coverage": coverage,
@@ -760,26 +760,30 @@ class AospBackportAgent(CausalityChecks):
                     "feedback": ("Your reply contained no HUNK-RESULT declaration. End your "
                                  "turn with one line per donor hunk:\n"
                                  "HUNK-RESULT <hunk-id> implemented|need_not_ported "
-                                 "evidence=<category> <reason>")}
+                                 "evidence=<category> <reason>\nMissing IDs: " + ", ".join(missing))}
 
         hunks = {hunk["id"]: hunk for hunk in self._current_hunks}
         contradictions: list[str] = []
+        rejected_ids = set(duplicates)
         for claim in claims:
             if claim["id"] not in hunks:
                 contradictions.append(f"unknown hunk id: {claim['id']}")
             elif claim["status"] == "need_not_ported":
                 if claim['id'] in getattr(self, 'record', {}).get('required_affected_units', ()):
+                    rejected_ids.add(claim['id'])
                     contradictions.append(f"{claim['id']}: confirmed donor fault requires a covered target edit")
                     continue
                 evidence = self._exclusion_evidence(claim, hunks.get(claim["id"]))
                 claim["reason"] = evidence.get("reason", claim["reason"])
                 if not evidence["ok"]:
+                    rejected_ids.add(claim['id'])
                     contradictions.append(f"{claim['id']}: {evidence['error']}")
                 elif evidence.get("category") in ("semantic_equivalence",
                                                   "already_present"):
                     falsified = self._falsify_exclusion_against_target(
                         hunks[claim["id"]], claim, evidence["category"])
                     if falsified:
+                        rejected_ids.add(claim['id'])
                         claim["falsified_exclusion"] = True
                         contradictions.append(f"{claim['id']}: {falsified}")
             else:
@@ -801,10 +805,12 @@ class AospBackportAgent(CausalityChecks):
                     and (path in allowlist or donor_targets.intersection(allowlist))):
                 contradictions.append(
                     f"{path}: declared implemented but no mapped target is changed")
+                rejected_ids.update(h['id'] for h in self._current_hunks if h['path'] == path)
             if (statuses and all(status == "need_not_ported" for status in statuses)
                     and path in changed):
                 contradictions.append(
                     f"{path}: declared need_not_ported but the final diff modifies it")
+                rejected_ids.update(h['id'] for h in self._current_hunks if h['path'] == path)
 
         if missing:
             contradictions.append("missing HUNK-RESULT declarations: " + ", ".join(missing))
@@ -824,6 +830,7 @@ class AospBackportAgent(CausalityChecks):
             evidence = claim.get('target_evidence')
             if not evidence or not evidence['required'] or evidence['ok']:
                 continue
+            rejected_ids.add(claim['id'])
             failed = [row for row in evidence.get('regions', []) if not row['ok'] and 'mapping' in row]
             if failed:
                 for row in failed:
@@ -833,6 +840,7 @@ class AospBackportAgent(CausalityChecks):
                                           f"{target['line_end']} ({target['symbol']}): {row['error']}")
             else:
                 contradictions.append(f"{claim['id']}: {evidence['error']}")
+        coverage["accepted"] = sorted(expected_ids.intersection(claimed_ids) - rejected_ids)
         ok = not contradictions
         return {"ok": ok, "claims": claims, "contradictions": contradictions,
                 "citation_errors_only": bool(citation_failures) and citation_failures == len(contradictions),
@@ -1586,23 +1594,11 @@ class AospBackportAgent(CausalityChecks):
             factory = CodexRuntime
         else:
             factory = self.runtime_factory
-        tools_context = ""
-        if self.input_diff is None:
-            bin_dir = self.run_dir / "bin"
-            tools_context = (
-                "Controlled tools (the ONLY sanctioned way to search history or locate code), "
-                f"executable scripts in {bin_dir}:\n"
-                f"  {bin_dir}/locate-symbol --repo target|donor --ref SHA --symbol NAME\n"
-                f"  {bin_dir}/view-code --repo target|donor --ref SHA --path P --start N --end M\n"
-                f"  {bin_dir}/hunk-history --hunk-id ID\n"
-                f"  {bin_dir}/show-commit --sha SHA [--hunk-id ID]\n"
-                "Whitelisted refs are the commits recorded in run.json plus SHAs that "
-                "hunk-history reports. A tool may answer NOT_AVAILABLE (for example donor "
-                "history not deepened); treat that as a hard fact, never fetch anything.\n")
         context = (f"\nTarget workspace: {self.worktree}\n"
-                   + (f"Donor objects: git --git-dir={self.donor_repo} show <commit>:<path>.\n" if self.donor_root else "")
-                   + tools_context
-                   + "Controller runs configured validation. Do not commit, stage, reset, clean, fetch, pull, or run unbounded recursive searches; use the controlled tools instead. Do not read oracles or run PoCs.\n")
+                   "Use aosp_source with the supplied repository selectors and pinned revisions. "
+                   "Use locate to find a symbol and view to verify its source. "
+                   "History marked NOT_AVAILABLE leaves that evidence unresolved. "
+                   "The controller runs configured validation. Do not read oracles or run PoCs.\n")
         source_diff = inspection["source_diff"]
         from .hunk_groups import review_prompt
         context += review_prompt(inspection['review_groups'])
@@ -1658,6 +1654,7 @@ class AospBackportAgent(CausalityChecks):
             else:
                 impact_request = impact_prompt(self.case, source_diff, self.commit_message,
                                                symbol_report_text,
+                                               response_schema=impact_schema,
                                                vulnerability_class=preprocessed.get("vulnerability_class"),
                                                preprocessed=preprocessed["preprocessed"]) + context
             handoff_instructions = handoff.instructions(reused_impact=bool(accepted_impact)) if handoff else ''
@@ -1847,10 +1844,8 @@ class AospBackportAgent(CausalityChecks):
             }
             candidate_limit = execution.limits['candidate_turns'] if execution else max_attempts
             plan = [level for level in ladder_plan(ladder_ctx)][:max(1, candidate_limit)]
-            base_prompt = (backport_prompt(self.case, source_diff, assessment,
-                                           commit_message=self.commit_message,
-                                           starting_state=self._starting_state_text(migration, inspection))
-                           + context
+            starting_state = self._starting_state_text(migration, inspection)
+            base_prompt = (context
                            + "\nDonor hunk applicability (textual only):\n"
                            + json.dumps([{k: v for k, v in h.items() if k != "patch"}
                                          for h in inspection["hunks"]])
@@ -1886,33 +1881,32 @@ class AospBackportAgent(CausalityChecks):
             obligation_failures = 0
             self.record["attempts"] = []
             self.record.setdefault("attempt_verifications", {})
-            diagnosis_json: dict[str, Any] | None = None
-            claim_feedback: str | None = None
-            failing_stages: list[str] = []
+            retry = None
             previous_patch_shas: list[str] = []
             for attempt, level in enumerate(plan, 1):
                 self._finish_candidate_attempt(self.record.get('status', 'COMPLETED'))
                 self.record["attempt"] = attempt
-                prompt = base_prompt + "\n" + (strategy_prompt(
-                    level["index"], {**ladder_ctx, "diagnosis_json": diagnosis_json,
-                                     "claim_feedback": claim_feedback,
-                                     "failing_stages": failing_stages}) or "")
-                if diagnosis_json is not None:
-                    # The structured diagnosis must ride EVERY retry strategy,
-                    # not only T2: without it the model never sees which
-                    # javac/grep failure to fix and re-exports identical
-                    # patches (mb-007 lesson: three byte-identical candidates).
-                    rendered = json.dumps(diagnosis_json, ensure_ascii=False)
-                    prompt += ("\nStructured diagnosis of the verification failures your LAST "
-                               "candidate must fix (controller's independent checks):\n"
-                               + (rendered if len(rendered) < 12000 else
-                                  json.dumps({"summary": diagnosis_json.get("summary", ""),
-                                              "truncated": True}, ensure_ascii=False))
-                               + "\n")
-                if len(previous_patch_shas) >= 2 and previous_patch_shas[-1] == previous_patch_shas[-2]:
-                    prompt += ("\nIMPORTANT: your previous two turns produced byte-identical patches, "
-                               "so every failure above is still unfixed. Re-submitting the same files "
-                               "cannot pass. You MUST actually change the workspace this turn.\n")
+                evidence_context = None
+                if retry and inspection['hunks']:
+                    from .prompt_context import context_sections
+                    finding = json.dumps(retry['finding'], ensure_ascii=False)
+                    focus = {'Donor hunk ' + row['id'] for row in inspection['hunks']
+                             if re.search(r'(?<![\w:-])' + re.escape(row['id']) + r'(?![\w-])', finding)}
+                    focus.add('Independent assessment / status')
+                    evidence_sections = [('Independent assessment / ' + key, value)
+                                         for key, value in assessment.items()]
+                    evidence_sections.extend(('Donor hunk ' + row['id'], row['patch'])
+                                             for row in inspection['hunks'])
+                    evidence_context = context_sections(self.run_dir, 'candidate-retry-context',
+                                                        evidence_sections, focus=focus)
+                guidance = strategy_prompt(level['index'], {**ladder_ctx, 'retry': retry}) or ''
+                prompt = (guidance + '\n\n' + backport_prompt(
+                    self.case, source_diff, assessment, commit_message=self.commit_message,
+                    starting_state=starting_state if retry is None else '', evidence_context=evidence_context)
+                    + base_prompt)
+                # Each finding and acceptance belongs to one attempt, even when export failed
+                # before the controller could hash or review the candidate.
+                retry = {"attempt": attempt, "patch_sha256": None}
                 self.record.setdefault("backport_reports", [])
                 self.record["attempts"].append(
                     {"index": attempt, "strategy": level["strategy"], "turn_id": None,
@@ -1946,12 +1940,12 @@ class AospBackportAgent(CausalityChecks):
                         "status": "NOT_RUN", "blocked_by": blocked_by,
                         "patch_sha256": None, "commands": []}
                     self.record["final_verification"] = self.record["attempt_verifications"][str(attempt)]
-                    claim_feedback = (exc.feedback if isinstance(exc, CandidateRejected) else
+                    retry["blocked_by"] = blocked_by
+                    retry["finding"] = (exc.feedback if isinstance(exc, CandidateRejected) else
                         "Your workspace changes were rejected by the export audit: "
                         f"{exc} Revert every edit outside the allowlisted case files "
                         f"{sorted(self.case.files)} and place the fix in the correct "
                         "allowlisted file.")
-                    failing_stages = ["patch_export"]
                     audit = self.record.get('new_file_audits', {}).get(str(attempt), {})
                     subjects = ({'rejected_paths': sorted(row['path'] for row in audit.get('rejected', []))}
                                 if isinstance(exc, CandidateRejected) else
@@ -1962,6 +1956,9 @@ class AospBackportAgent(CausalityChecks):
                 self.record["backport_reports"].append(result.get("final_response", ""))
                 self.record["attempts"][-1]["turn_id"] = result.get("turn_id")
                 self.record["attempts"][-1]["patch_sha256"] = self.record["patch_sha256"]
+                retry["patch_sha256"] = self.record["patch_sha256"]
+                if attempt > 1 and self.record["attempts"][-2]["patch_sha256"] == retry["patch_sha256"]:
+                    retry["unchanged_from_previous_attempt"] = True
                 previous_patch_shas.append(self.record["patch_sha256"])
                 if handoff and handoff.location_gaps and patch.strip():
                     self.record.update(status='MIGRATION_INCOMPLETE', final_verification={
@@ -1972,7 +1969,8 @@ class AospBackportAgent(CausalityChecks):
                     self.record["status"] = "VALIDATION_FAILED"
                     self._event("empty_patch", attempt=attempt,
                                 allowlist=list(self.case.files))
-                    diagnosis_json = {
+                    retry["blocked_by"] = "EMPTY_PATCH"
+                    retry["finding"] = {
                         "summary": "The AFFECTED assessment produced an empty patch.",
                         "allowlist": list(self.case.files),
                         "required_action": (
@@ -1980,8 +1978,6 @@ class AospBackportAgent(CausalityChecks):
                             "semantically complete security fix; do not submit another "
                             "no-change response."),
                     }
-                    claim_feedback = None
-                    failing_stages = []
                     self.record["attempt_verifications"][str(attempt)] = {
                         "status": "NOT_RUN", "blocked_by": "EMPTY_PATCH",
                         "patch_sha256": self.record["patch_sha256"], "commands": []}
@@ -2002,6 +1998,11 @@ class AospBackportAgent(CausalityChecks):
                     'claims': claims, 'repair_obligation_review': self.record.get('repair_obligation_review'),
                     'patch_sha256': self.record['patch_sha256']})
                 self._migration_progress(claims=claims)
+                retry["accepted_hunk_declarations"] = claims.get("coverage", {}).get("accepted", [])
+                obligation_review = self.record.get('repair_obligation_review')
+                if obligation_review and obligation_review.get('patch_sha256') == retry['patch_sha256']:
+                    retry["accepted_obligations"] = [
+                        row['id'] for row in obligation_review.get('obligations', []) if row['verdict'] == 'covered']
                 if not claims["ok"]:
                     # P1.6 / r2 revision 6: contradicted or missing declarations
                     # fail the turn; feedback goes to the next ladder level.
@@ -2036,9 +2037,8 @@ class AospBackportAgent(CausalityChecks):
                         )
                         if hard_read_edit or (rounds_remaining > 0 and only_scope_reconsider):
                             return  # Further edits need a new, grounded write scope.
-                    claim_feedback = claims["feedback"]
-                    diagnosis_json = None
-                    obligation_review = self.record.get('repair_obligation_review')
+                    retry["blocked_by"] = "HUNK_LEDGER"
+                    retry["finding"] = claims["feedback"]
                     if obligation_review and obligation_review.get('status') != 'COVERED':
                         rows = obligation_review.get('obligations', [])
                         if any(row['verdict'] == 'remap' for row in rows):
@@ -2062,7 +2062,6 @@ class AospBackportAgent(CausalityChecks):
                         self.record['obligation_repairs_exhausted'] = bool(obligation_review)
                         return
                     continue
-                claim_feedback = None
                 if not verify:
                     self.record.update(status="PATCH_UNVERIFIED", final_verification={"status": "NOT_REQUESTED", "commands": []},
                                        post_fix_review={'status': 'NOT_REQUESTED'}); return
@@ -2079,9 +2078,15 @@ class AospBackportAgent(CausalityChecks):
                 if verification["status"] == "NOT_CONFIGURED":
                     self.record["status"] = "PATCH_UNVERIFIED"; return
                 self.record["status"] = "VALIDATION_FAILED"
-                diagnosis_json = verification_diagnosis(verification["commands"])
-                failing_stages = [stage for stage, outcome in verification["stages"].items()
-                                  if outcome == "FAIL"]
+                retry["blocked_by"] = "VERIFICATION"
+                retry["passed_stages"] = [stage for stage, outcome in verification["stages"].items()
+                                          if outcome == "PASS"]
+                diagnosis = verification_diagnosis(verification["commands"])
+                if len(json.dumps(diagnosis, ensure_ascii=False)) >= 12000:
+                    diagnosis = {"summary": diagnosis["summary"], "truncated": True,
+                                 "failed_stages": [stage for stage, outcome in verification["stages"].items()
+                                                   if outcome == "FAIL"]}
+                retry["finding"] = diagnosis
                 failed = [{'stage': row.get('stage'), 'argv': row.get('argv'),
                            'returncode': row.get('returncode'),
                            'output_sha256': hashlib.sha256(json.dumps({key: row.get(key) for key in

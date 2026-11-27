@@ -1,10 +1,4 @@
-"""RetroPatch R14 port: the 6-strategy ladder for backport retry turns.
-
-RetroPatch used a two-stage agent (hunk-level generation, then a
-VALIDATE&REVISE loop over the whole patch). The ladder generalizes that
-escalation: every retry turn gets a *different* strategy prompt instead of
-a homogeneous repeat. Strategy text follows the adaptation plan §7.4.
-"""
+"""Strategy-specific guidance and the latest controller findings for a backport turn."""
 from __future__ import annotations
 
 import json
@@ -26,17 +20,34 @@ def strategy_prompt(index: int, ctx: dict[str, Any]) -> str | None:
     strategy = STRATEGIES[index]
     if strategy == "verify_and_complete":
         return _verify_and_complete(ctx)
-    if strategy == "repair":
-        return _repair(ctx)
-    if strategy == "history_informed":
-        if not ctx.get("history_available"):
-            return None
-        return _history_informed()
-    if strategy == "alternative_approach":
-        return _alternative_approach()
-    if strategy == "focused_fix":
-        return _focused_fix(ctx)
-    return _final_attempt()
+    if strategy == "history_informed" and not ctx.get("history_available"):
+        return None
+    guidance = {
+        "repair": "Address the specific defect in the controller finding.",
+        "history_informed": (
+            "When a finding depends on donor history, use aosp_source history for its hunk ID "
+            "and show for the relevant revision. Check the corresponding behavior at the target pin."),
+        "alternative_approach": (
+            "If the finding identifies an implementation defect, consider a different equivalent "
+            "implementation for that unresolved behavior using an API present at the target pin."),
+        "focused_fix": "Use the smallest correction that resolves the current finding.",
+        "final_attempt": (
+            "For a hunk eligible for exclusion, declare need_not_ported only with the required "
+            "grounded evidence. Report any remaining implementation gap accurately."),
+    }
+    lines = [f"Strategy T{index + 1} ({strategy}). {guidance[strategy]}"]
+    if ctx.get("retry"):
+        lines.extend([
+            "Continue from the candidate currently in the workspace. The controller reports "
+            "the following findings for the preceding attempt.",
+            json.dumps(ctx["retry"], ensure_ascii=False),
+            "Preserve the behavior of items accepted for that attempt. Correct implementation "
+            "findings within the authorized edit scope. For a declaration or evidence error, "
+            "check the candidate and correct the report if the existing code already satisfies the requirement.",
+            "If a required edit is outside that scope, identify its location and explain the gap in the summary.",
+        ])
+    lines.append("End with one HUNK-RESULT declaration for every input hunk.")
+    return "\n".join(lines)
 
 
 def ladder_plan(ctx: dict[str, Any]) -> list[dict[str, Any]]:
@@ -53,8 +64,7 @@ def _verify_and_complete(ctx: dict[str, Any]) -> str:
     applied = ctx.get("applied_hunk_ids") or []
     failed = ctx.get("failed_hunks") or []
     missing = ctx.get("missing_symbols") or []
-    lines = ["Strategy T1 (verify_and_complete): the controller already landed some donor "
-             "hunks mechanically before this turn."]
+    lines = ["Strategy T1 (verify_and_complete). Work from the controller's starting state."]
     if applied:
         lines.append(f"- Hunks already landed in the workspace ({', '.join(applied)}): "
                      "verify their context and semantics, do NOT rewrite or re-apply them "
@@ -64,58 +74,8 @@ def _verify_and_complete(ctx: dict[str, Any]) -> str:
                      "for each is in the starting state above): "
                      + ", ".join(h.get("id", "?") for h in failed) + ".")
     if missing:
-        lines.append(f"- Symbols the donor uses that are MISSING at this baseline "
-                     f"({', '.join(missing)}): adapt them to the target's existing APIs "
-                     "or provide an equivalent.")
+        lines.append(f"- Donor names absent from the initial search ({', '.join(missing)}): "
+                     "check the pinned target's existing APIs and equivalent operations.")
     lines.append("- Add benign focused regression tests in the allowed test paths, then "
                  "finish with the HUNK-RESULT declaration.")
     return "\n".join(lines)
-
-
-def _repair(ctx: dict[str, Any]) -> str:
-    diagnosis = ctx.get("diagnosis_json")
-    block = ("Strategy T2 (repair): the controller verification failed or your previous "
-             "claims contradicted the produced diff. Structured diagnosis (not raw logs):\n")
-    if diagnosis:
-        rendered = json.dumps(diagnosis, ensure_ascii=False)
-        block += rendered if len(rendered) < 12000 else json.dumps(
-            {"summary": diagnosis.get("summary", ""), "truncated": True}, ensure_ascii=False)
-    else:
-        block += "(no structured diagnosis available; re-derive from the failing checks)"
-    return block + ("\n" + (ctx.get("claim_feedback") or "")) .rstrip() + (
-        "\nFix only what the diagnosis identifies. Do not rewrite hunks that already "
-        "passed. End with the HUNK-RESULT declaration.")
-
-
-def _history_informed() -> str:
-    return ("Strategy T3 (history_informed): previous attempts did not resolve the "
-            "conflicting hunks. BEFORE editing, call hunk-history for each unresolved "
-            "hunk-id and show-commit for the relevant SHAs. Cite in your summary what "
-            "the history showed (added-after-target / moved / context-only), then adapt "
-            "accordingly: newly added code suggests need_not_ported, moved code points "
-            "to the original location, context-only changes should be adapted in place. "
-            "End with the HUNK-RESULT declaration.")
-
-
-def _alternative_approach() -> str:
-    return ("Strategy T4 (alternative_approach): the current adaptation direction has "
-            "failed repeatedly. Consider a different equivalent implementation at the "
-            "target baseline (a different existing API, or a restructured minimal "
-            "semantic port). Re-derive the protective invariant from the donor commit "
-            "message and diff; do not iterate on the previous shape. End with the "
-            "HUNK-RESULT declaration.")
-
-
-def _focused_fix(ctx: dict[str, Any]) -> str:
-    stages = ctx.get("failing_stages") or []
-    stage_text = ", ".join(stages) if stages else "(see the diagnosis)"
-    return (f"Strategy T5 (focused_fix): only the following checks still fail: {stage_text}. "
-            "Make the smallest change that addresses exactly these failures; leave every "
-            "other hunk and file untouched. End with the HUNK-RESULT declaration.")
-
-
-def _final_attempt() -> str:
-    return ("Strategy T6 (final_attempt): last attempt. Resolve the remaining failures; "
-            "for any hunk you can now prove (with target evidence) does not exist at this "
-            "baseline or is already protected, declare HUNK-RESULT <id> need_not_ported "
-            "with the evidence. Do not guess. End with the HUNK-RESULT declaration.")

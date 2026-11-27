@@ -392,12 +392,25 @@ def _retain_confirmed_edits(controller, raw):
 def locate(controller, inventory, location, max_attempts):
     from .assessment_repair import REPAIR_SCHEMA, apply_repair, repair_prompt
     from .diff_engine import _write
+    from .prompt_context import context_sections
     from .retrieval import ACTIVE_BUDGET
     from .sdk_runtime import CodexRuntimeError
 
     admitted_repos = sorted(repo.key for repo in getattr(controller, 'repos', ()))
+    feedback = controller.location_feedback
+    seed = controller.location_seed
+    if seed and not feedback:
+        grounded = ground_locations(controller, seed)
+        impact_seed = controller.backend_impact_seed or {}
+        if (impact_seed.get('unknown_recheck') and impact_seed.get('location_gaps')
+                and impact_seed['targets'] == {repo.key: repo.head for repo in controller.repos}):
+            controller.record['location_gaps'] = impact_seed['location_gaps']
+        save_location(controller, grounded)
+        controller.record['location_reused'] = True
+        return grounded
     prompt = ('''Locate target code on the pinned commits. Work read-only.
-Return every donor unit ID once. Map its counterpart, callers and dependencies to exact
+Return every donor unit ID once unless a focused recheck below allows reusing prior rows.
+Map its counterpart, callers and dependencies to exact
 repository-prefixed paths and line ranges with short pinned target excerpts inside each range.
 Prefix every target and target evidence path with one of the admitted repository keys listed below
 (<repository-key>/<relative-path>); never emit unprefixed paths.
@@ -408,6 +421,11 @@ adjacent members of the actual target class and separately map affected callers.
 candidate scope for a later backend, not a required edit. For imports, fields, tests and
 configuration map the actual region. Cite target files only when they are mapped in the same
 unit. For a required dependency, map its region as read_dependency and cite the pinned lines.
+Choose the investigation that matches the donor change. For Binder or AIDL, trace the target
+declaration, implementation and callers whose arguments, defaults or identity determine behavior.
+For shared state, identify the owning object and follow its updates, the decision that reads it,
+and relevant reset or release paths. For flags or configuration, inspect the target consumer and
+its default behavior. Map each method separately. Name an existing Java field as ClassName.fieldName.
 Report unmapped units with empty targets and a specific
 location_notes. Use the write project's key as primary_repository, or a grounded read project
 when no edit is known. Leave it empty when no anchor exists. Request a missing project only
@@ -419,29 +437,42 @@ leave repository_requests: [], and explain the absence in location_notes. Search
 Do not judge affectedness, prove a vulnerability chain, or edit files.
 '''
               + '\nAdmitted repositories: ' + json.dumps(admitted_repos, ensure_ascii=False)
-              + '\nInventory: ' + json.dumps(inventory, ensure_ascii=False)
-              + '\nLocation hints: ' + json.dumps(compact_location(location), ensure_ascii=False)
-              + '\nDonor diff:\n' + controller.diff + controller._donor_tools_context())
-    if controller.location_feedback:
+              + '\nInventory: ' + json.dumps(inventory, ensure_ascii=False))
+    if feedback:
         prompt += (
             '\nRecheck only these gaps; preserve still-valid locations. '
             'Any target region reported in location_gaps, migration_scope_error, or coverage_blockers '
             'as requiring target code modifications (including callers, dispatchers, headers, hook tables, '
             'or state declarations outside the donor file) MUST be mapped with action: "edit", NOT "read_dependency":\n'
-            + json.dumps(controller.location_feedback, ensure_ascii=False)
+            + json.dumps(feedback, ensure_ascii=False)
         )
-    if controller.location_seed:
-        if not controller.location_feedback:
-            grounded = ground_locations(controller, controller.location_seed)
-            seed = controller.backend_impact_seed or {}
-            if (seed.get('unknown_recheck') and seed.get('location_gaps')
-                    and seed['targets'] == {repo.key: repo.head for repo in controller.repos}):
-                controller.record['location_gaps'] = seed['location_gaps']
-            save_location(controller, grounded)
-            controller.record['location_reused'] = True
-            return grounded
-        prompt += '\nPrevious grounded locations to preserve: ' + json.dumps(
-            controller.location_seed, ensure_ascii=False)
+    hints = compact_location(location)
+    if seed and feedback:
+        open_ids = {row.get('unit_id') for key in ('location_gaps', 'coverage_blockers', 'scope_requests')
+                    for row in feedback.get(key, ()) if isinstance(row, dict)}
+        if open_ids:
+            sections = [('Location discovery summary', {k: v for k, v in hints.items() if k != 'units'}),
+                        ('Previous location metadata', {k: v for k, v in seed.items() if k != 'units'})]
+            focus = set()
+            for label, rows in (('Donor hunk', controller.units), ('Location hints', hints['units']),
+                                ('Previous grounded location', seed['units'])):
+                for row in rows:
+                    title = label + ' ' + row['id']
+                    sections.append((title, row['patch'] if label == 'Donor hunk' else row))
+                    if row['id'] in open_ids:
+                        focus.add(title)
+            if focus:
+                prompt += ('\nUse the prior locations as anchors. Reuse applicable citations and verify any changed '
+                           'repository pins. Return the units that need updating, including any newly identified '
+                           'dependencies. The controller carries forward omitted units from the prior location.\n'
+                           + context_sections(controller.run_dir, 'location-recheck-context', sections, focus=focus))
+                hints = None
+    if hints is not None:
+        prompt += ('\nLocation hints: ' + json.dumps(hints, ensure_ascii=False)
+                   + '\nDonor diff:\n' + controller.diff)
+        if seed:
+            prompt += '\nPrevious grounded locations to preserve: ' + json.dumps(seed, ensure_ascii=False)
+    prompt += controller._donor_tools_context()
     controller.record.update(stage='LOCATION', location_handoff={'status': 'RUNNING'})
     controller._save()
     raw, errors = None, []
@@ -844,8 +875,8 @@ allowed writable ceiling).
 Check that the selected regions can change the confirmed fault. For a shared-state
 fault, check where the target stores and consumes that state before selecting edits.
 List location_gaps only when a required production edit has NO grounded location in the unit's
-targets at all; do not list absent or unported test/auxiliary units or newer-kernel-only hooks/structs
-absent in target in location_gaps (omit them from edits so migration can exclude them with view-code
+targets at all; do not list absent or unported test/auxiliary units or optional donor-only hooks,
+members or types absent in target (omit them from edits so migration can exclude them with aosp_source view
 and no_target_counterpart). For a missing project, return repository_requests
 with pinned evidence, and keep impact UNKNOWN if that dependency is required for
 the causal conclusion. The repair_obligations IDs come only from the Guarded obligations list

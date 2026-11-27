@@ -694,6 +694,59 @@ def _review_response(result, schema, request_ids):
     return raw
 
 
+_REVIEW_BY_KIND = {
+    'direct_edit': """For direct_edit, compare the baseline and candidate method. For COVERED, explain how changed
+executable code implements this region's part of the invariant. In candidate_lines cite one or more
+supporting lines drawn exclusively from this region's added_executable_lines.""",
+    'guarded_callers': """For guarded_callers, verify that every listed guard blocks the relevant operation
+for the same object and state at the required time, and that ordinary behavior remains possible.
+For COVERED, candidate_lines must contain exactly the guard.first_line values from all call_edges.""",
+    'field_lifecycle': """For field_lifecycle, trace the same receiver through the state update, guard and
+release, including alternate release paths. For COVERED, put only candidate.first_line in candidate_lines.
+In state_evidence give the 1-based state_uses indices for set, guard_read and clear on that receiver.
+Unproven receiver identity, ordering or release requires UNRESOLVED.""",
+    'import_edit': """For import_edit, compare each donor import change with the actual added and removed
+declarations. Explain how each replacement binds the API required by the target repair. For COVERED,
+candidate_lines must contain exactly the first_line values of all added_imports. Use [] for removal only.""",
+    'type_header_edit': """For type_header_edit, explain how the changed type declaration supports the repair.
+For COVERED, cite one or more changed declaration lines from this region's candidate_lines.""",
+    'member_insertion': """For member_insertion, explain how the new member implements its repair obligation.
+Where the effect depends on a caller, verify the caller uses it. For COVERED, cite the supporting
+declaration first_line values listed in this region's candidate_lines.""",
+    'cpp_equivalent_direct_edit': """For cpp_equivalent_direct_edit, compare the pinned target fault with
+the candidate changes. Use context_index (1-based) to find target_evidence, invariant and donor_patch
+in shared_cpp_context. Follow related_hunk_indices (1-based) into related_candidate_hunks for a repair
+spanning functions. A baseline marked from_diff uses the old side of those hunks. Reconstruct a
+candidate marked from_diff from the baseline and those exact changes.
+Verify what closes the faulty path, including when a statement is removed or the donor API is absent.
+For shared state, check ownership, lifetime, producer and consumer ordering, overlapping calls and
+alternate cleanup paths. Verify any changed field is used by the bound producer and consumer. A
+shared key that is merely cleared can leave the old behavior reachable. Trace any baseline rejection
+for absent or cleared security registration through the candidate, distinguishing a registered zero
+mask from missing state. Use UNRESOLVED if the original rejection has no evidenced counterpart.
+Trace changed signatures across definitions, declarations, test replacements and callers, including
+omitted and default arguments.
+For COVERED, give at least one supporting line. Draw candidate_lines only from added_executable_lines,
+changed_field_lines or changed_signature_lines. Cite actual removals separately in removed_baseline_lines
+using only the listed baseline removals. For UNRESOLVED, provide needed_target_citations only when code
+outside the current edit scope must change. Give 1-based target_evidence indices for the required edit
+sites and explain why the current scope cannot implement the invariant. A useful read or missing snippet
+alone does not justify expanded write scope.""",
+}
+
+
+def _review_instructions(requests):
+    common = """Review each supplied region ID exactly once using only the supplied evidence. Explain in
+reason how the source addresses that region's obligation. If a material path, implementation, release
+condition or ordering is unproven, return UNRESOLVED and identify the missing evidence. For verification_role=test,
+verify its setup and assertions. Establish the protection from production changes. candidate_lines
+may be empty for UNRESOLVED. Resolve same_as references using the corresponding excerpt and line
+numbers at the named region. Explain a shared blocker once and reference that region for other affected
+entries. Work read-only and report source coverage only."""
+    kinds = dict.fromkeys(request['kind'] for request in requests)
+    return '\n\n'.join([common, *(_REVIEW_BY_KIND[kind] for kind in kinds)])
+
+
 def _invalid_review_citations(rows, requests):
     invalid = set()
     for row in rows:
@@ -740,10 +793,8 @@ def _repair_review_citations(runtime, rows, requests):
     try:
         correction = runtime.run(
             'The candidate is unchanged. Recheck only the regions below whose citations failed validation. '
-            'Apply the original citation rules. For COVERED, cite only the listed changed lines, '
-            'guards or state evidence that support that region. Otherwise return UNRESOLVED. '
-            'Return each supplied region ID exactly once, and do not edit files.\n'
-            + _review_payload(selected), read_only=True, output_schema=REVIEW_SCHEMA)
+            'Return only the requested regions.\n' + _review_instructions(selected)
+            + '\nController evidence:\n' + _review_payload(selected), read_only=True, output_schema=REVIEW_SCHEMA)
         if correction.get('status') == 'completed':
             revised = _review_response(correction, REVIEW_SCHEMA, invalid)['regions']
             still_invalid = _invalid_review_citations(revised, requests)
@@ -794,56 +845,10 @@ def _review(agent, requests, candidate_patch, contract=()):
                      model_provider=agent.model_provider, turn_timeout=agent.turn_timeout,
                      env=OFFLINE_GIT_ENV, read_scope=scope) as runtime:
             runtime.start(agent.worktree, 'Independently review candidate coverage. Strictly read only.')
-            result = runtime.run('''Review every region in the controller evidence below. Use only the supplied snippets.
-For direct_edit, confirm the changed executable code implements that region's part of the invariant.
-For cpp_equivalent_direct_edit, compare the pinned target fault with the candidate's changed statements.
-The absence of the donor API does not establish a fix. If state is shared, check its ownership and
-lifetime, the ordering of producers and consumers, overlapping calls and alternate cleanup paths.
-A change that only clears a shared key or leaves the old behavior reachable is not sufficient.
-When the supplied source does not establish the effect, use UNRESOLVED and identify the missing
-implementation, path or ordering. For COVERED use candidate_lines from added_executable_lines,
-changed_field_lines or changed_signature_lines, or cite removed_baseline_lines from the actual
-baseline removal. Check that changed signatures agree across definitions, declarations, test
-replacements and callers, including the behavior of omitted or default arguments.
-If the baseline rejected access when a security registration was absent or cleared, trace that
-path in the candidate. Distinguish an explicitly registered zero mask from missing state. Keep
-the verdict UNRESOLVED if the old rejection has no evidenced counterpart.
-A removed statement must close the faulty path, and a field must be used by the bound state
-producer and consumer. Follow the related edits to verify both.
-For each C++ region, context_index selects the 1-based entry in shared_cpp_context.
-Read that entry's target_evidence, invariant and donor_patch. For a repair spanning functions,
-read the 1-based related_hunk_indices in the top-level related_candidate_hunks list.
-If a baseline excerpt is marked from_diff, its lines are on the old side of those hunks.
-If a candidate excerpt is marked from_diff, use the baseline and those exact diff changes.
-For verification_role=test, verify that the setup and assertions exercise the intended behavior.
-Establish the security invariant from production changes.
-Explain each region's role briefly. Give the full reason for a shared blocker once and refer
-to that region from other affected entries.
-For an UNRESOLVED C++ region,
-return needed_target_citations only if fixing it requires changing code outside the current
-edit scope. Give 1-based indices in target_evidence for the actual state producer, consumer
-or other required edit site. A useful read or a missing excerpt alone is no reason to request
-write scope. Explain why the current scope cannot implement the invariant.
-For import_edit, compare every donor import change with the actual added/removed declarations.
-Confirm any different import binds the API needed by the target repair. Unrelated declarations
-do not count. For COVERED cite the first_line of every listed added import, or an empty list for
-a removal-only change. For type_header_edit, cite a changed declaration line and explain its role.
-For member_insertion, cite the new declaration's first_line and confirm its implementation
-supports the target repair obligation. A helper declaration alone does not prove its callers use it.
-For guarded_callers, confirm each listed guard blocks the relevant operation for the same object and
-state at the right time, and ordinary behavior remains possible. A guard or change alone is insufficient.
-For field_lifecycle, verify the same object is updated, used by the guard, and cleared after the
-required state or transition. Inspect all shown uses, including alternate release paths. For COVERED,
-candidate_lines must cite the declaration first_line, and state_evidence must cite 1-based state_uses
-indices for the set, guard_read, and clear roles on the same bound receiver. Missing ordering, identity,
-or release proof is UNRESOLVED.
-If behavior depends on an omitted implementation, path, release condition or unproven ordering, use
-UNRESOLVED. When baseline or candidate has same_as:<id>, reuse the identically numbered source excerpt shown for region <id>. Explain the actual obligation in reason. For COVERED, candidate_lines must include
-a listed added_executable_lines entry for direct_edit, or the first_line of every guard for
-guarded_callers. For UNRESOLVED the list may be empty.
-Return every supplied id exactly once. Do not edit or claim build or runtime validation.
-Controller evidence:\n''' + payload + ('\n' + extra if contract else '\nUse the supplied snippets only.'),
-                                 read_only=True, output_schema=schema)
+            prompt = _review_instructions(requests) + '\nController evidence:\n' + payload
+            if contract:
+                prompt += '\n' + extra
+            result = runtime.run(prompt, read_only=True, output_schema=schema)
             raw = _review_response(result, schema, by_id)
             rows = _repair_review_citations(runtime, raw['regions'], by_id)
     finally:

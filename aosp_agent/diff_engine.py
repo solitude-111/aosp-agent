@@ -234,24 +234,18 @@ class DiffBackportAgent:
 
     def _donor_tools_context(self):
         if self.donor['status'] == 'VERIFIED_SEQUENCE':
-            tools = str(self.run_dir / 'bin')
             return ('\nVerified source steps (all changes remain required, input order is not by itself ancestry proof):\n'
-                    + json.dumps(self.donor) + '\nControlled tools: ' + tools
-                    + '/view-code --repo donor:<source-id> --ref SHA --path P --start N --end M; '
-                    + tools + '/view-code --repo target:<repository-key> --ref SHA --path P --start N --end M. '
-                    'History: hunk-history --hunk-id <namespaced-unit-id> --target-repo <key>; '
-                    'show-commit --source-step <source-id> --target-repo <key> --sha SHA. '
+                    + json.dumps(self.donor) + '\nUse aosp_source view with donor:<source-id> or '
+                    'target:<repository-key> and the recorded ref. For history use the namespaced hunk_id '
+                    'and target_repo. For show use source_step, target_repo and sha. '
                     'Do not drop superseded or dependent steps; explain how the final candidate covers their obligations.\n')
         if self.donor['status'] != 'VERIFIED':
             return '\nDonor history: NOT_AVAILABLE; evidence is limited to supplied diff lines.\n'
-        tools = self.run_dir / 'bin'
         return ('\nVerified donor history (read only):\n' + json.dumps(self.donor) +
-                '\nControlled tools: ' + str(tools) +
-                '/view-code --repo donor --ref SHA --path P --start N --end M; ' +
-                str(tools) + '/hunk-history --hunk-id ID; ' + str(tools) +
-                '/show-commit --sha SHA [--hunk-id ID]. Use only recorded revisions.\n'
-                'For target reads use --repo target:<repository-key> with that project\'s pinned SHA. '
-                'For multi-project hunk-history/show-commit, also pass --target-repo <repository-key>; '
+                '\nUse aosp_source view with donor and a recorded ref. Use history with hunk_id, '
+                'and show with sha and the relevant hunk_id. '
+                'For target reads use target:<repository-key> with that project\'s pinned ref. '
+                'For history and show with multiple projects, also pass target_repo; '
                 'there is no default target project. READ_FAILED is not absence evidence.\n')
 
     def _owner(self, path):

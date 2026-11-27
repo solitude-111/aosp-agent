@@ -10,9 +10,9 @@ class LadderTest(unittest.TestCase):
                 "failed_hunks": [{"id": "f001-h002", "path": "src/A.java"}],
                 "missing_symbols": ["FrameworkParsingPackageUtils"],
                 "history_available": True,
-                "diagnosis_json": {"summary": "stage failed", "stage_results": []},
-                "claim_feedback": None,
-                "failing_stages": ["android_module_build"]}
+                "retry": {"attempt": 1, "patch_sha256": "checked-candidate",
+                          "accepted_hunk_declarations": ["f001-h001"],
+                          "finding": {"stage": "android_module_build", "summary": "stage failed"}}}
         base.update(overrides)
         return base
 
@@ -33,7 +33,7 @@ class LadderTest(unittest.TestCase):
         self.assertIn("HUNK-RESULT", prompt)
 
     def test_t3_requires_history(self):
-        self.assertIn("hunk-history", strategy_prompt(2, self.ctx()))
+        self.assertIn("aosp_source history", strategy_prompt(2, self.ctx()))
         self.assertIsNone(strategy_prompt(2, self.ctx(history_available=False)))
 
     def test_t4_t5_t6_contents(self):
@@ -42,6 +42,15 @@ class LadderTest(unittest.TestCase):
         self.assertIn("android_module_build", focused)
         final = strategy_prompt(5, self.ctx())
         self.assertIn("need_not_ported", final)
+
+    def test_each_retry_carries_candidate_and_latest_finding(self):
+        for level in range(1, len(STRATEGIES)):
+            with self.subTest(level=level):
+                prompt = strategy_prompt(level, self.ctx())
+                self.assertIn('checked-candidate', prompt)
+                self.assertIn('stage failed', prompt)
+                self.assertIn('f001-h001', prompt)
+                self.assertIn('correct the report if', prompt)
 
     def test_plan_skips_unavailable_levels(self):
         full = [level["strategy"] for level in ladder_plan(self.ctx())]
