@@ -971,9 +971,24 @@ class AospBackportAgent(CausalityChecks):
                             start=scope['line_start'] if scope else 1, end=scope['line_end'] if scope else None)
                     self.__dict__.setdefault('record', {}).setdefault('continuation_obligations', {})[hunk['id'] + ':' + target] = flow
                     if flow['status'] == 'UNRESOLVED':
+                        unresolved = []
+                        for obligation in flow.get('obligations', []):
+                            if obligation['status'] != 'UNRESOLVED':
+                                continue
+                            proof = obligation['local_proof']
+                            reachable = proof.get('reachable_continuation', [])
+                            unresolved.append({
+                                'source_excludes_continuation': obligation['source_excludes_continuation'],
+                                'reachable_candidate_ranges': [[row['first_line'], row['last_line']]
+                                                               for row in reachable[:8]],
+                                'reachable_count': len(reachable),
+                                'limitations': proof.get('limitations', [])[:8],
+                                'reason': proof.get('reason'),
+                            })
                         result.update(control_flow_obligations=flow,
                             error='conditional effects require a grounded continuation postcondition; '
-                                  'calls, matching comments and hunk tokens are not a control-flow proof')
+                                  'calls, matching comments and hunk tokens are not a control-flow proof; '
+                                  + json.dumps(unresolved or [{'reason': flow.get('reason')}], ensure_ascii=False))
                         return result
             if site is None:
                 analysis = self._target_baseline_analysis(target)
@@ -1611,6 +1626,7 @@ class AospBackportAgent(CausalityChecks):
         handoff = self.location_handoff
         accepted_impact = None
         impact_schema = IMPACT_SCHEMA
+        validation_schema = impact_schema
         if handoff:
             from .location_handoff import backend_report_schema
             if handoff.accepted_impact is not None:
@@ -1622,6 +1638,9 @@ class AospBackportAgent(CausalityChecks):
                     accepted_impact = None
             impact_schema = backend_report_schema(handoff.controller.guarded_obligations,
                                                   reused_impact=bool(accepted_impact))
+            validation_schema = backend_report_schema(handoff.controller.guarded_obligations,
+                                                       reused_impact=bool(accepted_impact),
+                                                       validate_selection=False)
         runtime_options = dict(events_path=self.run_dir / "sdk-events.jsonl", model=self.model,
                                model_provider=self.model_provider, turn_timeout=self.turn_timeout, env=OFFLINE_GIT_ENV)
         analysis_options = runtime_options
@@ -1683,10 +1702,23 @@ class AospBackportAgent(CausalityChecks):
                     charge_report_correction(phase='backend_scope_correction', repository=self.case.repository)
                 diagnostic, grounding_errors = None, None
                 try:
-                    result = self._turn(runtime, impact_request, read_only=True,
-                                        phase=('impact_correction' if correction else
-                                               'backend_scope_correction' if scope_correction else 'impact'),
-                                        schema=REPAIR_SCHEMA if correction else impact_schema)
+                    try:
+                        result = self._turn(runtime, impact_request, read_only=True,
+                                            phase=('impact_correction' if correction else
+                                                   'backend_scope_correction' if scope_correction else 'impact'),
+                                            schema=REPAIR_SCHEMA if correction else impact_schema)
+                    except CodexRuntimeError as exc:
+                        finding = exc.details.get('output_diagnostic') or {}
+                        if (not handoff or correction or exc.kind != 'INVALID_OUTPUT'
+                                or finding.get('constraint') != 'minItems'
+                                or not re.fullmatch(r'/edits/\d+/target_indices', finding.get('path', ''))
+                                or 'parsed_output' not in exc.details):
+                            raise
+                        # Let the grounded scope validator reject empty edits
+                        # after independent impact evidence has been checked.
+                        self._sweep_tool_usage()
+                        self.audit_diff(require_clean=True)
+                        result = {**exc.details, 'output': exc.details['parsed_output']}
                     self.record['impact_report'] = result.get('final_response', '')
                     response = result.get('output', result['final_response'])
                     if isinstance(response, str):
@@ -1694,7 +1726,7 @@ class AospBackportAgent(CausalityChecks):
                     if correction:
                         self._json(f'impact-repair-{impact_attempt}.json', response)
                         try:
-                            raw_report = apply_repair(raw_report, response, schema=impact_schema)
+                            raw_report = apply_repair(raw_report, response, schema=validation_schema)
                         except AssessmentError as exc:
                             if not getattr(exc, 'diagnostic', None):
                                 exc.diagnostic = {'category': 'REPORT_SCHEMA', 'path': '/',
@@ -1703,7 +1735,7 @@ class AospBackportAgent(CausalityChecks):
                     else:
                         raw_report = response
                     self._json(f'impact-report-{impact_attempt}.json', raw_report)
-                    validate(raw_report, impact_schema)
+                    validate(raw_report, validation_schema)
                     response = deepcopy(raw_report)
                     assessment = accepted_impact or self._ground_assessment(response['impact'] if handoff else response)
                     break
@@ -1753,7 +1785,8 @@ class AospBackportAgent(CausalityChecks):
                 previous_failure = signature
                 deferred = ('\nChecks that depend on grounded citations will run after these citations are repaired.'
                             if grounding_errors is not None else '')
-                impact_request = (repair_prompt(raw_report, json.dumps(diagnostics, ensure_ascii=False)) + deferred
+                impact_request = (repair_prompt(raw_report, json.dumps(diagnostics, ensure_ascii=False),
+                                                schema=validation_schema) + deferred
                     + seed_context(raw_report, self.run_dir / f'impact-seed-{impact_attempt}.txt')
                     + '\nThis is a backend report. Preserve all unchanged evidence and its indices. '
                       'An AFFECTED conclusion requires the full pinned-source causal proof. '

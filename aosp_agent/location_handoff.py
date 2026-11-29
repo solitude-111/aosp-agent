@@ -23,7 +23,7 @@ LOCATION_SCHEMA = obj({
     'repository_requests': REQUESTS,
 })
 EDIT_FIELDS = {
-    'edits': array(obj({'unit_id': STRING, 'target_indices': array(LINE)})),
+    'edits': array(obj({'unit_id': STRING, 'target_indices': {**array(LINE), 'minItems': 1}})),
     'repair_obligations': ASSESSMENT_SCHEMA['properties']['proof_groups']['items']['properties']['repair_obligations'],
     'repository_requests': REQUESTS,
     'location_gaps': array(STRING),
@@ -38,7 +38,7 @@ BACKEND_SCHEMA['properties']['impact_gap'] = IMPACT_GAP_SCHEMA
 EDIT_SCHEMA = obj(EDIT_FIELDS)
 
 
-def backend_report_schema(guarded_obligations, *, reused_impact=False):
+def backend_report_schema(guarded_obligations, *, reused_impact=False, validate_selection=True):
     """Bind model-authored obligations to the controller's list for this run."""
     schema = deepcopy(EDIT_SCHEMA if reused_impact else BACKEND_SCHEMA)
     allowed = list(dict.fromkeys(row['id'] for row in guarded_obligations))
@@ -46,6 +46,10 @@ def backend_report_schema(guarded_obligations, *, reused_impact=False):
     obligations['maxItems'] = len(allowed)
     if allowed:
         obligations['items']['properties']['id'] = enum(*allowed)
+    if not validate_selection:
+        # The grounded selection validator rejects this shape separately, so
+        # an invalid edit list can be retried without losing accepted impact.
+        schema['properties']['edits']['items']['properties']['target_indices'].pop('minItems')
     return schema
 
 
@@ -511,7 +515,7 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                 if isinstance(exc, MappingEvidenceError):
                     errors = exc.errors
                 if raw is not None:
-                    prompt = repair_prompt(raw, str(exc))
+                    prompt = repair_prompt(raw, str(exc), schema=LOCATION_SCHEMA)
                 if execution is not None and execution.repeated_error('LOCATION', type(exc).__name__,
                         errors or [str(exc)]):
                     controller.record['completion_blocked_by'] = 'REPEATED_ERROR_NO_PROGRESS'
@@ -722,7 +726,9 @@ def select_edits(location, response):
         if ident in selected or ident not in units:
             raise BackendEditSelectionError('edits require unique grounded unit IDs', pointer + '/unit_id')
         if not indices:
-            raise BackendEditSelectionError('edits require nonempty target indices', pointer + '/target_indices')
+            raise BackendEditSelectionError(
+                f'edits require nonempty target indices for {ident}; omit the entry if no write is needed',
+                pointer + '/target_indices')
         targets = units[ident]['targets']
         for index, value in enumerate(indices):
             if type(value) is not int or value < 1 or value > len(targets):
@@ -869,7 +875,8 @@ Search and symbol lookup without a path use the grounded files in the requested 
 If more evidence is needed, name a specific file or directory in the path argument. A limited
 search result or a timed-out read cannot establish absence.
 After an AFFECTED decision, select the edits with 1-based target_indices within
-each unit. Use donor unit IDs in edits; you may select grounded edit or read_dependency locations
+each unit. Omit a unit from edits when no write is needed; every listed unit needs at least one index.
+Use donor unit IDs in edits; you may select grounded edit or read_dependency locations
 in the primary repository when the confirmed fix requires modifying them (treat edits as the
 allowed writable ceiling).
 Check that the selected regions can change the confirmed fault. For a shared-state
@@ -1097,6 +1104,7 @@ name the permitted boundary; the wider quoted range is context.
         except (BackendEditSelectionError, RepairContractError) as exc:
             from .assessment_repair import digest
             diagnostic = (exc.diagnostic if isinstance(exc, BackendEditSelectionError) else {
+                **(getattr(exc, 'diagnostic', None) or {}),
                 'category': 'BACKEND_REPAIR_CONTRACT_INVALID', 'path': '/repair_obligations',
                 'message': str(exc), 'expected_ids': list(obligations),
                 'submitted_ids': [row['id'] for row in response['repair_obligations']],

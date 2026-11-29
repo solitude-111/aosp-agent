@@ -3,7 +3,7 @@ import copy
 import json
 import unittest
 
-from aosp_agent.assessment_repair import apply_repair, digest
+from aosp_agent.assessment_repair import apply_repair, digest, repair_prompt
 from aosp_agent.engine import AssessmentError
 from aosp_agent.mapping_plan import MappingEvidenceError
 from engine_fixtures import GitFixture, BASELINE, git
@@ -95,6 +95,52 @@ class AssessmentRepairTest(unittest.TestCase):
             self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
             self.assertTrue((agent.run_dir / 'assessment-repair-2.json').exists())
             self.assertEqual(json.loads((agent.run_dir / 'assessment-2.json').read_text()), fixed)
+
+    def test_nearby_pinned_excerpt_is_corrected_across_references(self):
+        with GitFixture() as fx:
+            (fx.repo / 'counter.py').write_text('# Pinned target\n' + BASELINE)
+            git(fx.repo, 'commit', '-qam', 'target shifts by one line')
+            agent, raw = self.setup_assessment(fx)
+            raw['units'][0]['targets'][0].update(line_start=2, line_end=3)
+            unit = agent.units[0]
+            raw['units'][0]['evidence'].append({'origin': 'patch_before', 'path': unit['old_path'],
+                'line_start': min(unit['before']), 'line_end': max(unit['before']),
+                'excerpt': '\n'.join(unit['before'].values()), 'claim': 'Original donor behavior.'})
+            raw['scope_closure'] = closure_for(raw)
+            raw['scope_closure']['units'][0]['evidence'][0] = 1
+            raw['proof_groups'] = proof_groups_for(raw)
+            raw['proof_groups'][0]['impact']['evidence'][0] = {
+                'unit_id': raw['units'][0]['id'], 'evidence_index': 1, 'claim': 'Same target citation.'}
+            grounded = agent.ground(raw)
+            citations = [grounded['units'][0]['evidence'][0],
+                         grounded['scope_closure']['units'][0]['evidence'][0],
+                         grounded['proof_groups'][0]['impact']['evidence'][0]]
+            self.assertEqual([(e['line_start'], e['line_end']) for e in citations], [(2, 3)] * 3)
+            self.assertEqual(grounded['evidence_corrections'][0]['requested'], [1, 2])
+            self.assertEqual(raw['units'][0]['evidence'][0]['line_start'], 1)
+
+    def test_move_feedback_is_bound_to_the_unchanged_report(self):
+        schema = {'type': 'object', 'additionalProperties': False, 'properties': {
+            'report': {'type': 'object', 'additionalProperties': False, 'properties': {
+                'summary': {'type': 'string'}}}}}
+        raw = {'summary': 'original claim', 'report': {}}
+        self.assertIn('{"from": "/summary", "path": "/report/summary"}', repair_prompt(raw, 'bad', schema=schema))
+        fixed = {**raw, 'report': {'summary': 'already present'}}
+        self.assertIn('Legal same-name move options for this base: []', repair_prompt(fixed, 'bad', schema=schema))
+
+        with GitFixture() as fx:
+            agent, seed = self.setup_assessment(fx)
+            seed['units'][0]['targets'][0]['symbol'] = 'wrong'
+            invalid = {**repair(seed, []), 'moves': [
+                {'from': '/units/0/absent', 'path': '/units/0/targets'}]}
+            valid = repair(seed, [('/units/0/targets/0/symbol', 'normalize_count')])
+            runtime = QueueRuntime([(seed, None), (invalid, None), (valid, None)])
+            agent.factory = runtime.factory
+            self.assertEqual(agent.run(max_attempts=3, impact_only=True)['status'], 'AFFECTED')
+            prompt = runtime.calls[2]['prompt']
+            self.assertIn(digest(seed), prompt)
+            self.assertIn('/units/0/absent', prompt)
+            self.assertIn('Use replacements for existing fields within array items', prompt)
 
     def test_atomic_repair_rejects_stale_unknown_overlapping_and_invalid_paths(self):
         with GitFixture() as fx:

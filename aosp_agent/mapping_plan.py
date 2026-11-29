@@ -50,13 +50,40 @@ def _match_excerpt_slice(window: list[str], raw_excerpt: str) -> tuple[int, int]
     return -1, 0
 
 
-def _excerpt(lines, evidence):
+def _nearby_excerpt(lines, evidence, ranges):
+    """Find a unique, small coordinate correction in the same pinned mapping."""
+    start, end = evidence['line_start'], evidence['line_end']
+    radius = 3
+    wanted = [line.strip() for line in evidence['excerpt'].strip('\r\n').splitlines()]
+    left, right = max(0, start - 1 - radius), min(len(lines), end + radius)
+    window = [line.strip() for line in lines[left:right]]
+    matches = [left + offset + 1 for offset in range(len(window) - len(wanted) + 1)
+               if window[offset:offset + len(wanted)] == wanted]
+    if len(matches) > 1:
+        raise AssessmentError(f'nearby excerpt is ambiguous: {evidence["path"]}:{start}-{end}')
+    if not matches:
+        return None
+    first = matches[0]
+    last = first + len(wanted) - 1
+    if (abs(first - start) > radius or abs(last - end) > radius
+            or not any(a <= first <= last <= b for a, b in ranges)):
+        raise AssessmentError(f'excerpt mismatches exact range: {evidence["path"]}:{start}-{end}; '
+                              f'nearby match at {first}-{last} is outside the correction or mapping bounds')
+    return first, last
+
+
+def _excerpt(lines, evidence, *, nearby_ranges=()):
     start, end = evidence['line_start'], evidence['line_end']
     if start < 1 or end < start or end > len(lines):
         raise AssessmentError(f'invalid range: {evidence["path"]}:{start}-{end}')
     window = lines[start - 1:end]
     matched = _match_excerpt_slice(window, evidence['excerpt'])
     if matched is None:
+        if nearby_ranges and evidence['excerpt'].strip():
+            nearby = _nearby_excerpt(lines, evidence, nearby_ranges)
+            if nearby is not None:
+                evidence['line_start'], evidence['line_end'] = nearby
+                return True
         raise AssessmentError(f'excerpt mismatches exact range: {evidence["path"]}:{start}-{end}')
     offset, length = matched
     if offset < 0:
@@ -196,38 +223,55 @@ class MappingPlanner:
                    and start <= e['line_start'] <= e['line_end'] <= end for e in item['evidence']):
             raise AssessmentError(f'target mapping lacks an excerpt within its range: {target["path"]}')
 
-    def _check_evidence(self, unit, item, evidence, read):
-        if evidence['origin'] == 'target':
-            _excerpt(read(evidence['path']), evidence)
-            if evidence['path'] not in {t['path'] for t in item['targets']}:
-                raise AssessmentError('target evidence must be included in the mapping')
-        else:
-            _ground_diff_excerpt(unit, self.units, evidence)
+    def _check_all_evidence(self, raw, expected, *, excluded_unit_evidence=(), normalize_target=None,
+                            correct_nearby=False):
+        cache, java_sources, errors, corrections = {}, {}, [], []
+        units = {row['id']: row for row in raw['units']}
 
-    def _check_all_evidence(self, raw, expected, *, excluded_unit_evidence=(), normalize_target=None):
-        cache, java_sources, errors = {}, {}, []
         def read(path):
             if path not in cache:
                 repo, relative = self._owner(path)
                 cache[path] = repo.read(relative).splitlines()
             return cache[path]
-        def check(pointer, callback):
+        def check(pointer, callback, findings):
             try:
                 callback()
             except (AssessmentError, RepositoryReadConstraintError) as exc:
-                errors.append({'path': pointer, 'error': str(exc)})
-                if len(errors) >= 32:
-                    raise MappingEvidenceError(errors) from exc
+                findings.append({'path': pointer, 'error': str(exc)})
+                if len(findings) == 32:
+                    raise MappingEvidenceError(findings) from exc
+
+        def check_excerpt(item, evidence, pointer, *, unit_evidence=False):
+            path = evidence['path']
+            ranges = [(t['line_start'], t['line_end']) for t in item.get('targets', []) if t['path'] == path]
+            requested = [evidence['line_start'], evidence['line_end']]
+            if _excerpt(read(path), evidence, nearby_ranges=ranges if correct_nearby else ()):
+                corrections.append({'citation': pointer, 'path': path, 'requested': requested,
+                                    'grounded': [evidence['line_start'], evidence['line_end']]})
+            if unit_evidence and not ranges:
+                raise AssessmentError('target evidence must be included in the mapping')
+
         for i, item in enumerate(raw['units']):
-            for j, target in enumerate(item['targets']):
-                check(f'/units/{i}/targets/{j}', lambda: self._check_target(
-                    item, target, read, java_sources, normalize=normalize_target))
+            # Ground quotations before requiring each mapping to have one
+            # inside its bounds. Keep mapping errors first in repair feedback.
+            citation_errors = []
             for j, evidence in enumerate(item['evidence']):
                 # Keep error pointers indexed against the original response.
                 if (i, j) in excluded_unit_evidence:
                     continue
-                check(f'/units/{i}/evidence/{j}',
-                      lambda: self._check_evidence(expected[item['id']], item, evidence, read))
+                pointer = f'/units/{i}/evidence/{j}'
+                if evidence['origin'] == 'target':
+                    check(pointer, lambda: check_excerpt(item, evidence, pointer, unit_evidence=True),
+                          citation_errors)
+                else:
+                    check(pointer, lambda: _ground_diff_excerpt(expected[item['id']], self.units, evidence),
+                          citation_errors)
+            for j, target in enumerate(item['targets']):
+                check(f'/units/{i}/targets/{j}', lambda: self._check_target(
+                    item, target, read, java_sources, normalize=normalize_target), errors)
+            errors.extend(citation_errors)
+            if len(errors) >= 32:
+                raise MappingEvidenceError(errors[:32])
         # Report repeated bad target quotations across sections together. Their
         # scope, role, donor provenance and causal checks still run afterwards.
         rows = [(f'/scope_closure/units/{i}', r) for i, r in
@@ -237,9 +281,12 @@ class MappingPlanner:
         for pointer, row in rows:
             for j, evidence in enumerate(row['evidence']):
                 if evidence.get('origin', evidence.get('revision')) == 'target':
-                    check(f'{pointer}/evidence/{j}', lambda: _excerpt(read(evidence['path']), evidence))
+                    citation = f'{pointer}/evidence/{j}'
+                    item = units.get(evidence.get('unit_id', row.get('unit_id')), {})
+                    check(citation, lambda: check_excerpt(item, evidence, citation), errors)
         if errors:
             raise MappingEvidenceError(errors)
+        return corrections
 
     def ground(self, raw):
         _shape(raw, ASSESSMENT_RESPONSE_SCHEMA)
@@ -247,7 +294,9 @@ class MappingPlanner:
         if len(raw['units']) != len(expected) or {u['id'] for u in raw['units']} != set(expected):
             raise AssessmentError('assessment must cover every diff unit exactly once')
         raw = _expand_evidence_references(raw)
-        self._check_all_evidence(raw, expected)
+        corrections = self._check_all_evidence(raw, expected, correct_nearby=True)
+        if corrections:
+            raw['evidence_corrections'] = corrections
         for item in raw['units']:
             unit = expected[item['id']]
             if not unit['supported'] and item['status'] != 'UNKNOWN':
@@ -271,10 +320,14 @@ class MappingPlanner:
                     for t in u['targets'] if t['action'] == 'edit'}
         no_target_edit = {link['unit_id'] for group in raw.get('proof_groups', [])
                           for link in group['support_links'] if link.get('target_disposition') == 'no_target_edit'}
-        for item in raw['units']:
+        for index, item in enumerate(raw['units']):
             if item['status'] == 'AFFECTED' and not any(t['action'] == 'edit' for t in item['targets']):
                 if item['id'] not in no_target_edit or not item['targets']:
-                    raise AssessmentError('affected unit requires an explicit edit mapping or a read-only support link')
+                    paths = [f'/units/{index}/targets']
+                    paths.extend(f'/proof_groups/{i}/support_links' for i, group in
+                                 enumerate(raw.get('proof_groups', [])) if item['id'] in group['unit_ids'])
+                    raise AssessmentError('affected unit requires an explicit edit mapping or a read-only '
+                                          f'support link: {item["id"]}; correct existing fields {", ".join(paths)}')
         new_paths = set()
         for addition in raw['new_files']:
             repo, relative = self._owner(addition['path'])

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 from aosp_agent.diff_engine import DiffBackportAgent
 from aosp_agent.impact_proof import CausalityChecks
-from aosp_agent.mapped_impact import ImpactProofError, check_impact_proofs
+from aosp_agent.mapped_impact import ImpactProofError, RepairContractError, check_impact_proofs, ground_repair_contract
 from aosp_agent.mapping_plan import _shape
 from aosp_agent.diff_prompts import ASSESSMENT_SCHEMA
 from aosp_agent.project_first import ProjectFirstAgent
@@ -116,12 +116,36 @@ class MappedImpactTest(unittest.TestCase):
             self.merge_groups(assessment)
             group = assessment['proof_groups'][0]
             chain = group['impact']['causal_chain']
-            chain['donor_fix_evidence'].pop()
+            chain['target_harm_evidence'] = [i for i in chain['target_harm_evidence']
+                if group['impact']['evidence'][i - 1]['unit_id'] == group['primary_unit_ids'][0]]
             grounded = controller.ground(assessment)
-            with self.assertRaises(ImpactProofError):
+            with self.assertRaises(ImpactProofError) as rejected:
                 check_impact_proofs(controller, grounded, required=True)
+            self.assertEqual(rejected.exception.diagnostic['unit_id'], group['primary_unit_ids'][1])
+            self.assertEqual(rejected.exception.diagnostic['missing_roles'], ['target_harm_evidence'])
             result = check_impact_proofs(controller, grounded, required=True, closed_units=set(group['unit_ids']))
             self.assertEqual(result['groups'][0]['proved_primary_unit_ids'], group['primary_unit_ids'][:1])
+
+    def test_missing_region_diagnostic_retains_the_unit_and_exact_target(self):
+        with GitFixture() as fx:
+            controller, assessment = self.setup_proofs(fx)
+            grounded = controller.ground(assessment)
+            unit = grounded['units'][0]
+            unit['targets'].append({**unit['targets'][0], 'line_end': 1, 'action': 'read_dependency'})
+            with self.assertRaisesRegex(ImpactProofError, 'every mapped target region') as rejected:
+                check_impact_proofs(controller, grounded, required=True)
+            region, = rejected.exception.diagnostic['missing_regions']
+            self.assertEqual((region['unit_id'], region['target_index'], region['line_end']), (unit['id'], 2, 1))
+
+    def test_repair_obligation_diagnostic_distinguishes_missing_unexpected_and_duplicate(self):
+        with self.assertRaises(RepairContractError) as rejected:
+            ground_repair_contract(None, {}, {'required': {}}, [{'id': 'extra'}, {'id': 'extra'}],
+                                   '/proof_groups/0/repair_obligations')
+        diagnostic = rejected.exception.diagnostic
+        self.assertEqual(diagnostic['missing_ids'], ['required'])
+        self.assertEqual(diagnostic['unexpected_ids'], ['extra'])
+        self.assertEqual(diagnostic['duplicate_ids'], ['extra'])
+        self.assertEqual(ground_repair_contract(None, {}, {}, [], '/repair_obligations'), [])
 
     def test_flag_cleanup_stays_in_affected_group_without_edit_obligation(self):
         with GitFixture() as fx:

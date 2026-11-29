@@ -189,7 +189,10 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
                 raise ValueError('move destination must be an absent declared field')
             target[destination[-1]] = parent.pop(source[-1])
         except (KeyError, IndexError, TypeError, ValueError) as exc:
-            raise AssessmentError('invalid content-preserving field move: ' + str(exc)) from exc
+            raise AssessmentError(
+                f'invalid content-preserving field move: {exc}; source {move["from"]}, '
+                f'destination {move["path"]}. Use replacements for existing fields within array items.'
+            ) from exc
     if repair.get('retire_causal_claim'):
         # This is not a generic delete operation. A failed AFFECTED argument
         # remains in the immutable base; a new UNKNOWN report must explicitly
@@ -209,12 +212,47 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
     return candidate
 
 
-def repair_prompt(raw, error):
+def _move_options(raw, schema):
+    """Give examples of legal same-name moves in the actual object shape."""
+    from jsonschema import Draft202012Validator
+
+    extra, absent = {}, {}
+
+    def visit(value, definition, path):
+        if not isinstance(value, dict) or definition.get('type') != 'object':
+            return  # The move protocol never traverses arrays.
+        fields = definition.get('properties', {})
+        for name, field in fields.items():
+            pointer = path + '/' + name.replace('~', '~0').replace('/', '~1')
+            if name in value:
+                visit(value[name], field, pointer)
+            else:
+                absent.setdefault(name, []).append((pointer, field))
+        if definition.get('additionalProperties') is False:
+            for name in value.keys() - fields.keys():
+                pointer = path + '/' + name.replace('~', '~0').replace('/', '~1')
+                extra.setdefault(name, []).append((pointer, value[name]))
+
+    visit(raw, schema, '')
+    options = []
+    for name in sorted(extra.keys() & absent.keys()):
+        for source, value in sorted(extra[name], key=lambda row: row[0]):
+            for destination, field in absent[name]:
+                if Draft202012Validator(field).is_valid(value):
+                    options.append({'from': source, 'path': destination})
+                    if len(options) == 8:
+                        return options
+    return options
+
+
+def repair_prompt(raw, error, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
+    options = json.dumps(_move_options(raw, schema), ensure_ascii=False)
     return f'''Correct the current read-only assessment using small field replacements.
 Current base_sha256: {digest(raw)}
 Validation errors: {error}
 The base is your last assessment with all successfully applied corrections, not a new investigation.
-Return only base_sha256 and replacements. Each replacement has a JSON pointer path (zero-based array
+Return only base_sha256 and replacements for a replacement-only repair. Each replacement has a
+JSON pointer path (zero-based array
 indices, e.g. /units/0/targets/1/line_end) and value_json containing the JSON-encoded new value.
 Replace only incorrect fields or entries. Do not re-emit unchanged units, quotations or proof groups.
 To add array entries, replace that array with its existing entries and the additions. A pointer to
@@ -223,7 +261,10 @@ Optional top-level sections may be added. Do not overlap replacement paths. If a
 was rejected structurally or had a stale hash, NONE of that attempt's replacements were applied.
 For a schema-rejected extra object field in the wrong place, optional moves may relocate its unchanged
 value: {{"from":"/wrong_field","path":"/correct_parent/field"}}. The destination must be an absent
-declared field. Moves cannot delete claims, overwrite fields, move required fields, or renumber arrays.
+declared field. Moves only traverse object fields and cannot overwrite a field.
+Legal same-name move options for this base: {options}. Use replacements for existing fields within array items;
+for example, update the group's existing support_links array while preserving unrelated links.
+To omit an edit entry with no required write, replace the edits array with the remaining entries.
 Only when a material premise really remains unresolved, update status and proof_steps to UNKNOWN;
 retire_causal_claim:true may then retire the former AFFECTED-only causal_chain. The original claim
 stays in the saved base report. It cannot remove claims while retaining AFFECTED or NOT_AFFECTED.

@@ -80,6 +80,19 @@ class PipelineOptimizationsTest(unittest.TestCase):
             _excerpt(lines, {'path': 'repo/fs/open.c', 'line_start': 1, 'line_end': 3,
                              'excerpt': 'nonexistent_call();'})
 
+    def test_nearby_excerpt_rejects_ambiguous_wrong_scope_and_inexact_quotes(self):
+        citation = {'path': 'repo/data.txt', 'line_start': 2, 'line_end': 3, 'excerpt': 'alpha\nbeta'}
+        source = ['prefix', 'another', 'alpha', 'beta', 'suffix']
+        with self.assertRaisesRegex(AssessmentError, 'mismatches exact range'):
+            _excerpt(source, dict(citation))
+        with self.assertRaisesRegex(AssessmentError, 'outside the correction or mapping bounds'):
+            _excerpt(source, dict(citation), nearby_ranges=[(1, 3)])
+        with self.assertRaisesRegex(AssessmentError, 'ambiguous'):
+            _excerpt(source[:4] + ['alpha', 'beta'], dict(citation), nearby_ranges=[(1, 6)])
+        wrong_content = {**citation, 'excerpt': 'alpha\nbetb'}
+        with self.assertRaisesRegex(AssessmentError, 'mismatches exact range'):
+            _excerpt(source, wrong_content, nearby_ranges=[(1, 5)])
+
     def test_diff_excerpt_allows_same_commit_sibling_unit_and_blocks_cross_step(self):
         u1 = {'id': 'f001-h001', 'source_id': 's001', 'old_path': 'A.java', 'new_path': 'A.java',
               'before': {10: '  oldCall();'}, 'after': {10: '  newCall();'}}

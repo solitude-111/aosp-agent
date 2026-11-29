@@ -54,6 +54,22 @@ class BackendReportRepairTest(unittest.TestCase):
                     apply_repair(raw, correction, schema=IMPACT_SCHEMA)
                 self.assertEqual(raw, before)
 
+    def test_invalid_move_gets_the_remaining_backend_correction(self):
+        with GitFixture() as fx:
+            seed = fx.assessment()
+            seed['misplaced_chain'] = seed.pop('causal_chain')
+            correction = {'base_sha256': digest(seed), 'replacements': []}
+            invalid = {**correction, 'moves': [{'from': '/evidence/0/missing', 'path': '/causal_chain'}]}
+            valid = {**correction, 'moves': [{'from': '/misplaced_chain', 'path': '/causal_chain'}]}
+            runtime = ReportRuntime([seed, invalid, valid])
+            agent = AospBackportAgent(fx.source_root, fx.run_root, fx.case(), runtime_factory=runtime.factory)
+            result = agent.run(impact_only=True, max_attempts=3)
+            self.assertEqual(result['status'], 'AFFECTED')
+            self.assertEqual(len(runtime.calls), 3)
+            self.assertIn('/evidence/0/missing', runtime.calls[2]['prompt'])
+            self.assertIn(digest(seed), runtime.calls[2]['prompt'])
+            self.assertFalse((agent.run_dir / 'impact-report-2.json').exists())
+
     def test_local_shape_fix_cannot_pass_fabricated_source(self):
         with GitFixture() as fx:
             raw = fx.assessment()

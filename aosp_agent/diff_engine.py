@@ -294,7 +294,10 @@ class DiffBackportAgent:
                     raise RuntimeError('unexpected files outside repository worktrees')
 
     def ground(self, raw):
-        return self.mapper.ground(raw)
+        assessment = self.mapper.ground(raw)
+        if corrections := assessment.get('evidence_corrections'):
+            self.record['evidence_corrections'] = corrections
+        return assessment
 
     def _record_assessment(self, assessment, decision, *, reason='IMPACT_UNRESOLVED'):
         path = self.run_dir / 'assessment.json'
@@ -349,7 +352,9 @@ class DiffBackportAgent:
         self.record['causal_evidence'] = evidence
         self._record_assessment(assessment, 'AFFECTED')
         self.record.update(status='INCONCLUSIVE', replan_required='MIGRATION_SCOPE_UNRESOLVED',
-                           completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED', migration_scope_error=reason)
+                           completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED', migration_scope_error=str(reason))
+        if diagnostic := getattr(reason, 'diagnostic', None):
+            self.record['migration_scope_diagnostic'] = diagnostic
         self.replan_assessment = raw
         self._save()
         return self.record
@@ -723,7 +728,7 @@ class DiffBackportAgent:
                             evidence = self._independent_affected_proof(assessment)
                             if evidence is None:
                                 raise
-                            return self._block_migration(assessment, raw, evidence, str(exc))
+                            return self._block_migration(assessment, raw, evidence, exc)
                         self.record['scope_evidence'] = scope
                         if scope['status'] in ('EXPANSION_REQUIRED', 'OPEN_QUESTIONS'):
                             proof_errors = []
@@ -750,7 +755,7 @@ class DiffBackportAgent:
                         except ImpactProofError as exc:
                             evidence = self._independent_affected_proof(assessment)
                             if evidence:
-                                return self._block_migration(assessment, raw, evidence, str(exc))
+                                return self._block_migration(assessment, raw, evidence, exc)
                             if scope['status'] == 'GROUNDED_MODEL_SCOPE':
                                 self._remember_mapping_for_proof_repair(raw, attempt_path, exc)
                             raise

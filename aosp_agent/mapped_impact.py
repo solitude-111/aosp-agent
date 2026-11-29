@@ -4,6 +4,8 @@ Core repairs need the same causal checks as the donor run backend. Support
 changes retain both their own evidence and an explicit grounded link to a core
 repair. They never disappear from mapping, migration coverage or the hunk ledger.
 """
+from collections import Counter
+import json
 from pathlib import Path
 import subprocess
 
@@ -17,7 +19,11 @@ from .scope_evidence import ground_evidence, _mapped_anchor
 
 
 class ImpactProofError(AssessmentError):
-    pass
+    def __init__(self, message, *, diagnostic=None):
+        if diagnostic is not None:
+            self.diagnostic = {'message': message, **diagnostic}
+            message += ': ' + json.dumps(diagnostic, ensure_ascii=False)
+        super().__init__(message)
 
 
 class RepairContractError(ImpactProofError):
@@ -143,9 +149,17 @@ def check_impact_proofs(controller, assessment, required=False, *, closed_units=
 
 
 def ground_repair_contract(controller, mapped, obligations, rows, pointer):
-    if len(rows) != len(obligations) or {r['id'] for r in rows} != set(obligations):
-        raise RepairContractError(f'{pointer} must cover every required upstream behavior exactly once: '
-                                  f'{list(obligations)}')
+    submitted = Counter(row['id'] for row in rows)
+    missing = [ident for ident in obligations if ident not in submitted]
+    unexpected = [ident for ident in submitted if ident not in obligations]
+    duplicate = [ident for ident, count in submitted.items() if count > 1]
+    if missing or unexpected or duplicate:
+        raise RepairContractError(
+            f'{pointer} must cover every required upstream behavior exactly once',
+            diagnostic={'category': 'REPAIR_OBLIGATION_IDS', 'path': pointer,
+                        'expected_ids': list(obligations), 'submitted_ids': [row['id'] for row in rows],
+                        'missing_ids': missing,
+                        'unexpected_ids': unexpected, 'duplicate_ids': duplicate})
     contract = []
     for index, row in enumerate(rows):
         origin = obligations[row['id']]
@@ -251,27 +265,46 @@ def _check(controller, assessment, required, closed_units):
             used.update(indices)
 
         if proof['status'] != 'UNKNOWN' and closed_units is None:
-            for ident in members:
+            missing_sides, missing_regions = [], []
+            for ident in group['unit_ids']:
                 selected = [evidence[i - 1] for i in used if evidence[i - 1]['unit_id'] == ident]
                 source = units[ident]
                 available = {rev for side, rev in (('before', 'source_parent'), ('after', 'source_fix')) if source[side]}
-                if not (available | {'target'}) <= {e['revision'] for e in selected}:
-                    raise ImpactProofError('causal proof must use every unit target and available donor sides')
-                for target in mapped[ident]['targets']:
+                missing = (available | {'target'}) - {e['revision'] for e in selected}
+                if missing:
+                    missing_sides.append({'unit_id': ident, 'revisions': sorted(missing)})
+                for index, target in enumerate(mapped[ident]['targets'], 1):
                     if not any(target in _mapped_anchor({**e, 'origin': e['revision']}, [target]) for e in selected):
-                        raise ImpactProofError('causal proof must use evidence from every mapped target region')
+                        missing_regions.append({'unit_id': ident, 'target_index': index,
+                            **{k: target[k] for k in ('path', 'line_start', 'line_end', 'action')}})
+            if missing_sides or missing_regions:
+                message = ('causal proof must use every unit target and available donor sides' if missing_sides
+                           else 'causal proof must use evidence from every mapped target region')
+                raise ImpactProofError(message, diagnostic={
+                    'category': 'CAUSAL_EVIDENCE_COVERAGE', 'path': f'/proof_groups/{group_index}/impact',
+                    'missing_revisions': missing_sides[:16], 'missing_regions': missing_regions[:16],
+                    'missing_revision_unit_count': len(missing_sides), 'missing_region_count': len(missing_regions)})
         proved_primaries = []
         if proof['status'] == 'AFFECTED':
-            for ident in primaries:
-                for field in fields:
-                    own = [evidence[i - 1] for i in chain[field] if evidence[i - 1]['unit_id'] == ident]
-                    if not own:
-                        if closed_units is None:
-                            raise ImpactProofError('each primary unit needs its own causal role: ' + ident + '/' + field)
-                        break
+            for ident in group['primary_unit_ids']:
+                citations = {field: [evidence[i - 1] for i in chain[field]
+                                     if evidence[i - 1]['unit_id'] == ident] for field in fields}
+                missing = [role for role, entries in citations.items() if not entries]
+                if missing:
+                    if closed_units is None:
+                        raise ImpactProofError(
+                            'each primary unit needs its own causal role: ' + ident + '/' + missing[0],
+                            diagnostic={'category': 'PRIMARY_CAUSAL_ROLES',
+                                        'path': f'/proof_groups/{group_index}/impact/causal_chain',
+                                        'unit_id': ident, 'missing_roles': missing})
+                    continue
+                for field, own in citations.items():
                     if field.startswith('donor_') and not any(checks._evidence_overlaps_donor_delta(e) for e in own):
                         if closed_units is None:
-                            raise ImpactProofError('primary donor causal evidence must overlap its own fix delta: ' + ident)
+                            raise ImpactProofError('primary donor causal evidence must overlap its own fix delta: ' + ident,
+                                diagnostic={'category': 'PRIMARY_CAUSAL_ROLES',
+                                            'path': f'/proof_groups/{group_index}/impact/causal_chain/{field}',
+                                            'unit_id': ident, 'role': field})
                         break
                 else:
                     proved_primaries.append(ident)

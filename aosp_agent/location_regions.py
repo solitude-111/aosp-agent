@@ -34,6 +34,16 @@ def import_key(node):
     return ' '.join(txt(node).split())
 
 
+def inside_java_imports(source, start, end):
+    """Classify a narrow pinned region that actually touches an import."""
+    bounds = source.import_bounds()
+    return (bounds is not None and bounds[0] <= start <= end <= bounds[1]
+            and any(source.first(node) <= end and start <= source.last(node) for node in source.imports)
+            and not any(source.first(node) <= end and start <= source.last(node)
+                        for node in source.tree.root_node.named_children
+                        if node.type not in ('import_declaration', 'line_comment', 'block_comment')))
+
+
 def donor_adds_callable(controller, unit, cache):
     donor = getattr(controller, 'donor', {})
     if donor.get('status') != 'VERIFIED' or not unit['supported']:
@@ -80,7 +90,7 @@ def normalize_java_target(unit, target, lines, java_sources, import_only, adds_c
     quoted = [(e['line_start'], e['line_end']) for e in unit['evidence']
               if e['origin'] == 'target' and e['path'] == path
               and start <= e['line_start'] <= e['line_end'] <= end]
-    if import_only:
+    if import_only or (target['action'] == 'edit' and inside_java_imports(source, start, end)):
         bounds = source.import_bounds()
         if bounds:
             first, last = max(start, bounds[0]), min(end, bounds[1], len(lines))

@@ -5,11 +5,14 @@ import io
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
+from jsonschema import ValidationError, validate
 
 from aosp_agent.assessment_repair import digest
 from aosp_agent.impact_proof import AssessmentError
-from aosp_agent.location_handoff import (BackendEditSelectionError, backend_scope_feedback,
+from aosp_agent.location_handoff import (BackendEditSelectionError, backend_report_schema, backend_scope_feedback,
                                          select_edits)
+from aosp_agent.sdk_runtime import CodexRuntimeError, report_diagnostic
 from engine_fixtures import FIXED, GitFixture, git, write_counter
 import test_location_handoff as handoff
 import test_project_first as routing
@@ -17,6 +20,39 @@ import test_project_first as routing
 
 class ScopeSelectionRecoveryTest(unittest.TestCase):
     execute = handoff.LocationHandoffTest.execute
+
+    def test_scope_schema_rejects_empty_indices_but_allows_omitting_edits(self):
+        shape = backend_report_schema([], reused_impact=True)
+        raw = {'edits': [], 'repair_obligations': [], 'repository_requests': [], 'location_gaps': [],
+               'new_files': [], 'flag_cleanup_support': []}
+        validate(raw, shape)
+        malformed = {**raw, 'edits': [{'unit_id': 'f001-h001', 'target_indices': []}]}
+        with self.assertRaises(ValidationError) as error:
+            validate(malformed, shape)
+        self.assertEqual(list(error.exception.absolute_path), ['edits', 0, 'target_indices'])
+        self.assertEqual(error.exception.validator, 'minItems')
+
+    def test_sdk_shape_rejection_preserves_impact_and_rejects_empty_edit(self):
+        run = handoff.QueueRuntime.run
+
+        def validate_sdk_reply(runtime, prompt, read_only, output_schema):
+            result = run(runtime, prompt, read_only, output_schema)
+            parsed = json.loads(result['final_response'])
+            if output_schema:
+                try:
+                    validate(parsed, output_schema)
+                except ValidationError as exc:
+                    raise CodexRuntimeError('Structured report requires correction', kind='INVALID_OUTPUT',
+                        details={**result, 'parsed_output': parsed, 'output_diagnostic': report_diagnostic(exc)}) from exc
+            return result
+
+        with GitFixture() as fx, patch.object(handoff.QueueRuntime, 'run', validate_sdk_reply):
+            invalid = handoff.impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': []}])
+            result, calls, _ = self.execute(fx, invalid, max_rounds=1)
+        self.assertEqual(result['impact_decision'], 'AFFECTED')
+        self.assertEqual(result['completion_blocked_by'], 'REPLANNING_BUDGET_EXHAUSTED')
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(result['execution_budget']['consumed'].get('candidate_turns', 0), 0)
 
     def test_empty_readonly_edit_reuses_checked_locations_and_impact_across_round_or_resume(self):
         for resume in (False, True):

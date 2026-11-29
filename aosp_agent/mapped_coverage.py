@@ -12,6 +12,7 @@ from .engine import AssessmentError
 from .git_policy import OFFLINE_GIT_ENV
 from .hunk_scope import change_blocks
 from .java_regions import CALLABLES, JavaSource, TYPES, TYPE_DECLARATIONS, mapped_name, method_name, owner as _owner
+from .location_regions import import_changes, import_key, inside_java_imports
 from .mapping_plan import _excerpt, _shape
 from .patches import split_hunks, text_hunks
 
@@ -162,19 +163,26 @@ def _method_evidence(before, after, blocks, region):
     return (None, error) if error else ({**detail, 'kind': 'guarded_callers', 'call_edges': calls}, None)
 
 
-def _import_evidence(before, after, hunks, region, donor_patch):
-    from .location_regions import import_changes, import_key
+def _import_evidence(before, after, hunks, region, donor_patch, *, peer_regions=()):
     expected = import_changes(donor_patch)
-    if not expected:
-        return None, 'import coverage requires a donor unit consisting of import changes'
     changed = {'+': set(), '-': set()}
+    implementation = {'+': set(), '-': set()}
+    start, end = region['line_start'], region['line_end']
     for hunk in hunks:
         for first, last, rows in change_blocks(hunk['patch']):
-            if region['line_start'] <= first <= last <= region['line_end']:
-                for row in rows:
-                    marker = row['marker']
-                    if marker in changed and row['text'].strip():
-                        changed[marker].add(row['new_line' if marker == '+' else 'old_line'])
+            if start <= first <= last <= end:
+                lines = changed
+            elif not expected and any(first <= peer['line_end'] and last >= peer['line_start']
+                                      for peer in peer_regions):
+                # A contiguous block can include a neighboring comment or
+                # caller edit. These lines give context to semantic review.
+                lines = implementation
+            else:
+                continue
+            for row in rows:
+                marker = row['marker']
+                if marker in lines and row['text'].strip():
+                    lines[marker].add(row['new_line' if marker == '+' else 'old_line'])
     nodes = {marker: [n for n in source.imports
                        if any(source.first(n) <= line <= source.last(n) for line in changed[marker])]
              for marker, source in (('-', before), ('+', after))}
@@ -191,17 +199,40 @@ def _import_evidence(before, after, hunks, region, donor_patch):
             else:
                 relevant.append(node)
         nodes[marker] = relevant
-    donor_neutral = expected['+'] & expected['-']
-    required = {'+': expected['+'] - donor_neutral - Counter(import_key(n) for n in before.imports),
-                '-': expected['-'] - donor_neutral}
-    if any(required[m].total() > actual[m].total() for m in changed):
-        return None, 'candidate does not supply the required import changes inside the pinned region'
+    if expected:
+        donor_neutral = expected['+'] & expected['-']
+        required = {'+': expected['+'] - donor_neutral - Counter(import_key(n) for n in before.imports),
+                    '-': expected['-'] - donor_neutral}
+        if any(required[m].total() > actual[m].total() for m in changed):
+            return None, 'candidate does not supply the required import changes inside the pinned region'
     if not any(actual.values()):
         return None, 'no changed import declaration inside the pinned region'
-    return {'kind': 'import_edit',
-            'exact': all(not (required[m] - actual[m]) for m in changed),
-            'removed_imports': [before.snippet(n) for n in nodes['-']],
-            'added_imports': [after.snippet(n) for n in nodes['+']]}, None
+    detail = {'kind': 'import_edit',
+              'exact': bool(expected) and all(not (required[m] - actual[m]) for m in changed),
+              'removed_imports': [before.snippet(n) for n in nodes['-']],
+              'added_imports': [after.snippet(n) for n in nodes['+']]}
+    if not expected:
+        uses = []
+        for node in nodes['+']:
+            name = import_key(node).rstrip(';').rsplit('.', 1)[-1].strip()
+            if name == '*':
+                continue  # The review checks wildcard imports against the actual APIs used.
+            references = sorted({after.first(other) for other in walk(after.tree.root_node)
+                                 if other.type in ('identifier', 'type_identifier') and txt(other) == name
+                                 and after.first(other) in implementation['+']
+                                 and _owner(other, TYPE_DECLARATIONS) is not None})
+            if not references:
+                return None, f'supporting import {name} lacks a changed reference in mapped code for this file'
+            uses.extend({'side': '+', 'name': name, 'line': line} for line in references)
+        detail['supporting_import'] = True
+        detail['supporting_import_uses'] = uses
+        detail['supporting_code_changes'] = {}
+        for side, marker, source in (('baseline', '-', before), ('candidate', '+', after)):
+            lines = source.text.splitlines()
+            detail['supporting_code_changes'][side] = [
+                {'line': line, 'excerpt': lines[line - 1]}
+                for line in sorted(implementation[marker])[:16]]
+    return detail, None
 
 
 def _type_header_evidence(before, after, blocks, region):
@@ -554,9 +585,14 @@ def collect_regions(agent, claims, candidate_patch):
                                        for first, last, _ in change_blocks(hunk['patch']))
                                for peer in mappings)
                     ]
-            elif region.get('region_kind') == 'imports':
-                detail, error = _import_evidence(before, after, [h for h in hunks if h['path'] == path],
-                                                 region, donors[claim['id']]['patch'])
+            elif region.get('region_kind') == 'imports' or (
+                    not region.get('region_kind')
+                    and inside_java_imports(before, region['line_start'], region['line_end'])):
+                peers = [m for m in edits if m['path'] == path
+                         and m.get('region_kind') != 'imports'
+                         and not inside_java_imports(before, m['line_start'], m['line_end'])]
+                detail, error = _import_evidence(before, after, candidate_hunks, region,
+                                                 donors[claim['id']]['patch'], peer_regions=peers)
                 if detail and detail.pop('exact'):
                     row.update(ok=True, error=None, match='required import changes in the pinned region')
                     continue
@@ -706,7 +742,10 @@ release, including alternate release paths. For COVERED, put only candidate.firs
 In state_evidence give the 1-based state_uses indices for set, guard_read and clear on that receiver.
 Unproven receiver identity, ordering or release requires UNRESOLVED.""",
     'import_edit': """For import_edit, compare each donor import change with the actual added and removed
-declarations. Explain how each replacement binds the API required by the target repair. For COVERED,
+declarations. For supporting_import, use supporting_code_changes and supporting_import_uses to verify
+that additions, wildcard imports and removals are appropriate for the target code. Other mapped code
+regions still require their own coverage. Explain how each change binds the APIs needed by the target
+repair, or return UNRESOLVED when this cannot be verified. For COVERED,
 candidate_lines must contain exactly the first_line values of all added_imports. Use [] for removal only.""",
     'type_header_edit': """For type_header_edit, explain how the changed type declaration supports the repair.
 For COVERED, cite one or more changed declaration lines from this region's candidate_lines.""",
