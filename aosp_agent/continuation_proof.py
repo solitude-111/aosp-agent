@@ -155,9 +155,19 @@ def verify_no_fallthrough(baseline, candidate, condition, *, start=1, end=None):
             'limitations': sorted(set(unsupported)), 'scope': 'local_predicate_true_paths_only'}
 
 
-def coverage_gate(donor_patch, baseline, candidate, *, start=1, end=None):
+def coverage_gate(donor_patch, baseline, candidate, *, start=1, end=None,
+                  donor_sources=None, candidate_hunks=(), predicate_reader=None):
+    from .conditional_effect_coverage import conditional_effect_proof, source_effect_context
+
+    upstream = source_effect_context(donor_patch, *donor_sources) if donor_sources else None
     obligations = []
     for effect in introduced_effects(donor_patch):
+        conditional = conditional_effect_proof(effect, upstream, baseline, candidate,
+                                               candidate_hunks, start, end, predicate_reader)
+        if conditional is not None:
+            obligations.append({**effect, 'local_proof': conditional, 'obligation': 'conditional_effect',
+                'status': 'REVIEW_REQUIRED' if conditional['status'] == 'REVIEW_REQUIRED' else 'UNRESOLVED'})
+            continue
         proof = verify_no_fallthrough(baseline, candidate, effect['condition'], start=start, end=end)
         # A call-only donor branch does not establish a denial postcondition.
         # A locally proven exclusion closes this structural gap even when the
@@ -167,6 +177,7 @@ def coverage_gate(donor_patch, baseline, candidate, *, start=1, end=None):
         obligations.append({**effect, 'local_proof': proof,
             'obligation': 'source_control_transfer' if source_bound else 'semantic_postcondition_unresolved',
             'status': 'COVERED' if proof['status'] == 'EXCLUDED' else 'UNRESOLVED'})
-    return {'status': 'UNRESOLVED' if any(row['status'] == 'UNRESOLVED' for row in obligations) else
-                      'COVERED' if obligations else 'NOT_REQUIRED',
-            'obligations': obligations, 'runtime_security_proven': False}
+    states = {row['status'] for row in obligations}
+    status = next((state for state in ('UNRESOLVED', 'REVIEW_REQUIRED', 'COVERED') if state in states),
+                  'NOT_REQUIRED')
+    return {'status': status, 'obligations': obligations, 'runtime_security_proven': False}

@@ -525,6 +525,15 @@ def _cpp_read_dependency_changes(agent, unit_id, path, hunks, targets, edits):
     return blockers
 
 
+def _queue_review(requests, row, request):
+    if len(requests) >= 16 or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT:
+        row['error'] = 'mapped coverage proof exceeds its bounded source window'
+        return
+    row.update(coverage_request=request['id'], coverage_kind=request['kind'],
+               error='candidate has mapped evidence pending semantic review')
+    requests.append(request)
+
+
 def collect_regions(agent, claims, candidate_patch):
     """Return structurally grounded review inputs and update precise ledger blockers."""
     plan = agent.mapping_plan
@@ -543,8 +552,16 @@ def collect_regions(agent, claims, candidate_patch):
         mappings = [row for row in edits if row['unit_id'] == claim['id']]
         for index, (region, row) in enumerate(zip(mappings, evidence.get('regions', [])), 1):
             row['mapping'] = region
-            if row['ok'] or 'site_binding' in row or 'site_evidence' in row or 'control_flow_obligations' in row:
+            if row['ok'] or 'site_binding' in row or 'site_evidence' in row:
                 continue  # Keep exact donor-site contradictions authoritative.
+            flow = row.get('control_flow_obligations')
+            if flow is not None:
+                if flow['status'] == 'REVIEW_REQUIRED':
+                    proofs = [o['local_proof'] for o in flow['obligations'] if o['status'] == 'REVIEW_REQUIRED']
+                    _queue_review(requests, row, {'id': f"{claim['id']}:{index}", 'mapping': region,
+                        'kind': 'conditional_java_effect', 'invariant': units[claim['id']]['invariant'],
+                        'source_revisions': flow['source_revisions'], 'conditional_effects': proofs})
+                continue  # An unresolved structural guard or exit is still a hard blocker.
             path = region['path']
             candidate_hunks = [h for h in hunks if h['path'] == path]
             tracked = getattr(agent, 'record', {})
@@ -614,13 +631,7 @@ def collect_regions(agent, claims, candidate_patch):
                 row['error'] = error
                 continue
             request.update(detail)
-            region_limit = 16
-            if len(requests) >= region_limit or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT:
-                row['error'] = 'mapped coverage proof exceeds its bounded source window'
-                continue
-            row.update(coverage_request=request['id'], coverage_kind=detail['kind'],
-                       error='candidate has mapped evidence pending semantic review')
-            requests.append(request)
+            _queue_review(requests, row, request)
     return requests
 
 
@@ -731,6 +742,13 @@ def _review_response(result, schema, request_ids):
 
 
 _REVIEW_BY_KIND = {
+    'conditional_java_effect': """For conditional_java_effect, use the controller's pinned source parent,
+fix and predicate binding to establish the required effect. Examine whether the source guard requests denial,
+termination, or closing of the protected operation. If preserving the caller's normal flow leaves that
+obligation unresolved, return UNRESOLVED. For a conditional state update, verify the same predicate, actual
+receiver, argument values, and ordering before unchanged work or a return of the same object. Explain the
+guard, effect and continuation in reason. For COVERED, cite exactly the union of required_candidate_lines
+for all supplied conditional_effects.""",
     'direct_edit': """For direct_edit, compare the baseline and candidate method. For COVERED, explain how changed
 executable code implements this region's part of the invariant. In candidate_lines cite one or more
 supporting lines drawn exclusively from this region's added_executable_lines.""",
@@ -798,6 +816,9 @@ def _invalid_review_citations(rows, requests):
             allowed = set(request['added_executable_lines'] + request['changed_field_lines']
                           + request['changed_signature_lines'])
             valid = bool(cited or removed) and cited <= allowed and removed <= set(request['removed_baseline_lines'])
+        elif request['kind'] == 'conditional_java_effect':
+            expected = {n for proof in request['conditional_effects'] for n in proof['required_candidate_lines']}
+            valid = bool(expected) and cited == expected and bool(row['reason'].strip())
         elif request['kind'] == 'direct_edit':
             valid = bool(cited) and cited <= set(request['added_executable_lines'])
         elif request['kind'] == 'import_edit':
@@ -876,7 +897,8 @@ def _review(agent, requests, candidate_patch, contract=()):
     scope = agent.model_scope(read_only=True)
     by_id = {request['id']: request for request in requests}
     cpp_regions = sum(r['kind'] == 'cpp_equivalent_direct_edit' for r in requests)
-    if (contract or cpp_regions) and scope is not None:
+    conditional_review = any(r['kind'] == 'conditional_java_effect' for r in requests)
+    if (contract or cpp_regions or conditional_review) and scope is not None:
         from dataclasses import replace
         scope = replace(scope, tool_readable=(), tool_context=None, tool_repositories={})
     try:
@@ -983,6 +1005,12 @@ def review_regions(agent, claims, candidate_patch):
                 row['review'] = result
                 row.update(ok=result['verdict'] == 'COVERED',
                            error=None if result['verdict'] == 'COVERED' else result['reason'])
+                if row.get('coverage_kind') == 'conditional_java_effect':
+                    flow = row['control_flow_obligations']
+                    flow['status'] = result['verdict']
+                    for obligation in flow['obligations']:
+                        if obligation['status'] == 'REVIEW_REQUIRED':
+                            obligation.update(status=result['verdict'], independent_review=result)
                 locations = _reconsider_locations(agent, row['coverage_request'].split(':', 1)[0],
                                                    by_id[row['coverage_request']], result)
                 if locations:

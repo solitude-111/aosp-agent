@@ -968,8 +968,16 @@ class AospBackportAgent(CausalityChecks):
                         flow = {'status': 'UNRESOLVED', 'reason': 'bounded source for conditional continuation is unavailable'}
                     else:
                         flow = coverage_gate(hunk['patch'], baseline_text, candidate_file.read_text(),
-                            start=scope['line_start'] if scope else 1, end=scope['line_end'] if scope else None)
+                            start=scope['line_start'] if scope else 1, end=scope['line_end'] if scope else None,
+                            donor_sources=self._conditional_donor_sources(hunk) if scope else None,
+                            candidate_hunks=[row['patch'] for row in target_hunks],
+                            predicate_reader=lambda rev, api: self._read_conditional_predicate(hunk['id'], rev, api))
                     self.__dict__.setdefault('record', {}).setdefault('continuation_obligations', {})[hunk['id'] + ':' + target] = flow
+                    if flow['status'] == 'REVIEW_REQUIRED':
+                        flow['source_revisions'] = {'parent': self.case.source_parent, 'fix': self.case.source_commit}
+                        result.update(control_flow_obligations=flow,
+                                      error='guarded effect and retained flow require independent semantic review')
+                        return result
                     if flow['status'] == 'UNRESOLVED':
                         unresolved = []
                         for obligation in flow.get('obligations', []):
@@ -979,11 +987,13 @@ class AospBackportAgent(CausalityChecks):
                             reachable = proof.get('reachable_continuation', [])
                             unresolved.append({
                                 'source_excludes_continuation': obligation['source_excludes_continuation'],
+                                'proof_status': proof['status'],
                                 'reachable_candidate_ranges': [[row['first_line'], row['last_line']]
                                                                for row in reachable[:8]],
                                 'reachable_count': len(reachable),
                                 'limitations': proof.get('limitations', [])[:8],
                                 'reason': proof.get('reason'),
+                                **{name: proof[name] for name in ('donor_guard', 'candidate_guard') if name in proof},
                             })
                         result.update(control_flow_obligations=flow,
                             error='conditional effects require a grounded continuation postcondition; '
@@ -2364,6 +2374,61 @@ class AospBackportAgent(CausalityChecks):
         self._event("diff_audit", **result)
         self._last_audit = result
         return result
+
+    def _read_donor_java(self, ref, path):
+        validate_relative_path(path)
+        blob = f'{ref}:{path}'
+        size = self._source_git('cat-file', '-s', blob, check=False)
+        if size.returncode or not size.stdout.strip().isdigit() or int(size.stdout) > 4 * 1024 * 1024:
+            return None
+        result = self._source_git('show', blob, check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    def _conditional_donor_sources(self, hunk):
+        path = hunk.get('new_path', hunk['path'])
+        if path != hunk.get('old_path', path) or not path or not path.endswith('.java'):
+            return None
+        cache = self.__dict__.setdefault('_conditional_donor_sources_cache', {})
+        if path not in cache:
+            parent = self._read_donor_java(self.case.source_parent, path)
+            fix = self._read_donor_java(self.case.source_commit, path)
+            cache[path] = (path, parent, fix) if parent is not None and fix is not None else None
+        return cache[path]
+
+    def _read_conditional_predicate(self, unit_id, revision, api):
+        # Review can use only original blobs. In particular, code written by
+        # the candidate is never evidence for an equivalent predicate.
+        owner_path = api.rsplit('.', 1)[0].replace('.', '/') + '.java'
+        if revision == 'donor':
+            ref = self.case.source_commit
+            listed = self.__dict__.get('_conditional_donor_java_paths')
+            if listed is None:
+                tree = self._source_git('ls-tree', '-r', '--name-only', ref, check=False)
+                if tree.returncode:
+                    return None
+                listed = self.__dict__['_conditional_donor_java_paths'] = tree.stdout.splitlines()
+            paths = [p for p in listed if p == owner_path or p.endswith('/' + owner_path)]
+            if len(paths) == 1 and (source := self._read_donor_java(ref, paths[0])) is not None:
+                return paths[0], ref, source
+            return None
+        plan = self.mapping_plan.data()
+        assignment = next(row for row in plan['assessment']['units'] if row['id'] == unit_id)
+        writable = set(plan['assessment']['writable_paths'])
+        paths = {t['path'] for t in assignment['targets'] if t['action'] == 'read_dependency'
+                 and t['path'].endswith('/' + owner_path) and t['path'] not in writable}
+        if len(paths) != 1:
+            return None
+        path = paths.pop()
+        if self.location_handoff is not None:
+            repo, _ = self.location_handoff.controller._owner(path)
+            try:
+                return path, repo.head, self.location_handoff.target_content(path)
+            except AssessmentError:
+                return None
+        prefix = self.mapping_repository + '/'
+        if path.startswith(prefix) and (source := self._artifact_baseline_text(path[len(prefix):])) is not None:
+            return path, self.case.target_commit, source
+        return None
 
     def _artifact_baseline_text(self, path):
         """Exact bounded pinned reads for optional artifact-role evidence.
