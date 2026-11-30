@@ -779,6 +779,22 @@ def ground_flag_support(controller, rows, edit_ids):
     return receipts
 
 
+def migration_restart_seed(controller, result):
+    """Recover only a scope and impact verified by the previous live controller."""
+    snapshot = getattr(controller, 'accepted_migration_snapshot', None)
+    if (not snapshot or result.get('status') != 'VALIDATION_FAILED'
+            or result.get('impact_decision') != 'AFFECTED'
+            or result.get('mapping_plan_sha256') != snapshot['mapping_sha256']
+            or any(result.get(key) for key in ('scope_requests', 'location_gaps', 'replan_required',
+                'backend_scope_retry', 'backend_conflicts', 'obligation_remap_required', 'repository_errors'))):
+        return None
+    for child in controller.children.values():
+        for claim in child.record.get('hunk_results', []):
+            if any(r.get('reconsider_locations') for r in claim.get('target_evidence', {}).get('regions', [])):
+                return None
+    return snapshot
+
+
 class BackendHandoff:
     def __init__(self, controller, location):
         from .retrieval import ACTIVE_BUDGET
@@ -1159,10 +1175,64 @@ name the permitted boundary; the wider quoted range is context.
         controller._save()
         return assessment
 
+    def restore_migration(self, child):
+        """Validate the previous closed scope against the new round's original sources."""
+        from .mapping_plan import MappingPlan
+
+        seed = getattr(self.controller, 'migration_restart', None)
+        if not seed or self.primary != seed['primary']:
+            return None
+        controller = self.controller
+        previous = seed['plan']
+        assessment = previous['assessment']
+        expected = MappingPlan.create(assessment, controller.repos, controller.units, controller.donor,
+                                      repair_contract=previous.get('repair_contract', []))
+        if (expected.data() != previous or expected.sha256 != seed['mapping_sha256']
+                or location_payload(self.location) != seed['location']
+                or self.location['write_projects'] != [self.primary]
+                or assessment['primary_repository'] != self.primary or not expected.files(self.primary)):
+            return None
+        try:
+            impact = child._ground_assessment(deepcopy(seed['impact']))
+        except AssessmentError:
+            return None
+        if impact != seed['impact'] or impact['status'] != 'AFFECTED':
+            return None
+        controller.record.update(stage='MIGRATION', model_execution='succeeded',
+                                 migration_only_restart={'mapping_plan_sha256': expected.sha256,
+                                                         'previous_round': seed['previous_round']})
+        if seed['causal_evidence']:
+            controller.record['causal_evidence'] = deepcopy(seed['causal_evidence'])
+        self.flag_support = deepcopy(seed['flag_support'])
+        if self.flag_support:
+            controller.record['no_target_edit_support'] = list(self.flag_support.values())
+            child.record['no_target_edit_support'] = list(self.flag_support.values())
+        child.mechanical_hunk_ids = set(seed['mechanical_hunk_ids'])
+        for record in (child.record, controller.record):
+            record['required_affected_units'] = list(seed['required_affected_units'])
+        child.record.update(assessment=impact, impact_decision='affected', model_execution='succeeded',
+                            backend_impact_reused=True)
+        child._json('impact.json', impact)
+        self.confirm(child, 'AFFECTED')
+        return impact, assessment
+
     def activate(self, assessment, *, verify):
         self.controller._activate_location_migration(assessment, self.primary,
                                                      build_requested=verify and not self.location_gaps)
         self.migration = assessment
+        controller = self.controller
+        if (self.location_gaps or controller.record.get('location_gaps')
+                or getattr(controller, 'migration_restart', None)):
+            return
+        child = controller.children[self.primary]
+        plan = controller.mapping_plan
+        controller.accepted_migration_snapshot = {
+            'plan': plan.data(), 'mapping_sha256': plan.sha256, 'primary': self.primary,
+            'location': deepcopy(controller.grounded_location), 'impact': deepcopy(child.record['assessment']),
+            'causal_evidence': deepcopy(controller.record.get('causal_evidence')),
+            'flag_support': deepcopy(self.flag_support), 'mechanical_hunk_ids': sorted(child.mechanical_hunk_ids),
+            'required_affected_units': list(child.record['required_affected_units']),
+            'previous_round': controller.run_dir.name}
 
     def _impact_receipt(self, child):
         controller = self.controller

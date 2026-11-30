@@ -1,4 +1,5 @@
 """Focused regressions for mapped candidate coverage before compilation."""
+import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -27,6 +28,46 @@ PATH = 'Counter.java'
 DONOR = diff('ModernCounter.java', 'void newer() {\n    consumeNew();\n}\n',
              'void newer() {\n    if (freshPolicy) { return; }\n    consumeNew();\n}\n')
 
+
+class FocusedRetryTest(unittest.TestCase):
+    def test_retry_changes_only_failed_candidate_ranges(self):
+        after = BASELINE.replace('        sink();', GUARD + '        sink();').replace(
+            '        consume();', '        consumeIfReady();')
+        patch = diff(PATH, BASELINE, after)
+        donor, = split_hunks(DONOR)
+        allowed = {'path': 'repo/' + PATH, 'symbol': 'entry', 'line_start': 3, 'line_end': 5,
+                   'action': 'edit', 'relationship': 'same_function', 'reason': 'Mapped caller.'}
+        protected = {**allowed, 'symbol': 'sink', 'line_start': 6, 'line_end': 8}
+        mapping = MappingPlan.create({'units': [{'id': donor['id'], 'status': 'AFFECTED',
+            'targets': [allowed, protected]}], 'writable_paths': ['repo/' + PATH]},
+            [SimpleNamespace(key='repo', head='pin')], [donor], {})
+        with TemporaryDirectory() as tmp:
+            agent = object.__new__(AospBackportAgent)
+            agent.worktree = Path(tmp)
+            agent.case = SimpleNamespace(files=(PATH,))
+            agent.mapping_plan, agent.mapping_repository = mapping, 'repo'
+            source = agent.worktree / PATH
+            source.write_text(after)
+            agent.record = {'patch_replay': 'pass', 'patch_sha256': hashlib.sha256(patch.encode()).hexdigest(),
+                            'candidate_id': 'saved'}
+            failed, accepted = mapping.targets('repo')
+            row = {'ok': False, 'mapping': failed, 'error': 'Unproven control.'}
+            claims = {'claims': [{'target_evidence': {'regions': [
+                row, {'ok': True, 'mapping': accepted}]}}], 'contradictions': ['Unproven control.']}
+            focus = agent._focused_retry(claims, patch)
+            self.assertIsNotNone(focus)
+            prompt = agent._focused_retry_prompt(focus, 'HUNK-RESULT f001-h001 implemented guard')
+            self.assertIn('Unproven control.', prompt)
+            self.assertIn('sink();', prompt)
+            self.assertNotIn('consumeIfReady();', prompt)
+            fixed = after.replace('if (legacyPolicy)', 'if (otherPolicy)')
+            source.write_text(fixed)
+            self.assertTrue(agent._focused_retry_stays_in_scope(focus, diff(PATH, BASELINE, fixed)))
+            out_of_scope = fixed.replace('consumeIfReady();', 'consumeSomethingElse();')
+            source.write_text(out_of_scope)
+            self.assertFalse(agent._focused_retry_stays_in_scope(focus, diff(PATH, BASELINE, out_of_scope)))
+            row['reconsider_locations'] = [protected]
+            self.assertIsNone(agent._focused_retry(claims, patch))
 
 class CppEquivalentCoverageTest(unittest.TestCase):
     def test_compact_cpp_review_keeps_excerpts_missing_from_scoped_diff(self):
@@ -309,9 +350,11 @@ class MappedCoverageTest(unittest.TestCase):
         self.assertIn('missing changed, bound evidence: clear', ledger['feedback'])
         self.assertFalse(calls)
         review['regions'][0]['state_evidence'] = [1, 2]
-        ledger, _ = self.check(BASELINE, after, [review, review], **options)
+        ledger, calls = self.check(BASELINE, after, review, **options)
         self.assertFalse(ledger['ok'])
-        self.assertIn('ungrounded candidate lines', ledger['feedback'])
+        self.assertFalse(ledger['citation_errors_only'])
+        self.assertIn('lacks required semantic evidence', ledger['feedback'])
+        self.assertEqual(len(calls), 1)
 
     def test_review_cannot_cite_unchanged_candidate_line(self):
         after = BASELINE.replace('        consume();', GUARD + '        consume();')
@@ -326,6 +369,8 @@ class MappedCoverageTest(unittest.TestCase):
         ledger, calls = self.check(BASELINE, after, [self.verdict(after, line=1), self.verdict(after)])
         self.assertTrue(ledger['ok'], ledger['feedback'])
         self.assertEqual([call['read_only'] for call in calls], [True, True])
+        self.assertIn('"invalid_candidate_lines": [1]', calls[-1]['prompt'])
+        self.assertIn('"allowed_candidate_lines": [7]', calls[-1]['prompt'])
 
     def test_unrepaired_review_row_preserves_a_valid_sibling(self):
         from aosp_agent.mapped_coverage import _repair_review_citations

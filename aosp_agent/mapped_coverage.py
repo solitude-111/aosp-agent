@@ -804,70 +804,99 @@ entries. Work read-only and report source coverage only."""
     return '\n\n'.join([common, *(_REVIEW_BY_KIND[kind] for kind in kinds)])
 
 
-def _invalid_review_citations(rows, requests):
-    invalid = set()
+def _candidate_citation_policy(request):
+    """Return the controller's allowed candidate lines and whether all are required."""
+    kind = request['kind']
+    if kind == 'cpp_equivalent_direct_edit':
+        return set(request['added_executable_lines'] + request['changed_field_lines']
+                   + request['changed_signature_lines']), False
+    if kind == 'conditional_java_effect':
+        return {n for proof in request['conditional_effects']
+                for n in proof['required_candidate_lines']}, True
+    if kind == 'direct_edit':
+        return set(request['added_executable_lines']), False
+    if kind == 'import_edit':
+        return {entry['first_line'] for entry in request['added_imports']}, True
+    if kind in ('type_header_edit', 'member_insertion'):
+        return set(request['candidate_lines']), False
+    if kind == 'field_lifecycle':
+        return {request['candidate']['first_line']}, True
+    return {edge['guard']['first_line'] for edge in request['call_edges']}, True
+
+
+def _review_citation_issues(rows, requests):
+    issues = {}
     for row in rows:
         if row['verdict'] != 'COVERED':
             continue
         request = requests[row['id']]
+        kind = request['kind']
+        allowed, exact = _candidate_citation_policy(request)
         cited = set(row['candidate_lines'])
-        if request['kind'] == 'cpp_equivalent_direct_edit':
-            removed = set(row.get('removed_baseline_lines') or [])
-            allowed = set(request['added_executable_lines'] + request['changed_field_lines']
-                          + request['changed_signature_lines'])
-            valid = bool(cited or removed) and cited <= allowed and removed <= set(request['removed_baseline_lines'])
-        elif request['kind'] == 'conditional_java_effect':
-            expected = {n for proof in request['conditional_effects'] for n in proof['required_candidate_lines']}
-            valid = bool(expected) and cited == expected and bool(row['reason'].strip())
-        elif request['kind'] == 'direct_edit':
-            valid = bool(cited) and cited <= set(request['added_executable_lines'])
-        elif request['kind'] == 'import_edit':
-            valid = cited == {entry['first_line'] for entry in request['added_imports']}
-        elif request['kind'] in ('type_header_edit', 'member_insertion'):
-            valid = bool(cited) and cited <= set(request['candidate_lines'])
-        elif request['kind'] == 'field_lifecycle':
+        removed = set(row.get('removed_baseline_lines') or []) if kind == 'cpp_equivalent_direct_edit' else set()
+        allowed_removals = set(request.get('removed_baseline_lines', []))
+        missing_evidence = kind == 'conditional_java_effect' and (not allowed or not row['reason'].strip())
+        valid = not (cited - allowed or removed - allowed_removals)
+        if exact:
+            valid = valid and cited == allowed
+        else:
+            valid = valid and bool(cited or removed)
+        if kind == 'field_lifecycle':
             from .java_field_coverage import ROLES, receiver_key
             uses = request['state_uses']
             indices = row.get('state_evidence', [])
-            valid = (cited == {request['candidate']['first_line']}
-                     and all(1 <= i <= len(uses) for i in indices)
-                     and {uses[i - 1]['role'] for i in indices} == ROLES
-                     and len({receiver_key(uses[i - 1]) for i in indices}) == 1)
-        else:
-            required = {edge['guard']['first_line'] for edge in request['call_edges']}
-            valid = cited == required
-        if not valid:
-            invalid.add(row['id'])
-    return invalid
+            valid_indices = all(1 <= i <= len(uses) for i in indices)
+            valid = valid and valid_indices
+            if valid_indices:
+                missing_evidence = ({uses[i - 1]['role'] for i in indices} != ROLES
+                                    or len({receiver_key(uses[i - 1]) for i in indices}) != 1)
+        if not valid or missing_evidence:
+            issue = {'id': row['id'], 'error': 'EVIDENCE_MISSING' if missing_evidence else 'CITATION_INVALID',
+                     'allowed_candidate_lines': sorted(allowed), 'invalid_candidate_lines': sorted(cited - allowed),
+                     'missing_required_lines': sorted(allowed - cited) if exact else []}
+            if kind == 'cpp_equivalent_direct_edit':
+                issue.update(allowed_removed_baseline_lines=sorted(allowed_removals),
+                             invalid_removed_baseline_lines=sorted(removed - allowed_removals))
+            if kind == 'field_lifecycle':
+                issue['invalid_state_evidence'] = sorted(i for i in indices if not 1 <= i <= len(uses))
+            issues[row['id']] = issue
+    return issues
 
 
 def _repair_review_citations(runtime, rows, requests):
-    """Retry only bad citations on the same candidate, keeping checked rows."""
-    invalid = _invalid_review_citations(rows, requests)
-    if not invalid:
+    """Retry only invalid citations on the same candidate, keeping checked rows."""
+    issues = _review_citation_issues(rows, requests)
+    if not issues:
         return rows
     from .sdk_runtime import CodexRuntimeError, charge_report_correction
-    charge_report_correction(phase='MAPPED_COVERAGE')
-    selected = [request for key, request in requests.items() if key in invalid]
+    invalid = {ident for ident, issue in issues.items() if issue['error'] == 'CITATION_INVALID'}
+    selected = [requests[ident] for ident in sorted(invalid)]
     replacements = {}
-    try:
-        correction = runtime.run(
-            'The candidate is unchanged. Recheck only the regions below whose citations failed validation. '
-            'Return only the requested regions.\n' + _review_instructions(selected)
-            + '\nController evidence:\n' + _review_payload(selected), read_only=True, output_schema=REVIEW_SCHEMA)
-        if correction.get('status') == 'completed':
-            revised = _review_response(correction, REVIEW_SCHEMA, invalid)['regions']
-            still_invalid = _invalid_review_citations(revised, requests)
-            replacements = {row['id']: row for row in revised if row['id'] not in still_invalid}
-    except (AssessmentError, json.JSONDecodeError):
-        pass
-    except CodexRuntimeError as exc:
-        if exc.kind != 'INVALID_OUTPUT':
-            raise
-    for ident in invalid:
+    if selected:
+        charge_report_correction(phase='MAPPED_COVERAGE')
+        try:
+            correction = runtime.run(
+                'The candidate is unchanged. Return only the requested regions. '
+                'Use the controller line lists below. Return UNRESOLVED if the cited lines cannot establish coverage.\n'
+                + _review_instructions(selected)
+                + '\nCitation errors:\n' + json.dumps([issues[key] for key in sorted(invalid)])
+                + '\nController evidence:\n' + _review_payload(selected), read_only=True, output_schema=REVIEW_SCHEMA)
+            if correction.get('status') == 'completed':
+                revised = _review_response(correction, REVIEW_SCHEMA, invalid)['regions']
+                remaining = _review_citation_issues(revised, requests)
+                issues.update(remaining)
+                replacements = {row['id']: row for row in revised if row['id'] not in remaining}
+        except (AssessmentError, json.JSONDecodeError):
+            pass
+        except CodexRuntimeError as exc:
+            if exc.kind != 'INVALID_OUTPUT':
+                raise
+    for ident, issue in issues.items():
+        citation_error = issue['error'] == 'CITATION_INVALID'
+        reason = ('mapped coverage review cites ungrounded candidate lines for ' if citation_error else
+                  'mapped coverage review lacks required semantic evidence for ')
         replacements.setdefault(ident, {'id': ident, 'verdict': 'UNRESOLVED', 'candidate_lines': [],
-            'citation_error': True,
-            'reason': 'mapped coverage review cites ungrounded candidate lines for ' + ident})
+            'citation_error': citation_error, 'citation_diagnostic': issue, 'reason': reason + ident})
     return [replacements.get(row['id'], row) for row in rows]
 
 
@@ -927,8 +956,21 @@ def _review(agent, requests, candidate_patch, contract=()):
                    'status': 'UNRESOLVED' if gaps else 'COVERED',
                    'obligations': obligations, 'coverage_gaps': gaps, 'impact': raw['impact']}
         agent.record['repair_obligation_review'] = receipt
+    shadow = []
+    for row in rows:
+        request = by_id[row['id']]
+        if request['kind'] != 'conditional_java_effect':
+            continue
+        bindings = [proof['guard_binding']['binding'] for proof in request['conditional_effects']]
+        structural_match = all(binding in ('same_qualified_predicate', 'equivalent_pinned_return')
+                               for binding in bindings)
+        comparable = not row.get('citation_error') and not row.get('citation_diagnostic')
+        shadow.append({'id': row['id'], 'guard_bindings': bindings,
+                       'structural_match': structural_match, 'review_verdict': row['verdict'],
+                       'matches_review': structural_match == (row['verdict'] == 'COVERED') if comparable else None})
     agent._json(f'mapped-coverage-{key[:16]}.json', {'patch_sha256': patch_sha, 'requests': requests,
-                 'regions': rows, **({'repair_obligation_review': receipt} if receipt else {})})
+                 'regions': rows, **({'conditional_effect_shadow': shadow} if shadow else {}),
+                 **({'repair_obligation_review': receipt} if receipt else {})})
     review = {row['id']: row for row in rows}
     cache[key] = review, receipt
     return review

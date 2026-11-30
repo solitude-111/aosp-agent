@@ -442,6 +442,62 @@ class LocationHandoffTest(unittest.TestCase):
             record = Path(outcome['final_round_record']).parent / 'repositories/repo/run.json'
             self.assertTrue(json.loads(record.read_text())['backend_impact_reused'])
 
+    def test_migration_retry_reuses_verified_scope_without_another_analysis_turn(self):
+        with GitFixture() as fx:
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            outcome, calls, _ = self.execute(fx, response, max_rounds=2, max_attempts=3, extras=[
+                ('No migration ledger was provided.', write_counter(FIXED)),
+                ('No migration ledger was provided.', write_counter(FIXED)),
+                ('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.', write_counter(FIXED)),
+            ])
+            self.assertEqual(outcome['status'], 'PATCH_UNVERIFIED', outcome.get('repository_errors'))
+            self.assertEqual([call['read_only'] for call in calls], [True, True, True, False, False, False])
+            self.assertEqual(outcome['execution_budget']['consumed']['candidate_turns'], 3)
+            first, second = [json.loads(Path(row['record']).read_text()) for row in outcome['rounds']]
+            self.assertEqual(first['status'], 'VALIDATION_FAILED')
+            self.assertEqual(first['mapping_plan_sha256'], second['mapping_plan_sha256'])
+            self.assertEqual(second['migration_only_restart']['previous_round'], 'r01')
+            self.assertTrue(second['location_reused'])
+            self.assertEqual(second['patches']['repo']['replay'], 'pass')
+
+    def test_out_of_scope_focused_attempt_returns_to_the_saved_candidate(self):
+        from aosp_agent.engine import AospBackportAgent
+        from engine_fixtures import PARTIAL
+
+        with GitFixture() as fx:
+            original_check = AospBackportAgent._check_hunk_results
+
+            def check(agent, response, files, candidate, **kwargs):
+                if agent.record['attempt'] == 1:
+                    region, = agent.mapping_plan.targets('repo', unit_id='f001-h001')
+                    return {'ok': False, 'missing_declaration': False,
+                            'coverage': {'missing': [], 'duplicate': [], 'unexpected': []},
+                            'claims': [{'id': 'f001-h001', 'target_evidence': {'required': True, 'ok': False,
+                                'regions': [{'mapping': region, 'ok': False, 'error': 'Unproven upper bound.'}]}}],
+                            'contradictions': ['Unproven upper bound.'], 'feedback': 'Unproven upper bound.'}
+                return original_check(agent, response, files, candidate, **kwargs)
+
+            def finish(worktree):
+                self.assertEqual((worktree / 'counter.py').read_text(), PARTIAL)
+                return write_counter(FIXED)(worktree)
+
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            declaration = 'HUNK-RESULT f001-h001 implemented evidence=ordinary Bounded the count.'
+            with patch.object(AospBackportAgent, '_check_hunk_results', check):
+                outcome, calls, _ = self.execute(fx, response, max_attempts=3, extras=[
+                    (declaration, write_counter(PARTIAL)),
+                    (declaration, write_counter(FIXED + '# Beyond the selected method.\n')),
+                    (declaration, finish),
+                ])
+            self.assertEqual(outcome['status'], 'PATCH_UNVERIFIED', outcome.get('repository_errors'))
+            focused, fallback = (call['prompt'] for call in calls[-2:])
+            self.assertTrue(focused.startswith('Repair only these failed regions'))
+            self.assertIn('Unproven upper bound.', focused)
+            self.assertLess(len(focused), len(fallback))
+            self.assertIn('previous candidate was restored', fallback)
+            child = json.loads((Path(outcome['final_round_record']).parent / 'repositories/repo/run.json').read_text())
+            self.assertEqual(child['attempt_verifications']['2']['blocked_by'], 'FOCUSED_REPAIR_SCOPE')
+
     def test_checked_candidate_diagnostic_reaches_planning_and_migration(self):
         with GitFixture() as fx:
             response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])

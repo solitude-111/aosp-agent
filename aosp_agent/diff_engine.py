@@ -42,7 +42,7 @@ class DiffBackportAgent:
                  require_scope_closure=False, read_denied_roots=(), max_output_bytes=256 * 1024 * 1024,
                  exclusion_corrections=None, assessment_seed=None, revalidate_assessment_seed=False,
                  seed_pending_proof=False, locate_first=False, location_feedback=None,
-                 location_seed=None, backend_impact_seed=None):
+                 location_seed=None, backend_impact_seed=None, migration_restart=None):
         self.patch_bytes = patch if isinstance(patch, bytes) else patch.read_bytes()
         self.diff = self.patch_bytes.decode('utf-8')
         self.units = diff_units(self.diff)
@@ -75,6 +75,8 @@ class DiffBackportAgent:
         self.seed_pending_proof = seed_pending_proof
         self.locate_first, self.location_feedback = locate_first, location_feedback
         self.location_seed, self.backend_impact_seed = location_seed, backend_impact_seed
+        self.migration_restart = migration_restart
+        self.accepted_migration_snapshot = None
         self.grounded_location = None
         self.guarded_obligations = []
         self.catalog_projects = None

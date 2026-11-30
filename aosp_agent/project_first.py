@@ -422,6 +422,7 @@ class ProjectFirstAgent:
                     raise BudgetExceeded('case investigation round limit exhausted across resumptions')
                 feedback, assessment_seed, obligation_remaps = None, None, 0
                 location_feedback = location_seed = backend_impact_seed = None
+                migration_restart = None
                 from .location_handoff import backend_scope_feedback, focused_impact_challenge, location_payload
                 revalidate_seed = seed_pending_proof = False
                 if self.resumed_assessment is not None and not inspect_only:
@@ -514,7 +515,7 @@ class ProjectFirstAgent:
                             exclusion_corrections=self.exclusion_corrections, assessment_seed=assessment_seed,
                             revalidate_assessment_seed=revalidate_seed, seed_pending_proof=seed_pending_proof,
                             location_feedback=location_feedback, location_seed=location_seed,
-                            backend_impact_seed=backend_impact_seed,
+                            backend_impact_seed=backend_impact_seed, migration_restart=migration_restart,
                             **self.donor_options, **self.options)
                         controller.prepared_case = self.prepared_case
                         controller.catalog_projects = set(self.catalog.projects)
@@ -545,6 +546,9 @@ class ProjectFirstAgent:
                             return self._finish(result)
                         obligation_remaps += 1
                     requests = result.get('scope_requests') or []
+                    from .location_handoff import migration_restart_seed
+                    migration_restart = (migration_restart_seed(controller, result)
+                                         if number == 1 and number < self.max_rounds and not impact_only else None)
                     feedback = {k: result[k] for k in ('status', 'replan_required', 'scope_evidence', 'backend_conflicts',
                                 'causal_evidence', 'coverage_error', 'coverage_blockers', 'repository_errors',
                                 'verification', 'joint_verification', 'migration_scope_error',
@@ -597,7 +601,17 @@ class ProjectFirstAgent:
                             <= MAX_REUSABLE_ASSESSMENT_BYTES):
                         assessment_seed = controller.replan_assessment
                         seed_pending_proof = result.get('completion_blocked_by') == 'CAUSAL_EVIDENCE_UNRESOLVED'
-                    if requests:
+                    if migration_restart:
+                        location_feedback = None
+                        location_seed = migration_restart['location']
+                        backend_impact_seed = {'targets': migration_restart['plan']['targets'],
+                                               'assessment': migration_restart['impact'],
+                                               'coverage_feedback': result.get('coverage_blockers', [])[:8]}
+                        plan = {'summary': 'Restart migration on the verified mapping without re-running analysis',
+                                'migration_only': True, 'retained_projects': list(keys),
+                                'mapping_plan_sha256': migration_restart['mapping_sha256']}
+                        _write(self.run_dir / f'routing-plan-{number + 1}.json', plan)
+                    elif requests:
                         expanded = list(dict.fromkeys(keys + [r['repository'] for r in requests]))
                         self._check_keys(expanded)
                         if expanded == keys:

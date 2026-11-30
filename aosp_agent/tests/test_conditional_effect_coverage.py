@@ -163,7 +163,8 @@ class ConditionalEffectCoverageTest(unittest.TestCase):
                 agent.model_scope = lambda **kwargs: None
                 agent.audit_diff = lambda: {}
                 agent._render_patch = lambda audit: after
-                agent._json = lambda *args: None
+                reports = {}
+                agent._json = lambda name, value: reports.update({name: value})
                 result = agent._check_hunk_results(f'HUNK-RESULT {identifier} implemented conditional effect',
                                                    [PATH], after, review_mapped=True)
                 self.assertEqual(result['ok'], accepted, result['feedback'])
@@ -171,3 +172,8 @@ class ConditionalEffectCoverageTest(unittest.TestCase):
                 self.assertIn('conditional_java_effect', runtime.calls[0]['prompt'])
                 flow = result['claims'][0]['target_evidence']['regions'][0]['control_flow_obligations']
                 self.assertEqual(flow['status'], 'COVERED' if accepted else 'UNRESOLVED')
+                report, = [value for name, value in reports.items() if name.startswith('mapped-coverage-')]
+                shadow, = report['conditional_effect_shadow']
+                self.assertEqual(shadow['review_verdict'], flow['status'])
+                self.assertTrue(shadow['structural_match'])
+                self.assertIs(shadow['matches_review'], None if lines == [6] else accepted)

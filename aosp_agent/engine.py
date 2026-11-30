@@ -1602,8 +1602,9 @@ class AospBackportAgent(CausalityChecks):
                                         "unchanged")
         return strongest[1] if strongest else None
 
-    def model_scope(self, read_only=False):
-        writable = () if read_only else tuple(self.worktree / p for p in self.case.files)
+    def model_scope(self, read_only=False, editable_paths=None):
+        paths = self.case.files if editable_paths is None else editable_paths
+        writable = () if read_only else tuple(self.worktree / p for p in paths)
         if hasattr(self, '_scope_provider'):
             return self._scope_provider(writable)
         from .sandbox_scope import source_scope
@@ -1611,6 +1612,329 @@ class AospBackportAgent(CausalityChecks):
         repositories.extend(Path(item['root']) for item in self.record.get('dependency_repositories', {}).values())
         return source_scope(self.run_dir, repositories, writable=writable, extra_readable=(self.worktree,),
                             denied=(self.source_root,))
+
+    def _focused_retry(self, claims, patch):
+        """Prepare one local retry from the exact candidate already replayed."""
+        from .hunk_scope import change_blocks
+
+        if (self.mapping_plan is None or self.record.get('patch_replay') != 'pass'
+                or self.record.get('patch_sha256') != hashlib.sha256(patch.encode()).hexdigest()
+                or not self.record.get('candidate_id') or claims.get('missing_declaration')):
+            return None
+        failed = [row for claim in claims['claims'] for row in claim.get('target_evidence', {}).get('regions', [])
+                  if not row['ok'] and not row.get('untouched_ceiling')]
+        if (not 1 <= len(failed) <= 2 or len(claims['contradictions']) != len(failed)
+                or any('mapping' not in row or row.get('reconsider_locations') for row in failed)):
+            return None
+        hunks = split_hunks(patch)
+        edits = self.mapping_plan.targets(self.mapping_repository)
+        ranges, snapshots, modes = [], {}, {}
+        for row in failed:
+            mapping = row['mapping']
+            path, start, end = (mapping[k] for k in ('path', 'line_start', 'line_end'))
+            if (path not in self.case.files or any(
+                    other != mapping and other['path'] == path and other['action'] == 'edit'
+                    and other['line_start'] <= end and start <= other['line_end'] for other in edits)):
+                return None
+            source = self.worktree / path
+            if not source.is_file() or source.stat().st_size > 256 * 1024:
+                return None
+            try:
+                lines = source.read_bytes().decode('utf-8').splitlines(keepends=True)
+            except UnicodeDecodeError:
+                return None
+            if len(lines) > 4000:
+                return None
+            offsets = [0, 0]
+            for hunk in (h for h in hunks if h['path'] == path):
+                if hunk['kind'] != 'hunk' or hunk['old_path'] != hunk['new_path']:
+                    return None
+                for first, last, block in change_blocks(hunk['patch']):
+                    delta = sum(1 if line['marker'] == '+' else -1 for line in block)
+                    if last < start:
+                        offsets[0] += delta
+                        offsets[1] += delta
+                    elif start <= first <= last <= end:
+                        offsets[1] += delta
+                    elif first <= end:
+                        return None
+            low, high = start - 1 + offsets[0], end + offsets[1]
+            if not 0 <= low < high <= len(lines) or high - low > 120:
+                return None
+            snapshots[path] = lines
+            modes[path] = source.stat().st_mode & 0o777
+            ranges.append({'path': path, 'start': low, 'end': high,
+                           'symbol': mapping['symbol'], 'error': (row.get('error') or '')[:1800]})
+        return {'candidate': self.record['candidate_id'], 'patch': patch, 'ranges': ranges,
+                'snapshots': snapshots, 'modes': modes}
+
+    def _focused_retry_prompt(self, focus, previous_response):
+        fragments = [{**area, 'start': area['start'] + 1,
+                      'current_code': ''.join(focus['snapshots'][area['path']][area['start']:area['end']])}
+                     for area in focus['ranges']]
+        declarations = [match.group(0).strip() for match in _HUNK_RESULT_RE.finditer(previous_response or '')]
+        return ('Repair only these failed regions in the current candidate. Keep every other line and file '
+                'unchanged. If this scope is insufficient, report the blocker without editing outside it. '
+                'Return one HUNK-RESULT per donor hunk, preserving previously correct declarations.\n'
+                + json.dumps({'regions': fragments, 'previous_hunk_results': declarations}, ensure_ascii=False))
+
+    def _focused_retry_stays_in_scope(self, focus, patch):
+        from difflib import SequenceMatcher
+
+        paths = focus['snapshots']
+        previous, current = (split_hunks(text) for text in (focus['patch'], patch))
+        if ([h['patch'] for h in previous if h['path'] not in paths]
+                != [h['patch'] for h in current if h['path'] not in paths]):
+            return False
+        if any(h['kind'] != 'hunk' or h['old_path'] != h['new_path'] for h in current if h['path'] in paths):
+            return False
+        for path, before in paths.items():
+            source = self.worktree / path
+            if (not source.is_file() or source.stat().st_size > 256 * 1024
+                    or (source.stat().st_mode & 0o777) != focus['modes'][path]):
+                return False
+            try:
+                after = source.read_bytes().decode('utf-8').splitlines(keepends=True)
+            except UnicodeDecodeError:
+                return False
+            if len(after) > 4000:
+                return False
+            ranges = [r for r in focus['ranges'] if r['path'] == path]
+            for tag, start, end, new_start, new_end in SequenceMatcher(
+                    None, before, after, autojunk=False).get_opcodes():
+                if tag == 'equal':
+                    continue
+                # An expanded replacement abutting the end of a region can
+                # also insert code outside it. Use the ordinary retry for that case.
+                growing = new_end - new_start > end - start
+                if not any(r['start'] <= start < r['end'] and end <= r['end']
+                           and (not growing or end < r['end']) for r in ranges):
+                    return False
+        return True
+
+    def _restore_focused_candidate(self, focus):
+        for path, lines in focus['snapshots'].items():
+            source = self.worktree / path
+            if source.is_symlink() or not source.resolve().is_relative_to(self.worktree):
+                raise RuntimeError('unsafe focused repair path during rollback')
+            source.write_bytes(''.join(lines).encode('utf-8'))
+            source.chmod(focus['modes'][path])
+        if self._render_patch() != focus['patch']:
+            raise RuntimeError('focused retry could not restore the previously replayed candidate')
+
+    def _assessment_for_migration(self, source_diff, symbol_report_text, context, factory, runtime_options,
+                                  runtimes, *, verify, max_attempts, impact_only):
+        handoff = self.location_handoff
+        if handoff and not impact_only:
+            restored = handoff.restore_migration(self)
+            if restored is not None:
+                assessment, migration_scope = restored
+                return assessment, migration_scope, None
+        accepted_impact = None
+        impact_schema = IMPACT_SCHEMA
+        validation_schema = impact_schema
+        if handoff:
+            from .location_handoff import backend_report_schema
+            if handoff.accepted_impact is not None:
+                try:
+                    accepted_impact = self._ground_assessment(handoff.accepted_impact)
+                    self.record['backend_impact_reused'] = True
+                except AssessmentError as exc:
+                    self._event('backend_impact_seed_discarded', reason=str(exc)[:500])
+                    accepted_impact = None
+            impact_schema = backend_report_schema(handoff.controller.guarded_obligations,
+                                                  reused_impact=bool(accepted_impact))
+            validation_schema = backend_report_schema(handoff.controller.guarded_obligations,
+                                                       reused_impact=bool(accepted_impact),
+                                                       validate_selection=False)
+        analysis_runtime = runtimes.enter_context(ExitStack())
+        runtime = analysis_runtime.enter_context(factory(**runtime_options,
+            read_scope=self.model_scope(read_only=bool(handoff))))
+        self.record["thread_id"] = runtime.start(str(self.worktree), SYSTEM + context)
+        # Diff 预处理：版本拷贝型 donor diff 提取安全修复 hunks +
+        # 推断漏洞类别，为影响判断提供定向搜索策略
+        from .diff_analysis import preprocess_donor_diff
+        preprocessed = preprocess_donor_diff(source_diff, self.commit_message)
+        if preprocessed["preprocessed"]:
+            # Classification is a retrieval hint only. Never remove build,
+            # metadata or unfamiliar changes from the causal assessment.
+            self.record["donor_diff_preprocessed"] = {
+                "type": preprocessed["type"],
+                "vulnerability_class": preprocessed["vulnerability_class"],
+                "extracted_hunks": preprocessed["extracted_hunks"],
+                "suggested_focus_omissions": preprocessed["filtered_hunks"],
+                "filtered_hunks": 0,
+                "original_diff_lines": preprocessed["original_diff_lines"]}
+            self._event("donor_diff_preprocessed", **self.record["donor_diff_preprocessed"])
+        if accepted_impact:
+            impact_request = 'Resolve the migration scope using the accepted assessment. Work read-only.\n' + context
+        elif handoff and handoff.unknown_recheck:
+            impact_request = ('Recheck the single impact proof gap below. Work read-only. A determinate '
+                              'verdict still requires the full pinned-source proof.\nDonor patch:\n'
+                              + source_diff + context)
+        else:
+            impact_request = impact_prompt(self.case, source_diff, self.commit_message,
+                                           symbol_report_text,
+                                           response_schema=impact_schema,
+                                           vulnerability_class=preprocessed.get("vulnerability_class"),
+                                           preprocessed=preprocessed["preprocessed"]) + context
+        handoff_instructions = handoff.instructions(reused_impact=bool(accepted_impact)) if handoff else ''
+        impact_request += handoff_instructions
+        assessment = None
+        from copy import deepcopy
+        from .assessment_repair import (REPAIR_SCHEMA, apply_repair, digest,
+                                        repair_prompt, seed_context)
+        from .execution_budget import ACTIVE_EXECUTION
+        from .impact_proof import AssessmentGroundingError, assessment_diagnostic
+        from .sdk_runtime import CodexRuntimeError, charge_report_correction
+        from jsonschema import ValidationError, validate
+        ledger = ACTIVE_EXECUTION.get()
+        # Parsed report errors belong to the local field-repair loop, not
+        # the SDK's whole-document format retry. Both charge one ledger.
+        runtime.defer_schema_errors = True
+        runtime.report_repository = self.case.repository
+        raw_report, previous_failure = None, None
+        impact_limit = ledger.phase_limit('impact_attempts', max_attempts) if ledger else max_attempts
+        for impact_attempt in range(1, impact_limit + 1):
+            correction = raw_report is not None
+            scope_correction = bool(accepted_impact and handoff.scope_feedback and impact_attempt == 1)
+            if correction:
+                charge_report_correction(phase='impact_correction', repository=self.case.repository)
+            elif scope_correction:
+                charge_report_correction(phase='backend_scope_correction', repository=self.case.repository)
+            diagnostic, grounding_errors = None, None
+            try:
+                try:
+                    result = self._turn(runtime, impact_request, read_only=True,
+                                        phase=('impact_correction' if correction else
+                                               'backend_scope_correction' if scope_correction else 'impact'),
+                                        schema=REPAIR_SCHEMA if correction else impact_schema)
+                except CodexRuntimeError as exc:
+                    finding = exc.details.get('output_diagnostic') or {}
+                    if (not handoff or correction or exc.kind != 'INVALID_OUTPUT'
+                            or finding.get('constraint') != 'minItems'
+                            or not re.fullmatch(r'/edits/\d+/target_indices', finding.get('path', ''))
+                            or 'parsed_output' not in exc.details):
+                        raise
+                    # Let the grounded scope validator reject empty edits
+                    # after independent impact evidence has been checked.
+                    self._sweep_tool_usage()
+                    self.audit_diff(require_clean=True)
+                    result = {**exc.details, 'output': exc.details['parsed_output']}
+                self.record['impact_report'] = result.get('final_response', '')
+                response = result.get('output', result['final_response'])
+                if isinstance(response, str):
+                    response = json.loads(response)
+                if correction:
+                    self._json(f'impact-repair-{impact_attempt}.json', response)
+                    try:
+                        raw_report = apply_repair(raw_report, response, schema=validation_schema)
+                    except AssessmentError as exc:
+                        if not getattr(exc, 'diagnostic', None):
+                            exc.diagnostic = {'category': 'REPORT_SCHEMA', 'path': '/',
+                                              'message': str(exc)[:1200]}
+                        raise
+                else:
+                    raw_report = response
+                self._json(f'impact-report-{impact_attempt}.json', raw_report)
+                validate(raw_report, validation_schema)
+                response = deepcopy(raw_report)
+                assessment = accepted_impact or self._ground_assessment(response['impact'] if handoff else response)
+                break
+            except CodexRuntimeError as exc:
+                # A syntax failure already spent the one SDK format retry.
+                # Only a parsed schema-invalid *initial* report becomes a
+                # new repair base; malformed corrections never replace it.
+                diagnostic = exc.details.get('output_diagnostic')
+                if exc.kind != 'INVALID_OUTPUT' or not diagnostic or diagnostic['category'] != 'REPORT_SCHEMA':
+                    raise
+                self._sweep_tool_usage()
+                self.audit_diff(require_clean=True)
+                if not correction:
+                    raw_report = exc.details.get('parsed_output')
+                    self.record['impact_report'] = exc.details.get('final_response', '')
+                    self._json(f'impact-report-{impact_attempt}.json', raw_report)
+            except json.JSONDecodeError:
+                # Test/adaptor runtimes without SDK validation still cannot
+                # invent a repair base for an unparseable document.
+                raise
+            except (AssessmentError, ValidationError, ValueError) as exc:
+                diagnostic = assessment_diagnostic(exc, raw_report, wrapped=bool(handoff))
+                if isinstance(exc, AssessmentGroundingError):
+                    grounding_errors = [assessment_diagnostic(error, raw_report, wrapped=bool(handoff))
+                                        for error in exc.errors]
+            if not isinstance(raw_report, dict):
+                raise AssessmentError('impact report must be an object for local correction')
+            diagnostics = grounding_errors or [diagnostic]
+            self._event('impact_evidence_rejected', attempt=impact_attempt,
+                        error=diagnostic['message'], diagnostic=diagnostic, diagnostics=diagnostics)
+            self.record.setdefault('impact_report_rejections', []).append(
+                {'attempt': impact_attempt, 'base_sha256': digest(raw_report),
+                 'diagnostic': diagnostic, 'diagnostics': diagnostics,
+                 'dependent_proof_deferred': grounding_errors is not None})
+            self._json(f'impact-rejection-{impact_attempt}.json', self.record['impact_report_rejections'][-1])
+            signature = tuple((item['category'], item['path'], item['message']) for item in diagnostics)
+            if impact_attempt == impact_limit or (ledger and signature == previous_failure):
+                if handoff and handoff.unknown_recheck:
+                    gap = {**handoff.unknown_recheck['gap'], 'status': 'RECHECK_EVIDENCE_REJECTED',
+                           'diagnostic': diagnostic}
+                    handoff.unresolved(self, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
+                    return
+                error = AssessmentError(diagnostic['message'])
+                error.diagnostic = diagnostic
+                error.diagnostics = diagnostics
+                raise error
+            previous_failure = signature
+            deferred = ('\nChecks that depend on grounded citations will run after these citations are repaired.'
+                        if grounding_errors is not None else '')
+            impact_request = (repair_prompt(raw_report, json.dumps(diagnostics, ensure_ascii=False),
+                                            schema=validation_schema) + deferred
+                + seed_context(raw_report, self.run_dir / f'impact-seed-{impact_attempt}.txt')
+                + '\nThis is a backend report. Preserve all unchanged evidence and its indices. '
+                  'An AFFECTED conclusion requires the full pinned-source causal proof. '
+                  'Repository-internal behavior belongs in ordinary source evidence and causal '
+                  'explanations, never in external_behavior_assumptions to bypass proof. '
+                  'A platform API signature must identify the actual definition and overload; '
+                  'renaming or removing a behavior claim cannot resolve missing evidence. '
+                  'If a material fact remains unresolved, retain that gap and UNKNOWN. '
+                + handoff_instructions)
+            if any(item['path'].endswith('/causal_chain/external_behavior_assumptions')
+                   for item in diagnostics):
+                impact_request += (
+                    '\nFor each reported behavior premise, identify the proof step it affects. '
+                    'Starting from existing valid citations and the pinned locations, use the controlled '
+                    'read-only source tools within the current budget. Follow only relevant direct callers, '
+                    'callees, branch conditions or callbacks. Cite the implementation and the branch '
+                    'that applies in the target, and link the citation to the proof. '
+                    'If a material premise cannot be grounded, return UNKNOWN, name the unresolved '
+                    'proof step and explain the missing evidence. Do not restart repository discovery.')
+        runtime.defer_schema_errors = False
+        assert assessment is not None
+        self.record["assessment"] = assessment
+        self.record["impact_decision"] = assessment["status"].lower()
+        self.record["model_execution"] = "succeeded"
+        self._json("impact.json", assessment)
+        self._event("impact_grounded", status=assessment["status"], evidence=len(assessment["evidence"]))
+        migration_scope = None
+        if handoff:
+            analysis_runtime.close()
+            migration_scope = handoff.accept(self, assessment, response, impact_only=impact_only)
+            if not migration_scope:
+                return
+            if handoff.location_gaps and not impact_only and assessment['status'] == 'AFFECTED':
+                from .execution_budget import ACTIVE_EXECUTION
+                _exec = ACTIVE_EXECUTION.get()
+                _rem = (max(0, _exec.limits['investigation_rounds']
+                            - _exec.snapshot()['consumed'].get('investigation_rounds', 0))
+                        if _exec is not None else 0)
+                if _rem > 0:
+                    self.record.update(
+                        status='MIGRATION_INCOMPLETE',
+                        final_verification={'status': 'NOT_RUN', 'blocked_by': 'MIGRATION_SCOPE_UNRESOLVED',
+                                            'patch_sha256': None, 'commands': []},
+                    )
+                    return
+        return assessment, migration_scope, runtime
 
     def _codex_workflow(self, inspection: dict[str, Any], verify: bool, max_attempts: int,
                         mechanical: bool = True, impact_only: bool = False) -> None:
@@ -1634,213 +1958,16 @@ class AospBackportAgent(CausalityChecks):
                               ", ".join(e["name"] for e in symbol_report.get("missing", []))
                               ) if symbol_report else None
         handoff = self.location_handoff
-        accepted_impact = None
-        impact_schema = IMPACT_SCHEMA
-        validation_schema = impact_schema
-        if handoff:
-            from .location_handoff import backend_report_schema
-            if handoff.accepted_impact is not None:
-                try:
-                    accepted_impact = self._ground_assessment(handoff.accepted_impact)
-                    self.record['backend_impact_reused'] = True
-                except AssessmentError as exc:
-                    self._event('backend_impact_seed_discarded', reason=str(exc)[:500])
-                    accepted_impact = None
-            impact_schema = backend_report_schema(handoff.controller.guarded_obligations,
-                                                  reused_impact=bool(accepted_impact))
-            validation_schema = backend_report_schema(handoff.controller.guarded_obligations,
-                                                       reused_impact=bool(accepted_impact),
-                                                       validate_selection=False)
         runtime_options = dict(events_path=self.run_dir / "sdk-events.jsonl", model=self.model,
                                model_provider=self.model_provider, turn_timeout=self.turn_timeout, env=OFFLINE_GIT_ENV)
-        analysis_options = runtime_options
         with ExitStack() as runtimes:
-            analysis_runtime = runtimes.enter_context(ExitStack())
-            runtime = analysis_runtime.enter_context(factory(**analysis_options,
-                read_scope=self.model_scope(read_only=bool(handoff))))
-            self.record["thread_id"] = runtime.start(str(self.worktree), SYSTEM + context)
-            # Diff 预处理：版本拷贝型 donor diff 提取安全修复 hunks +
-            # 推断漏洞类别，为影响判断提供定向搜索策略
-            from .diff_analysis import preprocess_donor_diff
-            preprocessed = preprocess_donor_diff(source_diff, self.commit_message)
-            if preprocessed["preprocessed"]:
-                # Classification is a retrieval hint only. Never remove build,
-                # metadata or unfamiliar changes from the causal assessment.
-                self.record["donor_diff_preprocessed"] = {
-                    "type": preprocessed["type"],
-                    "vulnerability_class": preprocessed["vulnerability_class"],
-                    "extracted_hunks": preprocessed["extracted_hunks"],
-                    "suggested_focus_omissions": preprocessed["filtered_hunks"],
-                    "filtered_hunks": 0,
-                    "original_diff_lines": preprocessed["original_diff_lines"]}
-                self._event("donor_diff_preprocessed", **self.record["donor_diff_preprocessed"])
-            if accepted_impact:
-                impact_request = 'Resolve the migration scope using the accepted assessment. Work read-only.\n' + context
-            elif handoff and handoff.unknown_recheck:
-                impact_request = ('Recheck the single impact proof gap below. Work read-only. A determinate '
-                                  'verdict still requires the full pinned-source proof.\nDonor patch:\n'
-                                  + source_diff + context)
-            else:
-                impact_request = impact_prompt(self.case, source_diff, self.commit_message,
-                                               symbol_report_text,
-                                               response_schema=impact_schema,
-                                               vulnerability_class=preprocessed.get("vulnerability_class"),
-                                               preprocessed=preprocessed["preprocessed"]) + context
-            handoff_instructions = handoff.instructions(reused_impact=bool(accepted_impact)) if handoff else ''
-            impact_request += handoff_instructions
-            assessment = None
-            from copy import deepcopy
-            from .assessment_repair import (REPAIR_SCHEMA, apply_repair, digest,
-                                            repair_prompt, seed_context)
-            from .execution_budget import ACTIVE_EXECUTION
-            from .impact_proof import AssessmentGroundingError, assessment_diagnostic
-            from .sdk_runtime import CodexRuntimeError, charge_report_correction
-            from jsonschema import ValidationError, validate
-            ledger = ACTIVE_EXECUTION.get()
-            # Parsed report errors belong to the local field-repair loop, not
-            # the SDK's whole-document format retry. Both charge one ledger.
-            runtime.defer_schema_errors = True
-            runtime.report_repository = self.case.repository
-            raw_report, previous_failure = None, None
-            impact_limit = ledger.phase_limit('impact_attempts', max_attempts) if ledger else max_attempts
-            for impact_attempt in range(1, impact_limit + 1):
-                correction = raw_report is not None
-                scope_correction = bool(accepted_impact and handoff.scope_feedback and impact_attempt == 1)
-                if correction:
-                    charge_report_correction(phase='impact_correction', repository=self.case.repository)
-                elif scope_correction:
-                    charge_report_correction(phase='backend_scope_correction', repository=self.case.repository)
-                diagnostic, grounding_errors = None, None
-                try:
-                    try:
-                        result = self._turn(runtime, impact_request, read_only=True,
-                                            phase=('impact_correction' if correction else
-                                                   'backend_scope_correction' if scope_correction else 'impact'),
-                                            schema=REPAIR_SCHEMA if correction else impact_schema)
-                    except CodexRuntimeError as exc:
-                        finding = exc.details.get('output_diagnostic') or {}
-                        if (not handoff or correction or exc.kind != 'INVALID_OUTPUT'
-                                or finding.get('constraint') != 'minItems'
-                                or not re.fullmatch(r'/edits/\d+/target_indices', finding.get('path', ''))
-                                or 'parsed_output' not in exc.details):
-                            raise
-                        # Let the grounded scope validator reject empty edits
-                        # after independent impact evidence has been checked.
-                        self._sweep_tool_usage()
-                        self.audit_diff(require_clean=True)
-                        result = {**exc.details, 'output': exc.details['parsed_output']}
-                    self.record['impact_report'] = result.get('final_response', '')
-                    response = result.get('output', result['final_response'])
-                    if isinstance(response, str):
-                        response = json.loads(response)
-                    if correction:
-                        self._json(f'impact-repair-{impact_attempt}.json', response)
-                        try:
-                            raw_report = apply_repair(raw_report, response, schema=validation_schema)
-                        except AssessmentError as exc:
-                            if not getattr(exc, 'diagnostic', None):
-                                exc.diagnostic = {'category': 'REPORT_SCHEMA', 'path': '/',
-                                                  'message': str(exc)[:1200]}
-                            raise
-                    else:
-                        raw_report = response
-                    self._json(f'impact-report-{impact_attempt}.json', raw_report)
-                    validate(raw_report, validation_schema)
-                    response = deepcopy(raw_report)
-                    assessment = accepted_impact or self._ground_assessment(response['impact'] if handoff else response)
-                    break
-                except CodexRuntimeError as exc:
-                    # A syntax failure already spent the one SDK format retry.
-                    # Only a parsed schema-invalid *initial* report becomes a
-                    # new repair base; malformed corrections never replace it.
-                    diagnostic = exc.details.get('output_diagnostic')
-                    if exc.kind != 'INVALID_OUTPUT' or not diagnostic or diagnostic['category'] != 'REPORT_SCHEMA':
-                        raise
-                    self._sweep_tool_usage()
-                    self.audit_diff(require_clean=True)
-                    if not correction:
-                        raw_report = exc.details.get('parsed_output')
-                        self.record['impact_report'] = exc.details.get('final_response', '')
-                        self._json(f'impact-report-{impact_attempt}.json', raw_report)
-                except json.JSONDecodeError:
-                    # Test/adaptor runtimes without SDK validation still cannot
-                    # invent a repair base for an unparseable document.
-                    raise
-                except (AssessmentError, ValidationError, ValueError) as exc:
-                    diagnostic = assessment_diagnostic(exc, raw_report, wrapped=bool(handoff))
-                    if isinstance(exc, AssessmentGroundingError):
-                        grounding_errors = [assessment_diagnostic(error, raw_report, wrapped=bool(handoff))
-                                            for error in exc.errors]
-                if not isinstance(raw_report, dict):
-                    raise AssessmentError('impact report must be an object for local correction')
-                diagnostics = grounding_errors or [diagnostic]
-                self._event('impact_evidence_rejected', attempt=impact_attempt,
-                            error=diagnostic['message'], diagnostic=diagnostic, diagnostics=diagnostics)
-                self.record.setdefault('impact_report_rejections', []).append(
-                    {'attempt': impact_attempt, 'base_sha256': digest(raw_report),
-                     'diagnostic': diagnostic, 'diagnostics': diagnostics,
-                     'dependent_proof_deferred': grounding_errors is not None})
-                self._json(f'impact-rejection-{impact_attempt}.json', self.record['impact_report_rejections'][-1])
-                signature = tuple((item['category'], item['path'], item['message']) for item in diagnostics)
-                if impact_attempt == impact_limit or (ledger and signature == previous_failure):
-                    if handoff and handoff.unknown_recheck:
-                        gap = {**handoff.unknown_recheck['gap'], 'status': 'RECHECK_EVIDENCE_REJECTED',
-                               'diagnostic': diagnostic}
-                        handoff.unresolved(self, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
-                        return
-                    error = AssessmentError(diagnostic['message'])
-                    error.diagnostic = diagnostic
-                    error.diagnostics = diagnostics
-                    raise error
-                previous_failure = signature
-                deferred = ('\nChecks that depend on grounded citations will run after these citations are repaired.'
-                            if grounding_errors is not None else '')
-                impact_request = (repair_prompt(raw_report, json.dumps(diagnostics, ensure_ascii=False),
-                                                schema=validation_schema) + deferred
-                    + seed_context(raw_report, self.run_dir / f'impact-seed-{impact_attempt}.txt')
-                    + '\nThis is a backend report. Preserve all unchanged evidence and its indices. '
-                      'An AFFECTED conclusion requires the full pinned-source causal proof. '
-                      'Repository-internal behavior belongs in ordinary source evidence and causal '
-                      'explanations, never in external_behavior_assumptions to bypass proof. '
-                      'A platform API signature must identify the actual definition and overload; '
-                      'renaming or removing a behavior claim cannot resolve missing evidence. '
-                      'If a material fact remains unresolved, retain that gap and UNKNOWN. '
-                    + handoff_instructions)
-                if any(item['path'].endswith('/causal_chain/external_behavior_assumptions')
-                       for item in diagnostics):
-                    impact_request += (
-                        '\nFor each reported behavior premise, identify the proof step it affects. '
-                        'Starting from existing valid citations and the pinned locations, use the controlled '
-                        'read-only source tools within the current budget. Follow only relevant direct callers, '
-                        'callees, branch conditions or callbacks. Cite the implementation and the branch '
-                        'that applies in the target, and link the citation to the proof. '
-                        'If a material premise cannot be grounded, return UNKNOWN, name the unresolved '
-                        'proof step and explain the missing evidence. Do not restart repository discovery.')
-            runtime.defer_schema_errors = False
-            assert assessment is not None
-            self.record["assessment"] = assessment
-            self.record["impact_decision"] = assessment["status"].lower()
-            self.record["model_execution"] = "succeeded"
-            self._json("impact.json", assessment)
-            self._event("impact_grounded", status=assessment["status"], evidence=len(assessment["evidence"]))
+            assessed = self._assessment_for_migration(source_diff, symbol_report_text, context, factory,
+                                                      runtime_options, runtimes, verify=verify,
+                                                      max_attempts=max_attempts, impact_only=impact_only)
+            if assessed is None:
+                return
+            assessment, migration_scope, runtime = assessed
             if handoff:
-                analysis_runtime.close()
-                migration_scope = handoff.accept(self, assessment, response, impact_only=impact_only)
-                if not migration_scope:
-                    return
-                if handoff.location_gaps and not impact_only and assessment['status'] == 'AFFECTED':
-                    from .execution_budget import ACTIVE_EXECUTION
-                    _exec = ACTIVE_EXECUTION.get()
-                    _rem = (max(0, _exec.limits['investigation_rounds']
-                                - _exec.snapshot()['consumed'].get('investigation_rounds', 0))
-                            if _exec is not None else 0)
-                    if _rem > 0:
-                        self.record.update(
-                            status='MIGRATION_INCOMPLETE',
-                            final_verification={'status': 'NOT_RUN', 'blocked_by': 'MIGRATION_SCOPE_UNRESOLVED',
-                                                'patch_sha256': None, 'commands': []},
-                        )
-                        return
                 from .retrieval import suspend_investigation_budget
                 if handoff.budget:
                     runtimes.enter_context(handoff.budget.phase('MIGRATION'))
@@ -1926,27 +2053,32 @@ class AospBackportAgent(CausalityChecks):
             self.record.setdefault("attempt_verifications", {})
             retry = None
             previous_patch_shas: list[str] = []
+            focus = None
+            focused_used = False
             for attempt, level in enumerate(plan, 1):
                 self._finish_candidate_attempt(self.record.get('status', 'COMPLETED'))
                 self.record["attempt"] = attempt
-                evidence_context = None
-                if retry and inspection['hunks']:
-                    from .prompt_context import context_sections
-                    finding = json.dumps(retry['finding'], ensure_ascii=False)
-                    focus = {'Donor hunk ' + row['id'] for row in inspection['hunks']
-                             if re.search(r'(?<![\w:-])' + re.escape(row['id']) + r'(?![\w-])', finding)}
-                    focus.add('Independent assessment / status')
-                    evidence_sections = [('Independent assessment / ' + key, value)
-                                         for key, value in assessment.items()]
-                    evidence_sections.extend(('Donor hunk ' + row['id'], row['patch'])
-                                             for row in inspection['hunks'])
-                    evidence_context = context_sections(self.run_dir, 'candidate-retry-context',
-                                                        evidence_sections, focus=focus)
-                guidance = strategy_prompt(level['index'], {**ladder_ctx, 'retry': retry}) or ''
-                prompt = (guidance + '\n\n' + backport_prompt(
-                    self.case, source_diff, assessment, commit_message=self.commit_message,
-                    starting_state=starting_state if retry is None else '', evidence_context=evidence_context)
-                    + base_prompt)
+                if focus is not None:
+                    prompt = self._focused_retry_prompt(focus, self.record['backport_reports'][-1])
+                else:
+                    evidence_context = None
+                    if retry and inspection['hunks']:
+                        from .prompt_context import context_sections
+                        finding = json.dumps(retry['finding'], ensure_ascii=False)
+                        focused_sections = {'Donor hunk ' + row['id'] for row in inspection['hunks']
+                                 if re.search(r'(?<![\w:-])' + re.escape(row['id']) + r'(?![\w-])', finding)}
+                        focused_sections.add('Independent assessment / status')
+                        evidence_sections = [('Independent assessment / ' + key, value)
+                                             for key, value in assessment.items()]
+                        evidence_sections.extend(('Donor hunk ' + row['id'], row['patch'])
+                                                 for row in inspection['hunks'])
+                        evidence_context = context_sections(self.run_dir, 'candidate-retry-context',
+                                                            evidence_sections, focus=focused_sections)
+                    guidance = strategy_prompt(level['index'], {**ladder_ctx, 'retry': retry}) or ''
+                    prompt = (guidance + '\n\n' + backport_prompt(
+                        self.case, source_diff, assessment, commit_message=self.commit_message,
+                        starting_state=starting_state if retry is None else '', evidence_context=evidence_context)
+                        + base_prompt)
                 # Each finding and acceptance belongs to one attempt, even when export failed
                 # before the controller could hash or review the candidate.
                 retry = {"attempt": attempt, "patch_sha256": None}
@@ -1954,10 +2086,25 @@ class AospBackportAgent(CausalityChecks):
                 self.record["attempts"].append(
                     {"index": attempt, "strategy": level["strategy"], "turn_id": None,
                      "patch_sha256": None})
-                self._begin_candidate_attempt('model', strategy=level['strategy'], runtime=runtime)
                 try:
-                    result = self._turn(runtime, prompt, read_only=False,
-                                        phase=f"backport_{level['strategy']}")
+                    with ExitStack() as focused_context:
+                        attempt_runtime = runtime
+                        if focus is not None:
+                            focused_used = True
+                            attempt_runtime = focused_context.enter_context(factory(**runtime_options,
+                                read_scope=self.model_scope(editable_paths=tuple(focus['snapshots']))))
+                            attempt_runtime.start(str(self.worktree), SYSTEM + context)
+                            self._event('focused_migration_retry', candidate_id=focus['candidate'],
+                                        regions=[{k: row[k] for k in ('path', 'start', 'end')} for row in focus['ranges']],
+                                        prompt_bytes=len(prompt.encode()))
+                        self._begin_candidate_attempt('model', strategy=level['strategy'], runtime=attempt_runtime)
+                        result = self._turn(attempt_runtime, prompt, read_only=False,
+                                            phase=f"backport_{level['strategy']}")
+                    if focus is not None:
+                        current = self._render_patch()
+                        if not self._focused_retry_stays_in_scope(focus, current):
+                            raise CandidateRejected('focused retry changed code outside the failed regions',
+                                feedback='The previous candidate was restored. Continue with the ordinary retry.')
                     patch = self.export_patch(attempt)
                 except RuntimeError as exc:
                     message = str(exc)
@@ -1971,13 +2118,16 @@ class AospBackportAgent(CausalityChecks):
                                      and "original_checkout_unchanged': True" in message))
                     if not retryable:
                         raise
+                    if focus is not None:
+                        self._restore_focused_candidate(focus)
                     # A rejected workspace (wrong file edited) is model
                     # feedback, not a fatal condition: the ladder retries
                     # with the exact audit contradiction.
                     self.record["backport_reports"].append("")
                     self.record["status"] = "VALIDATION_FAILED"
                     self._event("patch_export_rejected", attempt=attempt, error=str(exc))
-                    blocked_by = ("NEW_FILE_INTEGRATION" if isinstance(exc, CandidateRejected)
+                    blocked_by = ("FOCUSED_REPAIR_SCOPE" if focus is not None else
+                                  "NEW_FILE_INTEGRATION" if isinstance(exc, CandidateRejected)
                                   else "PATCH_EXPORT")
                     self.record["attempt_verifications"][str(attempt)] = {
                         "status": "NOT_RUN", "blocked_by": blocked_by,
@@ -1993,9 +2143,11 @@ class AospBackportAgent(CausalityChecks):
                     subjects = ({'rejected_paths': sorted(row['path'] for row in audit.get('rejected', []))}
                                 if isinstance(exc, CandidateRejected) else
                                 {'unexpected_paths': json.loads((self.run_dir / 'diff-audit.json').read_text())['unexpected_files']})
+                    focus = None
                     if self._migration_repeated_error(blocked_by, subjects):
                         return
                     continue
+                focus = None
                 self.record["backport_reports"].append(result.get("final_response", ""))
                 self.record["attempts"][-1]["turn_id"] = result.get("turn_id")
                 self.record["attempts"][-1]["patch_sha256"] = self.record["patch_sha256"]
@@ -2101,7 +2253,9 @@ class AospBackportAgent(CausalityChecks):
                             for entry in row.get('paths', []) if entry['verdict'] in ('unresolved', 'remap'))
                     else:
                         subjects['contradictions'] = sorted(claims['contradictions'])
-                    if self._migration_repeated_error('HUNK_LEDGER', subjects):
+                    if not focused_used and attempt < len(plan):
+                        focus = self._focused_retry(claims, patch)
+                    if focus is None and self._migration_repeated_error('HUNK_LEDGER', subjects):
                         self.record['obligation_repairs_exhausted'] = bool(obligation_review)
                         return
                     continue
