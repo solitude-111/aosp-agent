@@ -146,6 +146,22 @@ with b.active():
             budget.record_progress('REVIEW', [{'covered': 'cleanup'}])
             self.assertFalse(budget.repeated_error('REVIEW', 'MISSING', ['cleanup']))
 
+    def test_error_streak_counts_strategies_separately_and_resets_per_round(self):
+        with tempfile.TemporaryDirectory() as directory:
+            budget = ExecutionBudget(directory, 'input')
+            subjects = ['Unproven upper bound.']
+            self.assertFalse(budget.repeated_error('migration:repo', 'HUNK_LEDGER', subjects, strategy='verify_and_complete'))
+            budget = ExecutionBudget(directory, 'input', existing=True)
+            self.assertFalse(budget.repeated_error('migration:repo', 'HUNK_LEDGER', subjects, strategy='repair'))
+            self.assertTrue(budget.repeated_error('migration:repo', 'HUNK_LEDGER', subjects, strategy='repair'))
+            budget.reset_error_streak('migration:repo')
+            self.assertNotIn('migration:repo', json.loads(budget.path.read_text())['error_streaks'])
+            self.assertFalse(budget.repeated_error('migration:repo', 'HUNK_LEDGER', subjects, strategy='repair'))
+            # Callers without a strategy keep one shared streak.
+            budget.reset_error_streak('migration:repo')
+            self.assertFalse(budget.repeated_error('migration:repo', 'EMPTY_PATCH', ['A']))
+            self.assertTrue(budget.repeated_error('migration:repo', 'EMPTY_PATCH', ['A']))
+
     def test_batch_model_admission_occurs_after_case_precheck(self):
         from unittest.mock import Mock
         with tempfile.TemporaryDirectory() as directory:

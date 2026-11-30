@@ -1994,6 +1994,9 @@ class AospBackportAgent(CausalityChecks):
             resume_id = (getattr(self, 'resume_candidate_id', None)
                          or (getattr(execution, 'resume_candidates', {}).get(self.mapping_repository or self.case.repository)
                              if execution else None))
+            if execution is not None and not resume_id:
+                # A new round owns a fresh migration streak; a resumed round keeps its strikes.
+                execution.reset_error_streak('migration:' + (self.mapping_repository or self.case.repository))
             restored_patch = None
             if resume_id:
                 from .candidate_store import for_agent
@@ -2165,7 +2168,7 @@ class AospBackportAgent(CausalityChecks):
                     if no_progress:
                         subjects = focus['failure_subjects']
                     focus = None
-                    if self._migration_repeated_error(blocked_by, subjects):
+                    if self._migration_repeated_error(blocked_by, subjects, strategy=strategy):
                         return
                     continue
                 focus = None
@@ -2239,7 +2242,7 @@ class AospBackportAgent(CausalityChecks):
                             for entry in row.get('paths', []) if entry['verdict'] in ('unresolved', 'remap'))
                     else:
                         subjects['contradictions'] = sorted(claims['contradictions'])
-                    repeated_error = self._migration_repeated_error('HUNK_LEDGER', subjects)
+                    repeated_error = self._migration_repeated_error('HUNK_LEDGER', subjects, strategy=strategy)
                     if claims.get('citation_errors_only'):
                         self.record.update(status='INCONCLUSIVE', completion_blocked_by='COVERAGE_REVIEW_UNRESOLVED')
                         return
@@ -2313,7 +2316,7 @@ class AospBackportAgent(CausalityChecks):
                            'output_sha256': hashlib.sha256(json.dumps({key: row.get(key) for key in
                                ('stdout', 'stderr', 'error')}, sort_keys=True).encode()).hexdigest()}
                           for row in verification['commands'] if row.get('returncode') != 0]
-                if self._migration_repeated_error('VERIFICATION', {'commands': failed}):
+                if self._migration_repeated_error('VERIFICATION', {'commands': failed}, strategy=strategy):
                     return
             # Preserve the candidate and evidence for human review. The run is a
             # completed *attempt* but not a successful security validation.
@@ -2353,11 +2356,17 @@ class AospBackportAgent(CausalityChecks):
                                   'stage': row.get('stage'), 'argv': row.get('argv')})
         execution.record_progress('migration:' + identity['repository'], facts)
 
-    def _migration_repeated_error(self, kind, subjects):
+    def _migration_repeated_error(self, kind, subjects, strategy=None):
         from .execution_budget import ACTIVE_EXECUTION
         execution = ACTIVE_EXECUTION.get()
         phase = 'migration:' + (self.mapping_repository or self.case.repository)
-        if execution is None or not execution.repeated_error(phase, kind, subjects):
+        handoff = self.location_handoff
+        # A migration-only restart is the controller's clean-context ladder run:
+        # each strategy keeps its own streak so the ladder reaches alternative_approach
+        # instead of inheriting the previous round's strikes.
+        if not (handoff and handoff.controller.record.get('migration_only_restart')):
+            strategy = None
+        if execution is None or not execution.repeated_error(phase, kind, subjects, strategy=strategy):
             return False
         self.record.update(completion_blocked_by='REPEATED_ERROR_NO_PROGRESS',
             repeated_error={'phase': phase, 'kind': kind, 'subjects': subjects})

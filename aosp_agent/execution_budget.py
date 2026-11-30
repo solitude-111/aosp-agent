@@ -261,14 +261,24 @@ class ExecutionBudget:
                     allowance += grant
             return allowance
 
-    def repeated_error(self, phase, kind, subjects):
+    def reset_error_streak(self, phase):
+        """Forget a phase's strikes so a new round starts its own streak."""
+        with self._locked() as state:
+            if state.get('error_streaks', {}).pop(phase, None) is not None:
+                self._save(state)
+
+    def repeated_error(self, phase, kind, subjects, strategy=None):
         signature = hashlib.sha256(json.dumps([phase, kind, subjects], sort_keys=True).encode()).hexdigest()
         with self._locked() as state:
             revision = state.get('progress', {}).get('revision', 0)
             previous = state.setdefault('error_streaks', {}).get(phase, {})
+            # Only the same strategy repeating the same finding counts toward
+            # the stop; a different strategy is a new approach to it.
             count = previous.get('count', 0) + 1 if (previous.get('signature') == signature
-                      and previous.get('progress_revision') == revision) else 1
-            state['error_streaks'][phase] = {'signature': signature, 'progress_revision': revision, 'count': count}
+                      and previous.get('progress_revision') == revision
+                      and previous.get('strategy') == strategy) else 1
+            state['error_streaks'][phase] = {'signature': signature, 'progress_revision': revision,
+                                             'count': count, 'strategy': strategy}
             self._save(state)
             return count >= 2
 

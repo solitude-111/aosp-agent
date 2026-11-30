@@ -470,6 +470,48 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertTrue(second['location_reused'])
             self.assertEqual(second['patches']['repo']['replay'], 'pass')
 
+    def test_migration_only_restart_runs_its_own_ladder_after_repeated_failures(self):
+        from aosp_agent.engine import AospBackportAgent
+        from aosp_agent.execution_budget import ACTIVE_EXECUTION
+        from engine_fixtures import PARTIAL
+
+        with GitFixture() as fx:
+            original_check = AospBackportAgent._check_hunk_results
+            streaks_at_restart = {}
+
+            def check(agent, response, files, candidate, **kwargs):
+                if (agent.location_handoff.controller.record.get('migration_only_restart')
+                        and agent.record['attempt'] == 1):
+                    streaks_at_restart.update(ACTIVE_EXECUTION.get().snapshot()['error_streaks'])
+                if agent.record['attempt'] <= 2:
+                    return failed_local_coverage(agent)
+                return original_check(agent, response, files, candidate, **kwargs)
+
+            response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+            declaration = 'HUNK-RESULT f001-h001 implemented evidence=ordinary Bounded the count.'
+            with patch.object(AospBackportAgent, '_check_hunk_results', check):
+                outcome, calls, _ = self.execute(fx, response, max_rounds=2, max_attempts=5, extras=[
+                    (declaration, write_counter(PARTIAL)),
+                    (declaration, write_counter(PARTIAL)),
+                    (declaration, write_counter(PARTIAL)),
+                    (declaration, write_counter(PARTIAL)),
+                    (declaration, write_counter(FIXED)),
+                ])
+            self.assertEqual(outcome['status'], 'PATCH_UNVERIFIED', outcome.get('repository_errors'))
+            self.assertEqual(outcome['execution_budget']['consumed']['candidate_turns'], 5)
+            self.assertEqual(sum(not call['read_only'] for call in calls), 5)
+            first, second = [json.loads(Path(row['record']).read_text()) for row in outcome['rounds']]
+            self.assertEqual(second['migration_only_restart']['previous_round'], 'r01')
+            first_child, second_child = [json.loads((Path(row['record']).parent / 'repositories/repo/run.json').read_text())
+                                         for row in outcome['rounds']]
+            self.assertEqual(first_child['completion_blocked_by'], 'REPEATED_ERROR_NO_PROGRESS')
+            # The restart round starts without r01's strikes and reaches the repair strategy.
+            self.assertNotIn('migration:repo', streaks_at_restart)
+            self.assertEqual([row['strategy'] for row in second_child['attempts']],
+                             ['verify_and_complete', 'focused_repair', 'repair'])
+            self.assertNotIn('completion_blocked_by', second_child)
+            self.assertEqual(second['patches']['repo']['replay'], 'pass')
+
     def test_out_of_scope_focused_attempt_returns_to_the_saved_candidate(self):
         from aosp_agent.engine import AospBackportAgent
         from engine_fixtures import PARTIAL
