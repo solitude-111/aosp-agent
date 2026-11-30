@@ -68,6 +68,10 @@ class FocusedRetryTest(unittest.TestCase):
             self.assertFalse(agent._focused_retry_stays_in_scope(focus, diff(PATH, BASELINE, out_of_scope)))
             row['reconsider_locations'] = [protected]
             self.assertIsNone(agent._focused_retry(claims, patch))
+            del row['reconsider_locations']
+            row['control_flow_obligations'] = {'obligations': [
+                {'local_proof': {'status': 'GUARD_UNPROVEN'}}]}
+            self.assertIsNone(agent._focused_retry(claims, patch))
 
 class CppEquivalentCoverageTest(unittest.TestCase):
     def test_compact_cpp_review_keeps_excerpts_missing_from_scoped_diff(self):

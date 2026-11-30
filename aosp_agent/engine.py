@@ -1626,6 +1626,11 @@ class AospBackportAgent(CausalityChecks):
         if (not 1 <= len(failed) <= 2 or len(claims['contradictions']) != len(failed)
                 or any('mapping' not in row or row.get('reconsider_locations') for row in failed)):
             return None
+        # A guard with unproven binding can require a different import or
+        # dependency. The ordinary retry can inspect and use the full admitted scope.
+        if any(obligation.get('local_proof', {}).get('status') == 'GUARD_UNPROVEN'
+               for row in failed for obligation in row.get('control_flow_obligations', {}).get('obligations', [])):
+            return None
         hunks = split_hunks(patch)
         edits = self.mapping_plan.targets(self.mapping_repository)
         ranges, snapshots, modes = [], {}, {}
@@ -2055,7 +2060,13 @@ class AospBackportAgent(CausalityChecks):
             previous_patch_shas: list[str] = []
             focus = None
             focused_used = False
-            for attempt, level in enumerate(plan, 1):
+            attempt = level_index = 0
+            while attempt < candidate_limit and level_index < len(plan):
+                attempt += 1
+                level = plan[level_index]
+                strategy = 'focused_repair' if focus is not None else level['strategy']
+                if focus is None:
+                    level_index += 1
                 self._finish_candidate_attempt(self.record.get('status', 'COMPLETED'))
                 self.record["attempt"] = attempt
                 if focus is not None:
@@ -2084,8 +2095,8 @@ class AospBackportAgent(CausalityChecks):
                 retry = {"attempt": attempt, "patch_sha256": None}
                 self.record.setdefault("backport_reports", [])
                 self.record["attempts"].append(
-                    {"index": attempt, "strategy": level["strategy"], "turn_id": None,
-                     "patch_sha256": None})
+                    {"index": attempt, "strategy": strategy, "turn_id": None, "patch_sha256": None})
+                no_progress = None
                 try:
                     with ExitStack() as focused_context:
                         attempt_runtime = runtime
@@ -2097,11 +2108,13 @@ class AospBackportAgent(CausalityChecks):
                             self._event('focused_migration_retry', candidate_id=focus['candidate'],
                                         regions=[{k: row[k] for k in ('path', 'start', 'end')} for row in focus['ranges']],
                                         prompt_bytes=len(prompt.encode()))
-                        self._begin_candidate_attempt('model', strategy=level['strategy'], runtime=attempt_runtime)
-                        result = self._turn(attempt_runtime, prompt, read_only=False,
-                                            phase=f"backport_{level['strategy']}")
+                        self._begin_candidate_attempt('model', strategy=strategy, runtime=attempt_runtime)
+                        result = self._turn(attempt_runtime, prompt, read_only=False, phase=f'backport_{strategy}')
                     if focus is not None:
                         current = self._render_patch()
+                        if not current.strip() or current == focus['patch']:
+                            no_progress = 'UNCHANGED' if current.strip() else 'EMPTY'
+                            raise CandidateRejected('focused retry made no progress', feedback=focus['finding'])
                         if not self._focused_retry_stays_in_scope(focus, current):
                             raise CandidateRejected('focused retry changed code outside the failed regions',
                                 feedback='The previous candidate was restored. Continue with the ordinary retry.')
@@ -2123,15 +2136,21 @@ class AospBackportAgent(CausalityChecks):
                     # A rejected workspace (wrong file edited) is model
                     # feedback, not a fatal condition: the ladder retries
                     # with the exact audit contradiction.
-                    self.record["backport_reports"].append("")
+                    self.record["backport_reports"].append(result.get('final_response', '') if no_progress else '')
                     self.record["status"] = "VALIDATION_FAILED"
-                    self._event("patch_export_rejected", attempt=attempt, error=str(exc))
-                    blocked_by = ("FOCUSED_REPAIR_SCOPE" if focus is not None else
+                    if no_progress:
+                        retry['patch_sha256'] = self.record['patch_sha256']
+                        self.record['attempts'][-1].update(turn_id=result.get('turn_id'),
+                            patch_sha256=retry['patch_sha256'], focused_outcome=no_progress)
+                        self._event('focused_repair_no_progress', attempt=attempt, outcome=no_progress)
+                    else:
+                        self._event("patch_export_rejected", attempt=attempt, error=str(exc))
+                    blocked_by = ("HUNK_LEDGER" if no_progress else "FOCUSED_REPAIR_SCOPE" if focus is not None else
                                   "NEW_FILE_INTEGRATION" if isinstance(exc, CandidateRejected)
                                   else "PATCH_EXPORT")
                     self.record["attempt_verifications"][str(attempt)] = {
                         "status": "NOT_RUN", "blocked_by": blocked_by,
-                        "patch_sha256": None, "commands": []}
+                        "patch_sha256": retry["patch_sha256"], "commands": []}
                     self.record["final_verification"] = self.record["attempt_verifications"][str(attempt)]
                     retry["blocked_by"] = blocked_by
                     retry["finding"] = (exc.feedback if isinstance(exc, CandidateRejected) else
@@ -2143,6 +2162,8 @@ class AospBackportAgent(CausalityChecks):
                     subjects = ({'rejected_paths': sorted(row['path'] for row in audit.get('rejected', []))}
                                 if isinstance(exc, CandidateRejected) else
                                 {'unexpected_paths': json.loads((self.run_dir / 'diff-audit.json').read_text())['unexpected_files']})
+                    if no_progress:
+                        subjects = focus['failure_subjects']
                     focus = None
                     if self._migration_repeated_error(blocked_by, subjects):
                         return
@@ -2209,6 +2230,16 @@ class AospBackportAgent(CausalityChecks):
                         "status": "NOT_RUN", "blocked_by": "HUNK_LEDGER",
                         "patch_sha256": self.record["patch_sha256"], "commands": []}
                     self.record["final_verification"] = self.record["attempt_verifications"][str(attempt)]
+                    subjects = {'coverage': {key: claims['coverage'][key] for key in
+                                             ('missing', 'duplicate', 'unexpected')},
+                                'missing_declaration': claims['missing_declaration']}
+                    if obligation_review:
+                        subjects['obligations'] = sorted((row['id'], entry['id'], entry['verdict'])
+                            for row in obligation_review.get('obligations', [])
+                            for entry in row.get('paths', []) if entry['verdict'] in ('unresolved', 'remap'))
+                    else:
+                        subjects['contradictions'] = sorted(claims['contradictions'])
+                    repeated_error = self._migration_repeated_error('HUNK_LEDGER', subjects)
                     if claims.get('citation_errors_only'):
                         self.record.update(status='INCONCLUSIVE', completion_blocked_by='COVERAGE_REVIEW_UNRESOLVED')
                         return
@@ -2244,20 +2275,13 @@ class AospBackportAgent(CausalityChecks):
                         if execution is None and (obligation_failures >= 3 or repeated):
                             self.record['obligation_repairs_exhausted'] = True
                             return
-                    subjects = {'coverage': {key: claims['coverage'][key] for key in
-                                             ('missing', 'duplicate', 'unexpected')},
-                                'missing_declaration': claims['missing_declaration']}
-                    if obligation_review:
-                        subjects['obligations'] = sorted((row['id'], entry['id'], entry['verdict'])
-                            for row in obligation_review.get('obligations', [])
-                            for entry in row.get('paths', []) if entry['verdict'] in ('unresolved', 'remap'))
-                    else:
-                        subjects['contradictions'] = sorted(claims['contradictions'])
-                    if not focused_used and attempt < len(plan):
-                        focus = self._focused_retry(claims, patch)
-                    if focus is None and self._migration_repeated_error('HUNK_LEDGER', subjects):
+                    if repeated_error:
                         self.record['obligation_repairs_exhausted'] = bool(obligation_review)
                         return
+                    if not focused_used and level_index < len(plan) and attempt < candidate_limit:
+                        focus = self._focused_retry(claims, patch)
+                        if focus is not None:
+                            focus.update(finding=retry['finding'], failure_subjects=subjects)
                     continue
                 if not verify:
                     self.record.update(status="PATCH_UNVERIFIED", final_verification={"status": "NOT_REQUESTED", "commands": []},
