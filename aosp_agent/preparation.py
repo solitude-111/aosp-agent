@@ -396,6 +396,10 @@ class PreparationManager:
         self.local_ref_queries, self.remote_ref_queries = 0, 0
         self.active = None
         self.accounting_path = None
+        self.accounting_row = None
+        self.accounting_input_sha256 = None
+        self._accounting_rows = None
+        self.batch_budget = None
         self._git_bin = shutil.which('git')
         if not self._git_bin: raise PreparationBlocked('GIT_UNAVAILABLE', 'Git executable is unavailable')
 
@@ -407,33 +411,57 @@ class PreparationManager:
         return cls(config, **kwargs)
 
     def _save_accounting(self, reserved_seconds=0):
-        if self.accounting_path:
-            write_receipt(self.accounting_path, {'version': 1, 'config_sha256': config_digest(self.config),
-                'fetches': self.fetches, 'ref_queries': self.ref_queries,
-                'local_ref_queries': self.local_ref_queries, 'remote_ref_queries': self.remote_ref_queries,
-                'seconds_used': self.seconds_used, 'reserved_seconds': reserved_seconds})
+        if self.accounting_path is None:
+            return
+        state = {'fetches': self.fetches, 'ref_queries': self.ref_queries,
+                 'local_ref_queries': self.local_ref_queries, 'remote_ref_queries': self.remote_ref_queries,
+                 'seconds_used': self.seconds_used, 'reserved_seconds': reserved_seconds}
+        policy = config_digest(self.config)
+        if self._accounting_rows is None:
+            receipt = {'version': 1, 'config_sha256': policy, **state}
+        else:
+            if self.accounting_row is not None:
+                self._accounting_rows[str(self.accounting_row)] = state
+            receipt = {'version': 2, 'config_sha256': policy,
+                       'input_sha256': self.accounting_input_sha256, 'rows': self._accounting_rows}
+        write_receipt(self.accounting_path, receipt)
 
-    def _load_accounting(self, path, *, existing=False):
+    def _load_accounting(self, path, *, existing=False, input_sha256=None, row=None, new_row=False):
         self.accounting_path = Path(path).resolve()
+        self.accounting_row, self.accounting_input_sha256 = row, input_sha256
+        self._accounting_rows = None if input_sha256 is None else {}
         if existing and not self.accounting_path.is_file():
             raise PreparationBlocked('PREPARATION_ACCOUNTING_UNAVAILABLE', 'saved preparation accounting is missing')
+        state = {}
         if self.accounting_path.exists():
             state = json.loads(self.accounting_path.read_text())
             if state.get('config_sha256') != config_digest(self.config):
                 raise PreparationBlocked('PREPARATION_CONFIG_CHANGED', 'preparation accounting policy changed')
-            self.fetches = state['fetches']
-            self.ref_queries = state.get('ref_queries', 0)
-            self.local_ref_queries = state.get('local_ref_queries', 0)
-            self.remote_ref_queries = state.get('remote_ref_queries', self.ref_queries)
-            self.seconds_used = state['seconds_used'] + state.get('reserved_seconds', 0)
+            if input_sha256 is not None:
+                if state.get('version') != 2 or state.get('input_sha256') != input_sha256:
+                    raise PreparationBlocked('PREPARATION_ACCOUNTING_UNAVAILABLE', 'preparation accounting input changed')
+                self._accounting_rows = state['rows']
+                if row is not None and str(row) not in self._accounting_rows and not new_row:
+                    raise PreparationBlocked('PREPARATION_ACCOUNTING_UNAVAILABLE', 'saved row accounting is missing')
+                state = self._accounting_rows.get(str(row), {})
+            elif state.get('version') != 1:
+                raise PreparationBlocked('PREPARATION_ACCOUNTING_UNAVAILABLE', 'saved preparation accounting format changed')
+        self.fetches = state.get('fetches', 0)
+        self.ref_queries = state.get('ref_queries', 0)
+        self.local_ref_queries = state.get('local_ref_queries', 0)
+        self.remote_ref_queries = state.get('remote_ref_queries', self.ref_queries)
+        self.seconds_used = state.get('seconds_used', 0) + state.get('reserved_seconds', 0)
         self._save_accounting()
+
+    def _case_limit(self, kind, message):
+        return (PreparationError if self.accounting_row is not None else PreparationBlocked)(kind, message)
 
     def _resources(self):
         cache = Path(self.config['cache_root']); cache.mkdir(parents=True, exist_ok=True)
         if shutil.disk_usage(cache).free < self.policy['min_free_bytes']:
             raise PreparationBlocked('DISK_SPACE_LOW', 'shared disk free space is below the configured reserve')
         if self.seconds_used >= self.policy['max_seconds']:
-            raise PreparationBlocked('PREPARATION_TIME_LIMIT', 'controller preparation time limit exhausted')
+            raise self._case_limit('PREPARATION_TIME_LIMIT', 'controller preparation time limit exhausted')
 
     def _cache_bytes(self):
         total = 0
@@ -465,6 +493,8 @@ class PreparationManager:
                 'resource.setrlimit(resource.RLIMIT_FSIZE,(n,n)); os.execv(sys.argv[2],sys.argv[2:])',
                 str(self.policy['max_fetch_file_bytes']), *command]
         limit = min(timeout, self.policy['max_seconds'] - self.seconds_used)
+        if self.batch_budget is not None:
+            limit = min(limit, self.batch_budget.remaining_seconds())
         read_budget = ReadBudget(seconds=limit + 5, output_bytes=2 * max_output,
                                  tracks_investigation=False)
         if read_budget.ledger is not None:
@@ -531,7 +561,7 @@ class PreparationManager:
         if not self.policy['allow_fetch']:
             raise PreparationError('OBJECTS_UNAVAILABLE', 'required objects are missing and controller fetch is disabled')
         if self.fetches >= self.policy['max_fetches']:
-            raise PreparationBlocked('FETCH_LIMIT', 'bounded controller fetch count exhausted')
+            raise self._case_limit('FETCH_LIMIT', 'bounded controller fetch count exhausted')
         if self._cache_bytes() >= self.policy['max_cache_bytes']:
             raise PreparationBlocked('CACHE_CAPACITY_EXCEEDED', 'managed object cache has reached its configured size limit')
         self.fetches += 1
@@ -638,7 +668,7 @@ class PreparationManager:
     def _claim_ref_query(self, source):
         self._resources()
         if self.ref_queries >= self.policy['max_ref_queries']:
-            raise PreparationBlocked('REF_QUERY_LIMIT', 'bounded controller reference query count exhausted')
+            raise self._case_limit('REF_QUERY_LIMIT', 'bounded controller reference query count exhausted')
         self.ref_queries += 1
         if source == 'local': self.local_ref_queries += 1
         else: self.remote_ref_queries += 1
@@ -912,26 +942,45 @@ class PreparationManager:
             raise BuildEnvironmentBlocked('shared checkout contains projects outside the fixed manifest: ' + ', '.join(extra[:20]))
         prepared.environment['profile_gaps'] = []
 
-    def freeze_inputs(self, lines, run_dir, *, frozen_receipt=None, accounting_root=None, require_existing=False):
+    def freeze_inputs(self, lines, run_dir, *, frozen_receipt=None, accounting_root=None, require_existing=False,
+                      per_row=False):
         """Freeze all named manifest/branch refs once, before running any model."""
         path = Path(frozen_receipt).resolve() if frozen_receipt else Path(run_dir) / 'preparation-frozen.json'
         accounting = Path(accounting_root).resolve() if accounting_root is not None else path.parent
-        self._load_accounting(accounting / 'preparation-budget.json', existing=require_existing or path.exists())
+        if per_row and not frozen_receipt:
+            path = accounting / 'preparation-frozen.json'
         input_digest = digest(lines)
-        if path.exists():
-            saved = json.loads(path.read_text())
+        ledger = accounting / 'preparation-budget.json'
+        self._load_accounting(ledger, existing=require_existing or path.exists(),
+                              input_sha256=input_digest if per_row else None)
+        progress = accounting / 'preparation-freeze-progress.json'
+        self.frozen, self.freeze_errors, self.freeze_row_errors, self.ref_advertisements = {}, {}, {}, {}
+        saved_path = path if path.exists() else progress
+        if saved_path.exists():
+            saved = json.loads(saved_path.read_text())
             if saved['config_sha256'] != config_digest(self.config) or saved.get('input_sha256') != input_digest:
                 raise PreparationBlocked('PREPARATION_CONFIG_CHANGED', 'preparation policy differs from saved batch')
             self.frozen = saved['revisions']
             self.freeze_errors = saved.get('errors', {})
+            self.freeze_row_errors = saved.get('row_errors', {})
             self.ref_advertisements = saved.get('ref_advertisements', {})
-            return str(path)
-        errors = {}
-        ref_memo = {}
+            if saved_path == path:
+                return str(path)
+        ref_memo = {(item['origin'], item['requested_revision']): (item['resolved_oid'], key)
+                    for key, item in self.ref_advertisements.items()}
+        receipt = {'version': 1, 'config_sha256': config_digest(self.config), 'input_sha256': input_digest,
+                   'revisions': self.frozen, 'errors': self.freeze_errors,
+                   'ref_advertisements': self.ref_advertisements}
+        if per_row:
+            receipt['row_errors'] = self.freeze_row_errors
         for number, line in lines:
             try: task = RuntimeInput.parse(json.loads(line))
             except (ValueError, TypeError): continue  # Existing batch preserves invalid rows.
-            if task.target_revision in self.frozen or task.target_revision in errors: continue
+            if per_row:
+                self._load_accounting(ledger, existing=True, input_sha256=input_digest, row=number, new_row=True)
+            if (task.target_revision in self.frozen or task.target_revision in self.freeze_errors
+                    or str(number) in self.freeze_row_errors):
+                continue
             try:
                 source = Path(self.config['source_root'])
                 original = source / '.repo/manifests'
@@ -957,15 +1006,25 @@ class PreparationManager:
                     'target_object_verification': 'DEFERRED_UNTIL_MATERIALIZATION'}
                 self.frozen[task.target_revision] = {'projects': projects, 'provenance': provenance,
                                                    'manifest_files': manifest_files}
+            except RecoveryBlocked:
+                raise
             except PreparationError as exc:
-                errors[task.target_revision] = {'kind': exc.kind, 'message': str(exc)}
+                self._record_freeze_error(task, number, per_row, exc.kind, str(exc))
+                if per_row:
+                    ref_memo = {key: observed for key, observed in ref_memo.items()
+                                if not isinstance(observed, PreparationError)}
             except (ValueError, subprocess.SubprocessError) as exc:
-                errors[task.target_revision] = {'kind': 'TARGET_MANIFEST_INVALID', 'message': str(exc)[:1000]}
-        self.freeze_errors = errors
-        write_receipt(path, {'version': 1, 'config_sha256': config_digest(self.config), 'input_sha256': input_digest,
-                            'revisions': self.frozen, 'errors': errors,
-                            'ref_advertisements': self.ref_advertisements})
+                self._record_freeze_error(task, number, per_row, 'TARGET_MANIFEST_INVALID', str(exc)[:1000])
+            if per_row:
+                write_receipt(progress, receipt)
+        write_receipt(path, receipt)
+        if per_row:
+            progress.unlink(missing_ok=True)
         return str(path)
+
+    def _record_freeze_error(self, task, number, per_row, kind, message):
+        errors, key = (self.freeze_row_errors, str(number)) if per_row else (self.freeze_errors, task.target_revision)
+        errors[key] = {'kind': kind, 'message': message}
 
     def _overlay_roots(self):
         result = [(self.config['source_root'], 'source')]
@@ -994,9 +1053,13 @@ class PreparationManager:
             self.active = None
             raise
 
-    def prepare(self, task, row_dir):
-        if task.target_revision not in self.frozen:
-            error = getattr(self, 'freeze_errors', {}).get(task.target_revision, {})
+    def prepare(self, task, row_dir, *, row=None):
+        if row is not None:
+            self._load_accounting(self.accounting_path, existing=True,
+                                  input_sha256=self.accounting_input_sha256, row=row)
+        error = (getattr(self, 'freeze_row_errors', {}).get(str(row))
+                 or getattr(self, 'freeze_errors', {}).get(task.target_revision, {}))
+        if error or task.target_revision not in self.frozen:
             raise PreparationError(error.get('kind', 'TARGET_REVISION_UNAVAILABLE'), error.get('message', 'target manifest could not be frozen'))
         frozen = self.frozen[task.target_revision]
         donor_map = {}
@@ -1057,6 +1120,8 @@ class PreparationManager:
             'config_sha256': config_digest(self.config), 'frozen': frozen, 'donor_map': donor_map,
             'preparation_accounting': str(self.accounting_path) if self.accounting_path else None,
             'layer_root': str(layer), 'environment': environment, 'state': 'PREPARED', 'materialized': []}
+        if row is not None:
+            record.update(preparation_row=row, preparation_input_sha256=self.accounting_input_sha256)
         prepared = PreparedCase(self, task, row_dir / 'preparation.json', record, donor_map)
         prepared.save()
         self._activate(prepared)
@@ -1118,7 +1183,7 @@ class PreparationManager:
         self.active = None
 
     @contextmanager
-    def activate_receipt(self, path):
+    def activate_receipt(self, path, *, row=None, accounting_path=None):
         path = Path(path).resolve()
         record = json.loads(path.read_text())
         if record.get('state') == 'RESTORE_BLOCKED' or record.get('restoration') == 'UNVERIFIED':
@@ -1130,11 +1195,15 @@ class PreparationManager:
         if layer != expected or record['environment']['source_root'] != self.config['source_root']:
             raise PreparationBlocked('ISOLATION_RECEIPT_INVALID', 'saved layer is outside configured isolation root')
         prepared = PreparedCase(self, None, path, record, record['donor_map'])
-        if record.get('preparation_accounting'):
-            accounting = Path(record['preparation_accounting']).resolve()
-            if not accounting.is_relative_to(Path(self.config['run_root'])):
+        saved_accounting = record.get('preparation_accounting')
+        if saved_accounting or row is not None:
+            accounting = Path(saved_accounting or '').resolve()
+            if (not accounting.is_relative_to(Path(self.config['run_root']))
+                    or accounting_path is not None and accounting != Path(accounting_path).resolve()
+                    or row is not None and record.get('preparation_row') != row):
                 raise PreparationBlocked('ISOLATION_RECEIPT_INVALID', 'preparation accounting escapes run root')
-            self._load_accounting(accounting, existing=True)
+            self._load_accounting(accounting, existing=True, row=record.get('preparation_row'),
+                                  input_sha256=record.get('preparation_input_sha256'))
         self._activate(prepared)
         try:
             yield prepared

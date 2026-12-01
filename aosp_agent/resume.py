@@ -360,6 +360,9 @@ def resume_batch(record_path, *, runtime_factory=None, preparer=None):
                     'INCONCLUSIVE', 'VALIDATION_FAILED', 'MIGRATION_INCOMPLETE', 'PATCH_UNVERIFIED'}
         for row in record['rows']:
             row = dict(row)
+            expected_row = root / f"row-{row['line']:04}" / 'run.json'
+            if Path(row['record']).resolve() != expected_row:
+                raise RecoveryBlocked('saved row output is outside its batch lineage')
             execution = Path(row.get('execution_record') or Path(row['record']).parent / 'execution/run.json')
             if row.get('execution_record') and not execution.is_file():
                 raise RecoveryBlocked('prior row execution record is missing: ' + str(execution))
@@ -371,7 +374,10 @@ def resume_batch(record_path, *, runtime_factory=None, preparer=None):
                 receipt = row.get('preparation_receipt') or actual.get('preparation_receipt')
                 if spec.get('preparation_config') and not receipt:
                     raise RecoveryBlocked('isolated row is missing its saved preparation receipt')
-                with preparer.activate_receipt(receipt) if receipt and preparer else nullcontext():
+                preparation = (preparer.activate_receipt(receipt, row=row['line'],
+                    accounting_path=Path(accounting_root) / 'preparation-budget.json')
+                    if receipt and preparer else nullcontext())
+                with preparation:
                     for old_path, _, _ in child_chain:
                         verify_stopped_sources(old_path.parent)
                 if receipt:

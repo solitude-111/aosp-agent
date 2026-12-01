@@ -109,7 +109,7 @@ class OutputBudget:
             if value.get('parent_root'):
                 OutputBudget(value['parent_root']).check()
             if value['exhausted']:
-                error = CaseOutputBudgetExceeded if value.get('parent_root') else OutputBudgetExceeded
+                error = _exhaustion_type(value)
                 raise error('managed output budget exhausted; no new work is permitted')
 
     def exhausted_owner(self):
@@ -148,7 +148,7 @@ class OutputBudget:
                     self._save(value)
                 if control:
                     return False  # The persistent exhausted state remains authoritative.
-                error = CaseOutputBudgetExceeded if value.get('parent_root') else OutputBudgetExceeded
+                error = _exhaustion_type(value)
                 raise error('managed output budget exhausted before writing ' + path.name)
             if value.get('parent_root'):
                 admitted = OutputBudget(value['parent_root']).write(path, data, control=control, _reserve_only=True)
@@ -179,7 +179,11 @@ def find_budget(path):
     return None
 
 
-def create_budget(root, limit=DEFAULT_LIMIT, *, independent=False):
+def _exhaustion_type(state):
+    return CaseOutputBudgetExceeded if state.get('case_scoped') or state.get('parent_root') else OutputBudgetExceeded
+
+
+def create_budget(root, limit=DEFAULT_LIMIT, *, independent=False, case_scoped=False, previous=None):
     if type(limit) is not int or not 128 * 1024 <= limit <= 1024 ** 4:
         raise ValueError('max_output_bytes must be between 128 KiB and 1 TiB')
     root = Path(root).resolve()
@@ -195,6 +199,13 @@ def create_budget(root, limit=DEFAULT_LIMIT, *, independent=False):
                  normal_reserved=0, control_reserved=0, exhausted=False)
     if inherited is not None:
         value['parent_root'] = str(inherited.root)
+    if case_scoped:
+        value['case_scoped'] = True
+    if previous is not None:
+        saved = OutputBudget(previous).data()
+        if not saved.get('case_scoped') or saved['limit'] != limit:
+            raise OutputBudgetUnavailable('saved row output budget does not match the current policy')
+        value.update({key: saved[key] for key in ('normal_reserved', 'control_reserved', 'exhausted')})
     _atomic(root / STATE, (json.dumps(value) + '\n').encode())
     return OutputBudget(root)
 
@@ -225,8 +236,10 @@ def write_text(path, text, *, append=False, budget=None):
 def _blocked_record(value, budget):
     # Delivery stays blocked. The controller's confirmed baseline decision is
     # independent of the later failure to persist migration output.
-    reason = 'CASE_OUTPUT_BUDGET_EXHAUSTED' if budget.data().get('parent_root') else 'OUTPUT_BUDGET_EXHAUSTED'
-    essential = dict(status='BLOCKED', impact_decision='UNKNOWN', delivery_status='BLOCKED',
+    reason = _exhaustion_type(budget.data()).kind
+    row_exhausted = reason == 'CASE_OUTPUT_BUDGET_EXHAUSTED' and 'line' in value
+    essential = dict(status='INCONCLUSIVE' if row_exhausted else 'BLOCKED',
+                     impact_decision='UNKNOWN', delivery_status='BLOCKED',
                      completion_blocked_by=reason, record_compacted=True, output_budget=budget.data())
     if 'verdict' in value:
         essential['verdict'] = 'ERROR'
@@ -248,7 +261,7 @@ def _blocked_record(value, budget):
         if migration['status'] not in ('NOT_STARTED', 'NOT_REQUESTED', 'NOT_REQUIRED'):
             migration = {'status': 'INTERRUPTED', **essential.get('budget_interruption', {'reason': reason})}
         essential['migration'] = migration
-    keep = ('task_id', 'cve', 'execution', 'execution_path', 'input_sha256', 'input_patch_sha256',
+    keep = ('line', 'task_id', 'cve', 'execution', 'execution_path', 'input_sha256', 'input_patch_sha256',
             'resume_input_sha256', 'resumed_from', 'resumed_to', 'active_round_record', 'final_round_record',
             'row_count', 'counts', 'remaining_rows', 'source_guard', 'cancellation_source_guard',
             'investigation_budget', 'stage_read_usage')

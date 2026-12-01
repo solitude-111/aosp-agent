@@ -660,10 +660,14 @@ class ProjectFirstAgent:
                 controller.record.update(status='CANCELLED', impact_decision='UNKNOWN', completion_blocked_by='CANCELLED_BY_USER')
                 controller._save()
         except Exception as exc:
-            if getattr(exc, 'kind', None) == 'TIMEOUT':
+            kind = getattr(exc, 'kind', None)
+            if kind == 'TIMEOUT':
                 self.record.update(budget_interruption={'stage': self.record['stage'], 'reason': 'MODEL_TIMEOUT'},
                                    completion_blocked_by='MODEL_TIMEOUT')
-            self.record.update(status='FAILED', error={'type': type(exc).__name__, 'message': str(exc)[:2000]})
+            error = {'type': type(exc).__name__, 'message': str(exc)[:2000]}
+            if kind is not None:
+                error['kind'] = kind
+            self.record.update(status='FAILED', error=error)
         self._save()
         return self.record
 

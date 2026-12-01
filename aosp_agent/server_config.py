@@ -111,7 +111,7 @@ def validate_config(raw):
         raise ValueError('unknown batch limit')
     if any(type(v) is not int or v <= 0 for v in limits.values()):
         raise ValueError('batch limits must be positive integers')
-    config['batch_limits'] = {'max_output_bytes': 1024**3, **limits}
+    config['batch_limits'] = limits
     retry = config.get('retry_policy', {'max_terminal_retries': 1})
     if (not isinstance(retry, dict) or set(retry) != {'max_terminal_retries'}
             or type(retry['max_terminal_retries']) is not int or retry['max_terminal_retries'] < 0):

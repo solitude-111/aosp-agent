@@ -570,6 +570,17 @@ class TargetAdvertisementTest(TestCase):
 
 
 class BatchBudgetTest(TestCase):
+    def test_no_implicit_batch_model_or_time_limit(self):
+        with GitFixture() as f:
+            budget = BatchBudget(f.run_root, limits={'min_free_bytes': 1})
+            with budget._locked() as state:
+                state['model_calls'] = 1000
+                state['started_at'] = 0
+                budget._save(state)
+            self.assertEqual(budget.remaining_seconds(), float('inf'))
+            budget.admit_model()
+            self.assertEqual(budget.snapshot()['model_calls'], 1001)
+
     def test_deleted_budget_cannot_reset(self):
         from aosp_agent.lifecycle import RecoveryBlocked
         with GitFixture() as f:

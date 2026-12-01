@@ -241,7 +241,8 @@ class OutputBudgetTest(unittest.TestCase):
                 self.fail('exhausted model should not be created')
             runner = RuntimeBatch(path, fx.source_root, fx.run_root, fx.root / 'donors',
                 donor_map={entrypoints.ORIGIN: str(fx.repo)}, runtime_factory=factory,
-                agent_options={'repository_keys': ['repo'], 'max_output_bytes': 4 * 1024 * 1024})
+                batch_output_bytes=4 * 1024 * 1024,
+                agent_options={'repository_keys': ['repo'], 'max_output_bytes': 12 * 1024 * 1024})
             result = runner.run()
             self.assertEqual(result['status'], 'BLOCKED')
             self.assertEqual(len(result['rows']), 1)
@@ -249,6 +250,39 @@ class OutputBudgetTest(unittest.TestCase):
             self.assertFalse((runner.run_dir / 'row-0002').exists())
             self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
             self.assertEqual(json.loads((runner.run_dir / 'batch-status.json').read_text())['status'], 'BLOCKED')
+
+    def test_case_output_exhaustion_allows_later_rows(self):
+        from aosp_agent.runtime_batch import RuntimeBatch
+        with GitFixture() as fx:
+            entrypoints.manifest(fx)
+            path = fx.root / 'input.jsonl'
+            path.write_text(json.dumps(entrypoints.row(fx)) + '\n' + '{}\n')
+
+            def factory(**kwargs):
+                write_bytes(kwargs['events_path'], b'x' * (8 * 1024 * 1024))
+                self.fail('exhausted model should not be created')
+
+            runner = RuntimeBatch(path, fx.source_root, fx.run_root, fx.root / 'donors',
+                donor_map={entrypoints.ORIGIN: str(fx.repo)}, runtime_factory=factory,
+                agent_options={'repository_keys': ['repo'], 'max_output_bytes': 4 * 1024 * 1024})
+            result = runner.run()
+            self.assertEqual(result['status'], 'COMPLETED', result)
+            self.assertEqual([row['status'] for row in result['rows']], ['INCONCLUSIVE', 'FAILED'])
+            self.assertEqual(result['rows'][0]['completion_blocked_by'], 'CASE_OUTPUT_BUDGET_EXHAUSTED')
+
+    def test_resumed_case_output_carries_its_own_prior_consumption(self):
+        from aosp_agent.output_budget import CaseOutputBudgetExceeded
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            original, resumed = root / 'original', root / 'resumed'
+            original.mkdir()
+            resumed.mkdir()
+            create_budget(original, 131072, case_scoped=True)
+            write_bytes(original / 'handoff', b'x' * 60000)
+            budget = create_budget(resumed, 131072, case_scoped=True, previous=original)
+            self.assertEqual(budget.data()['normal_reserved'], 60000)
+            with self.assertRaises(CaseOutputBudgetExceeded):
+                write_bytes(resumed / 'payload', b'x' * 60000)
 
     def test_real_build_restores_before_verification_log_exhausts_budget(self):
         from aosp_agent.engine import AospBackportAgent

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -20,8 +21,8 @@ class BatchBudgetExceeded(RecoveryBlocked):
 
 
 class BatchBudget:
-    DEFAULTS = {'max_model_calls': 1000, 'max_seconds': 86400,
-                'max_output_bytes': 1024**3, 'min_free_bytes': 2 * 1024**3}
+    LIMITS = {'max_model_calls', 'max_seconds', 'max_output_bytes', 'min_free_bytes'}
+    DEFAULT_MIN_FREE_BYTES = 2 * 1024**3
 
     def __init__(self, root, *, limits=None, output_root=None, existing=False):
         self.root = Path(root).resolve()
@@ -29,8 +30,8 @@ class BatchBudget:
             raise RecoveryBlocked('saved shared batch budget is missing; resumption cannot reset consumption')
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / 'batch-resource-budget.json'
-        self.limits = {**self.DEFAULTS, **(limits or {})}
-        if set(self.limits) != set(self.DEFAULTS) or any(type(v) is not int or v <= 0 for v in self.limits.values()):
+        self.limits = {'min_free_bytes': self.DEFAULT_MIN_FREE_BYTES, **(limits or {})}
+        if set(self.limits) - self.LIMITS or any(type(v) is not int or v <= 0 for v in self.limits.values()):
             raise ValueError('invalid shared batch limits')
         with self._locked() as state:
             if not state:
@@ -61,6 +62,8 @@ class BatchBudget:
         write_receipt(self.path, state)
 
     def remaining_seconds(self):
+        if 'max_seconds' not in self.limits:
+            return math.inf
         with self._locked() as state:
             remaining = state['limits']['max_seconds'] - max(0, time.time() - state['started_at'])
         if remaining <= 0: raise BatchBudgetExceeded('BATCH_TIME_BUDGET_EXHAUSTED')
@@ -69,7 +72,8 @@ class BatchBudget:
     def admit_model(self):
         self.check()
         with self._locked() as state:
-            if state['model_calls'] >= state['limits']['max_model_calls']:
+            limit = self.limits.get('max_model_calls')
+            if limit is not None and state['model_calls'] >= limit:
                 raise BatchBudgetExceeded('BATCH_MODEL_BUDGET_EXHAUSTED')
             state['model_calls'] += 1  # Persist before launching; failed admission is not refunded.
             self._save(state)
@@ -78,6 +82,9 @@ class BatchBudget:
         self.remaining_seconds()
         if shutil.disk_usage(self.root).free < self.limits['min_free_bytes']:
             raise BatchBudgetExceeded('DISK_SPACE_LOW')
+        maximum = self.limits.get('max_output_bytes')
+        if maximum is None:
+            return 0
         with self._locked() as state:
             roots = [Path(p) for p in state['output_roots']]
         # Sum managed payload counters, not working trees or build output. Child
@@ -92,7 +99,7 @@ class BatchBudget:
         size = 0
         for state in owners.values():
             size += state['normal_reserved'] + state['control_reserved']
-        if size > self.limits['max_output_bytes']:
+        if size > maximum:
             raise BatchBudgetExceeded('BATCH_OUTPUT_BUDGET_EXHAUSTED')
         return size
 
