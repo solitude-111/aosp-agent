@@ -239,15 +239,43 @@ Use UNKNOWN if the proof is incomplete. Do not edit source or change the origina
 '''
 
 
-def review_exclusions(controller, assessment, inventory, attempt):
+def review_exclusions(controller, assessment, inventory, attempt, *, initial_impact=None):
     """Challenge exclusions independently and correct grounding in the same session."""
     if not any(u['status'] in ('NOT_AFFECTED', 'ALREADY_FIXED') for u in assessment['units']):
         return
     from .diff_engine import _write
+    from .execution_budget import model_context
+    from .retrieval import BudgetExceeded, exclusion_review_budget
+    from .sdk_runtime import CodexRuntimeError
+
     name = f'exclusion-review-{attempt}'
     path = controller.run_dir / f'{name}.json'
-    entry = {'attempt': attempt, 'file': path.name, 'status': 'UNRESOLVED', 'corrections': []}
+    proposal_path = controller.run_dir / f'{name}-proposal.json'
+    proposal = {'assessment': assessment}
+    if initial_impact is not None:
+        proposal['backend_impact'] = initial_impact
+    _write(proposal_path, proposal)
+    controller._protect(proposal_path)
+    entry = {'attempt': attempt, 'file': path.name, 'status': 'UNRESOLVED', 'corrections': [],
+             'proposal': {'file': proposal_path.name, 'sha256': controller.protected[proposal_path],
+                          'status': 'PENDING_REVIEW',
+                          'decisions': {unit['id']: unit['status'] for unit in assessment['units']
+                                        if unit['status'] in ('NOT_AFFECTED', 'ALREADY_FIXED')}}}
     controller.record.setdefault('exclusion_reviews', []).append(entry)
+    controller._save()
+    try:
+        with exclusion_review_budget(controller.timeout), model_context('EXCLUSION_REVIEW'):
+            _review_exclusions(controller, assessment, inventory, name, path, entry)
+    except (BudgetExceeded, CodexRuntimeError) as exc:
+        entry['interruption'] = {'kind': getattr(exc, 'kind', 'BUDGET_EXHAUSTED'), 'reason': str(exc)}
+        raise
+    finally:
+        controller._save()
+
+
+def _review_exclusions(controller, assessment, inventory, name, path, entry):
+    from .diff_engine import _write
+
     cache = {}
     with controller._runtime(name) as runtime:
         runtime.start(controller.run_dir, 'Independently review feature-absence claims. Strictly read only; original repositories must remain unchanged.')
@@ -292,9 +320,11 @@ def review_exclusions(controller, assessment, inventory, attempt):
                 details=unresolved_details,
             )
         entry.update(status='REMAP_REQUIRED', units=[u['id'] for u in details])
+        entry['proposal']['status'] = 'CHALLENGED'
         raise ExclusionCounterpartChallenge(details)
     entry['status'] = ('CONFIRMED_ABSENT' if all(u['status'] != 'ALREADY_FIXED' for u in assessment['units'])
                        else 'CONFIRMED_EXCLUSIONS')
+    entry['proposal']['status'] = 'CONFIRMED'
 
 
 def unresolved_exclusions(controller, assessment, reason):

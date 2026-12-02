@@ -60,20 +60,25 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class ExclusionReviewBudgetExceeded(BudgetExceeded):
+    kind = 'EXCLUSION_REVIEW_TIME_EXHAUSTED'
+
+
 class DiscoveryDeferred(RuntimeError):
     """Optional retrieval reached its soft limit before impact analysis."""
 
 
 class ReadBudget:
     def __init__(self, seconds=14400, operations=1_000_000, output_bytes=64 * 1024 * 1024 * 1024, *, ledger=None,
-                 tracks_investigation=True):
+                 tracks_investigation=True, exclusion_review=False):
         if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds)
                 or seconds <= 0 or isinstance(operations, bool) or not isinstance(operations, int) or operations < 1):
             raise ValueError('read budget must be finite and positive')
         if type(output_bytes) is not int or output_bytes < 1:
             raise ValueError('output byte budget must be positive')
         self.started, self.seconds, self.operations = time.monotonic(), seconds, operations
-        self.tracks_investigation = tracks_investigation
+        self.tracks_investigation = tracks_investigation and not exclusion_review
+        self.exclusion_review = exclusion_review
         self.used, self.paused_seconds = 0, 0
         self.byte_limit, self.bytes_used = output_bytes, 0
         if ledger is None:
@@ -93,14 +98,19 @@ class ReadBudget:
     def remaining(self):
         elapsed = time.monotonic() - self.started - self.paused_seconds
         allowance = self.seconds
-        if self.ledger is not None and self.tracks_investigation:
-            self.ledger.set_investigation_time(elapsed, active=True)
-            active = ACTIVE_READ_PHASE.get()
-            allowance = self.ledger.investigation_allowance(elapsed, active[1] if active else 'INVESTIGATION')
+        if self.ledger is not None:
+            if self.exclusion_review:
+                self.ledger.set_exclusion_review_time(elapsed, allowance, active=True)
+            elif self.tracks_investigation:
+                active = ACTIVE_READ_PHASE.get()
+                allowance = self.ledger.investigation_allowance(elapsed, active[1] if active else 'INVESTIGATION')
+                self.ledger.set_investigation_time(elapsed, active=True)
         left = allowance - elapsed
         if self.ledger is not None:
             left = min(left, self.ledger.remaining_seconds())
         if left <= 0:
+            if self.exclusion_review:
+                raise ExclusionReviewBudgetExceeded('independent exclusion review time budget exhausted')
             raise BudgetExceeded('total investigation time budget exhausted')
         return left
 
@@ -237,6 +247,30 @@ def suspend_investigation_budget():
             if budget.ledger is not None and budget.tracks_investigation:
                 budget.ledger.set_investigation_time(budget.data()['elapsed_seconds'], active=True)
         ACTIVE_BUDGET.reset(token)
+
+
+@contextmanager
+def exclusion_review_budget(turn_timeout):
+    """Use the case's shared tool and model limits with a separate review clock."""
+    budget = ACTIVE_BUDGET.get()
+    if budget is None or budget.ledger is None:
+        yield
+        return
+    ledger = budget.ledger
+    seconds = min(2 * turn_timeout, 1800)
+    with suspend_investigation_budget():
+        review = ReadBudget(seconds, ledger=ledger, exclusion_review=True)
+        review.paused_seconds = -ledger.snapshot().get('exclusion_review_ms', 0) / 1000
+        with review.active(), budget.phase('EXCLUSION_REVIEW'):
+            try:
+                review.remaining()
+                yield
+            finally:
+                ledger.set_exclusion_review_time(review.data()['elapsed_seconds'], seconds, active=False)
+                with budget._lock:
+                    budget.used += review.used
+                    budget.bytes_used += review.bytes_used
+                    budget._boundaries.update(review._boundaries)
 
 
 from .object_cache import ObjectCache

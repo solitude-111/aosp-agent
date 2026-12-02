@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from aosp_agent.execution_budget import ExecutionBudget
 from aosp_agent.lifecycle import RecoveryBlocked
-from aosp_agent.retrieval import BudgetExceeded
+from aosp_agent.retrieval import (ACTIVE_BUDGET, BudgetExceeded, ReadBudget,
+                                  exclusion_review_budget)
 
 
 class ExecutionBudgetTest(unittest.TestCase):
@@ -136,6 +137,80 @@ with b.active():
             self.assertEqual(resumed.investigation_allowance(110, 'IMPACT'), 140)
             resumed.record_progress('LOCATION', [{'path': 'B.java', 'pin': 'a', 'lines': [2, 3]}])
             self.assertEqual(resumed.investigation_allowance(130, 'LOCATION'), 140)
+
+    def test_large_patch_extra_time_starts_at_impact_and_survives_resume(self):
+        with tempfile.TemporaryDirectory() as directory:
+            budget = ExecutionBudget(directory, 'input', limits={'investigation_seconds': 2700})
+            budget.note_investigation_workload(1, 50000)
+            budget.note_investigation_workload(21, 2000)
+            self.assertEqual(budget.investigation_allowance(2700, 'IMPACT_ANALYSIS'), 2700)
+            budget.note_investigation_workload(21, 46959)
+            self.assertEqual(budget.investigation_allowance(2670, 'LOCATION'), 2700)
+            self.assertEqual(budget.investigation_allowance(2500, 'IMPACT_ANALYSIS'), 2700)
+            self.assertEqual(budget.investigation_allowance(2670, 'IMPACT_ANALYSIS'), 3600)
+            resumed = ExecutionBudget(directory, 'input', existing=True)
+            resumed.note_investigation_workload(21, 46959)
+            self.assertEqual(resumed.investigation_allowance(3590, 'IMPACT_ANALYSIS'), 3600)
+            self.assertEqual(resumed.snapshot()['investigation_workload']['granted_seconds'], 900)
+            self.assertEqual(resumed.limits['execution_seconds'], 14400)
+
+    def test_exclusion_review_inherits_its_own_elapsed_time_and_case_tool_limit(self):
+        now = [1000]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch('aosp_agent.execution_budget.time.monotonic', side_effect=lambda: now[0])):
+            budget = ExecutionBudget(directory, 'input', limits={
+                'investigation_seconds': 2700, 'tool_operations': 1})
+            reads = ReadBudget(2700, ledger=budget)
+            now[0] += 2700
+            with reads.active():
+                with self.assertRaisesRegex(BudgetExceeded, 'investigation'):
+                    reads.remaining()
+                with exclusion_review_budget(900):
+                    review = ACTIVE_BUDGET.get()
+                    self.assertEqual(review.command_timeout(900), 900)
+                    review.claim_bytes(10, 'tool_request')
+                    now[0] += 600
+                    self.assertEqual(review.remaining(), 1200)
+                data = reads.data()
+                self.assertEqual(data['elapsed_seconds'], 2700)
+                self.assertEqual(data['model_io_bytes_consumed'], 10)
+                self.assertEqual(data['case_io']['io_consumed'], 10)
+                self.assertEqual(data['io_by_boundary'], {'tool_request': 10})
+            resumed = ExecutionBudget(directory, 'input', existing=True)
+            self.assertEqual(resumed.snapshot()['exclusion_review_ms'], 600000)
+            with ReadBudget(2700, ledger=resumed).active(), exclusion_review_budget(900):
+                review = ACTIVE_BUDGET.get()
+                self.assertEqual(review.remaining(), 1200)
+                with self.assertRaisesRegex(BudgetExceeded, 'tool_operations'):
+                    review.command_timeout(30)
+
+    def test_crash_settles_exclusion_clock_within_original_case_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            budget = ExecutionBudget(directory, 'input')
+            with budget._locked() as state:
+                state['active_session'] = {'heartbeat_at': 100, 'deadline_at': 120}
+                budget._save(state)
+            with patch('aosp_agent.execution_budget.time.time', return_value=100):
+                budget.set_investigation_time(2700, active=False)
+                budget.set_exclusion_review_time(10, 1800, active=True)
+            resumed = ExecutionBudget(directory, 'input', existing=True)
+            with patch('aosp_agent.execution_budget.time.time', return_value=145):
+                resumed.recover_stopped()
+            state = resumed.snapshot()
+            self.assertEqual((state['investigation_ms'], state['exclusion_review_ms']), (2700000, 30000))
+            self.assertFalse(state['exclusion_review_clock']['active'])
+
+    def test_exclusion_review_stops_at_the_case_hard_deadline(self):
+        now = [1000]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch('aosp_agent.execution_budget.time.monotonic', side_effect=lambda: now[0])):
+            budget = ExecutionBudget(directory, 'input', limits={'execution_seconds': 10})
+            with budget.active(), ReadBudget(2700, ledger=budget).active(), exclusion_review_budget(900):
+                review = ACTIVE_BUDGET.get()
+                self.assertEqual(review.remaining(), 10)
+                now[0] += 11
+                with self.assertRaisesRegex(BudgetExceeded, 'execution_seconds'):
+                    review.remaining()
 
     def test_error_signatures_preserve_subject_and_progress_identity(self):
         with tempfile.TemporaryDirectory() as directory:

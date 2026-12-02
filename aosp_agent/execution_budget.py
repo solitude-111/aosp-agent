@@ -242,10 +242,17 @@ class ExecutionBudget:
                 self._save(state)
 
     def investigation_allowance(self, elapsed, phase):
-        self.remaining_seconds()
+        remaining_case_time = self.remaining_seconds()
         with self._locked() as state:
             extensions = state.setdefault('extensions', [])
-            allowance = state['limits']['investigation_seconds'] + sum(e['seconds'] for e in extensions)
+            allowance = self._investigation_seconds(state)
+            workload = state.get('investigation_workload')
+            if (phase == 'IMPACT_ANALYSIS' and allowance - elapsed <= 30
+                    and workload and not workload.get('granted_seconds')):
+                workload['granted_seconds'] = min(900, state['limits']['investigation_seconds'] / 3,
+                                                  remaining_case_time)
+                self._save(state)
+                allowance += workload['granted_seconds']
             limits = state.get('stage_limits', {})
             count = sum(e['phase'] == phase for e in extensions)
             progress = state.get('progress', {'revision': 0})
@@ -260,6 +267,23 @@ class ExecutionBudget:
                     self._save(state)
                     allowance += grant
             return allowance
+
+    @staticmethod
+    def _investigation_seconds(state):
+        return (state['limits']['investigation_seconds']
+                + state.get('investigation_workload', {}).get('granted_seconds', 0)
+                + sum(extension['seconds'] for extension in state['extensions']))
+
+    def note_investigation_workload(self, files, patch_bytes):
+        if files < 16 or patch_bytes < 32 * 1024:
+            return
+        with self._locked() as state:
+            if 'investigation_workload' not in state:
+                state['investigation_workload'] = {
+                    'files': files, 'patch_bytes': patch_bytes, 'granted_seconds': 0,
+                    'phase': 'IMPACT_ANALYSIS', 'basis': 'large_input_patch',
+                }
+                self._save(state)
 
     def reset_error_streak(self, phase):
         """Forget a phase's strikes so a new round starts its own streak."""
@@ -464,13 +488,17 @@ class ExecutionBudget:
                     'execution_ms_upper_bound': int(seconds * 1000), 'basis': 'unsettled_reservation_and_operation_deadlines'})
                 state['recovery_settlements'] = state['recovery_settlements'][-32:]
                 state['execution_ms'] += int(seconds * 1000)
-                investigation = state.get('investigation_clock', {})
-                if investigation.get('active'):
-                    tail = max(0, min(time.time(), investigation['deadline_at']) - investigation['heartbeat_at'])
-                    state['investigation_ms'] += int(tail * 1000)
+                for prefix in ('investigation', 'exclusion_review'):
+                    clock = state.get(prefix + '_clock', {})
+                    if clock.get('active'):
+                        tail = max(0, min(time.time(), clock['deadline_at']) - clock['heartbeat_at'])
+                        key = prefix + '_ms'
+                        state[key] = state.get(key, 0) + int(tail * 1000)
             state['active_operations'] = {}
             state['active_session'] = None
             state['investigation_clock'] = {'active': False}
+            if 'exclusion_review_clock' in state:
+                state['exclusion_review_clock'] = {'active': False}
             self._save(state)
 
     def add_investigation_time(self, seconds):
@@ -486,8 +514,20 @@ class ExecutionBudget:
             current = state.setdefault('investigation_clock', {'active': False})
             if active is not None:
                 current['active'] = active
-            allowance = state['limits']['investigation_seconds'] + sum(e['seconds'] for e in state['extensions'])
+            allowance = self._investigation_seconds(state)
             current.update(heartbeat_at=time.time(), deadline_at=time.time() + max(0, allowance - seconds))
+            self._save(state)
+
+    def set_exclusion_review_time(self, seconds, allowance, *, active):
+        with self._locked() as state:
+            state['exclusion_review_ms'] = max(state.get('exclusion_review_ms', 0), int(seconds * 1000))
+            state['exclusion_review_seconds'] = allowance
+            now = time.time()
+            deadline = now + max(0, allowance - seconds)
+            if state.get('active_session'):
+                deadline = min(deadline, state['active_session']['deadline_at'])
+            state['exclusion_review_clock'] = {'active': active, 'heartbeat_at': now,
+                                               'deadline_at': deadline}
             self._save(state)
 
     def snapshot(self):

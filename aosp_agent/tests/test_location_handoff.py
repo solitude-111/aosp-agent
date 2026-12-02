@@ -389,6 +389,33 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertTrue(all(call['read_only'] for call in calls))
             self.assertIn(('sdk-exclusion-review-1.jsonl', ()), scopes)
 
+    def test_exclusion_deadline_keeps_the_backend_decision_pending(self):
+        from aosp_agent.retrieval import ACTIVE_BUDGET
+
+        def expire_review(root):
+            current = json.loads((root / 'run.json').read_text())
+            entry, = current['exclusion_reviews']
+            self.assertEqual(entry['proposal']['status'], 'PENDING_REVIEW')
+            self.assertEqual(current['impact_decision'], 'UNKNOWN')
+            review = ACTIVE_BUDGET.get()
+            review.started -= review.seconds + 1
+            review.remaining()
+
+        with GitFixture() as fx:
+            outcome, calls, _ = self.execute(fx, impact_reply(fx, 'NOT_AFFECTED'), turns={
+                'sdk-exclusion-review-1.jsonl': [(None, expire_review)]})
+            self.assertEqual(outcome['status'], 'INCONCLUSIVE', outcome)
+            self.assertEqual(outcome['impact_decision'], 'UNKNOWN', outcome)
+            self.assertEqual(outcome['completion_blocked_by'], 'EXCLUSION_REVIEW_TIME_EXHAUSTED')
+            result = json.loads(Path(outcome['execution_record']).read_text())
+            entry, = result['exclusion_reviews']
+            receipt = entry['proposal']
+            path = Path(result['final_round_record']).with_name(receipt['file'])
+            self.assertEqual(json.loads(path.read_text())['backend_impact']['status'], 'NOT_AFFECTED')
+            self.assertEqual(receipt['status'], 'PENDING_REVIEW')
+            self.assertEqual(entry['interruption']['kind'], 'EXCLUSION_REVIEW_TIME_EXHAUSTED')
+            self.assertTrue(all(call['read_only'] for call in calls))
+
     def test_exclusion_challenge_rechecks_impact_without_repeating_location(self):
         for second_status in ('UNKNOWN', 'NOT_AFFECTED', 'UNKNOWN_WITH_SOURCE_GAP'):
             with self.subTest(second_status=second_status), GitFixture() as fx:

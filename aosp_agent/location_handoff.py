@@ -1010,6 +1010,7 @@ name the permitted boundary; the wider quoted range is context.
         from .exclusion_review import (ExclusionCounterpartChallenge, ExclusionReviewError,
                                        ExclusionReviewUnresolved, review_exclusions)
         from .mapped_impact import RepairContractError, ground_repair_contract
+        from .retrieval import ExclusionReviewBudgetExceeded
 
         controller = self.controller
         decision = impact['status']
@@ -1042,7 +1043,9 @@ name the permitted boundary; the wider quoted range is context.
                  'invariant': impact['scope_contract']['donor_security_invariant']}
                 for unit in self.location['units']]}
             try:
-                review_exclusions(controller, proposals, controller.record['repositories'], 1)
+                review_exclusions(controller, proposals, controller.record['repositories'], 1, initial_impact=impact)
+            except ExclusionReviewBudgetExceeded as exc:
+                return self.unresolved(child, exc.kind, str(exc))
             except ExclusionReviewUnresolved as exc:
                 details = getattr(exc, 'details', None) or []
                 if details and len(details) <= 8:

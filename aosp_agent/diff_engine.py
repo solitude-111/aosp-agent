@@ -623,7 +623,7 @@ class DiffBackportAgent:
                     from .agent_tools import _write_wrappers
                     _write_wrappers(self.run_dir, bundle_runtime=False)
             locator = Locator(self.repos, self.units)
-            from .retrieval import ACTIVE_BUDGET, BudgetExceeded
+            from .retrieval import ACTIVE_BUDGET, BudgetExceeded, ExclusionReviewBudgetExceeded
             budget = ACTIVE_BUDGET.get()
             with budget.reserve_for_impact() if budget and self.require_scope_closure else nullcontext():
                 location = locator.locate(lambda state: _write(self.run_dir / 'discovery-progress.json', state))
@@ -764,6 +764,9 @@ class DiffBackportAgent:
                         self.record.pop('grounded_mapping', None)
                         try:
                             review_exclusions(self, assessment, inventory, attempt)
+                        except ExclusionReviewBudgetExceeded as exc:
+                            assessment = unresolved_exclusions(self, assessment, exc.kind)
+                            break
                         except (BudgetExceeded, KeyboardInterrupt):
                             if any(group['status'] == 'AFFECTED' for group in self.record['causal_evidence'].get('groups', [])):
                                 self._record_assessment(assessment, 'AFFECTED')

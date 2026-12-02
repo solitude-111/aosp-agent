@@ -389,6 +389,8 @@ class ProjectFirstAgent:
                     stages.update(self.extension_policy)
                     limits = {**self.execution.limits, 'candidate_turns': stages['candidate_attempts']}
                     self.execution.configure(limits, stages)
+                    self.execution.note_investigation_workload(
+                        len({unit['file_index'] for unit in self.units}), len(self.patch))
                     if self.preparation_usage is not None:
                         self.execution.import_preparation(self.preparation_usage)
                     self.record['effective_stage_limits'] = stages
@@ -684,7 +686,7 @@ class ProjectFirstAgent:
                     'repository_statuses', 'android_module_build', 'patch_replay', 'source_guard', 'error',
                     'analysis_scope', 'inventory_status', 'completion_blocked_by', 'causal_evidence', 'model_read_boundary',
                     'retrieval_summary', 'discovery_status', 'scope_evidence', 'coverage_blockers', 'repair_obligation_review',
-                    'budget_interruption', 'migration_scope_error', 'migration_scope_diagnostic',
+                    'budget_interruption', 'exclusion_reviews', 'migration_scope_error', 'migration_scope_diagnostic',
                     'backend_scope_retry', 'location_gaps', 'scope_requests',
                     'post_fix_review', 'post_fix_impact', 'candidate_bundle_sha256',
                     'build_environment', 'runtime_build_discovery', 'dependency_evidence_revalidation', 'pause_batch'):
