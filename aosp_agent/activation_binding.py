@@ -175,9 +175,11 @@ def package_name(tree):
     return re.sub(r'\s+', '', match.group(1)) if match else ''
 
 
-def declarator_name(node):
+def declarator_name(node, *, qualified=False):
     while node is not None:
         if node.type in ('identifier', 'field_identifier'): return txt(node)
+        if qualified and node.type == 'qualified_identifier':
+            return compact(node)
         child = node.child_by_field_name('declarator')
         if child is None and node.type == 'parenthesized_declarator':
             child = next(iter(node.named_children), None)

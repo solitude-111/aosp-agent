@@ -24,6 +24,49 @@ def target(start, end, symbol, relationship='same_function'):
             'relationship': relationship, 'action': 'edit', 'reason': 'Check the observed target region.'}
 
 
+class DeclarationRangeRegressionTest(unittest.TestCase):
+    def test_remap_accepts_attached_javadoc_and_blank_but_rejects_sibling_code(self):
+        from aosp_agent.location_regions import normalize_java_target
+        source = ['class Reader {', '    int unrelated;', '    /** attached */',
+                  '    void read() {', '        consume();', '    }', '',
+                  '    void consume() {}', '}']
+        region = target(3, 7, 'read')
+        unit = {'evidence': [{'origin': 'target', 'path': QUALIFIED, 'line_start': 3, 'line_end': 7}]}
+        normalize_java_target(unit, region, source, {}, False, lambda: False)
+        self.assertEqual(region['region_kind'], 'method')
+        self.assertEqual((region['line_start'], region['line_end']), (3, 7))
+        with self.assertRaises(AssessmentError):
+            normalize_java_target(unit, target(2, 7, 'read'), source, {}, False, lambda: False)
+
+    def test_direct_edit_can_cite_only_separately_mapped_private_helper(self):
+        baseline = '''class Reader {
+    @VisibleForTesting
+    void read() {
+        consume();
+    }
+
+    void consume() {}
+}
+'''
+        candidate = baseline.replace('        consume();', '        checked();').replace(
+            '    void consume()', '    private void checked() { consume(); }\n\n    void consume()')
+        source = JavaSource(PATH, baseline)
+        edited = JavaSource(PATH, candidate)
+        patch = diff(PATH, baseline, candidate)
+        blocks = [(first, last, {r['new_line'] for r in rows if r['marker'] == '+'})
+                  for first, last, rows in change_blocks(patch)]
+        method = {**target(2, 5, 'read'), 'region_kind': 'method'}
+        insert = {**target(6, 7, 'Reader'), 'region_kind': 'member_insertion'}
+        detail, error = _method_evidence(source, edited, blocks, method, peers=[insert])
+        self.assertIsNone(error)
+        self.assertEqual(detail['kind'], 'direct_edit')
+        helper, = detail['bound_private_helpers']
+        self.assertIn('private void checked', helper['helper']['excerpt'])
+        detail, error = _method_evidence(source, edited, blocks, method)
+        self.assertIsNone(error)
+        self.assertNotIn('bound_private_helpers', detail)
+
+
 def citation(source, start, end):
     return {'origin': 'target', 'path': QUALIFIED, 'line_start': start, 'line_end': end,
             'excerpt': '\n'.join(source.splitlines()[start - 1:end]), 'claim': 'Pinned target source.'}

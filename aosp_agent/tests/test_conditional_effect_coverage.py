@@ -47,6 +47,21 @@ def check(candidate, *, baseline=BASELINE, fix=FIX, reader=None):
 
 
 class ConditionalEffectCoverageTest(unittest.TestCase):
+    def test_same_instance_null_check_requires_review_and_rejects_changed_predicate(self):
+        baseline = BASELINE.replace('class Handler {', 'class Handler extends Root {')
+        fixed = FIX.replace('class Handler {', 'class Handler extends Root {').replace(
+            'Api.ready()', 'state.window.current != null')
+        result = check(fixed, baseline=baseline, fix=fixed)
+        proof = result['obligations'][0]['local_proof']
+        self.assertEqual(proof['status'], 'REVIEW_REQUIRED')
+        self.assertEqual(proof['guard_binding']['binding'], 'same_instance_null_test_shape')
+        for condition in ('state.window.other != null', 'state.window.current == null',
+                          'state.lookup().current != null'):
+            with self.subTest(condition=condition):
+                candidate = fixed.replace('state.window.current != null', condition)
+                proof = check(candidate, baseline=baseline, fix=fixed)['obligations'][0]['local_proof']
+                self.assertEqual(proof['status'], 'GUARD_UNPROVEN')
+
     def test_bound_effect_requires_independent_review(self):
         result = check(FIX)
         self.assertEqual(result['status'], 'REVIEW_REQUIRED')

@@ -937,9 +937,10 @@ class AospBackportAgent(CausalityChecks):
         if candidate_patch is None:
             result["error"] = "candidate patch evidence is unavailable"
             return result
-        if scope and scope.get('region_kind') in ('imports', 'member_insertion'):
+        if scope and scope.get('region_kind') == 'imports':
             result['error'] = 'Java declaration coverage requires pinned structural evidence'
             return result
+        member_insertion = bool(scope and scope.get('region_kind') == 'member_insertion')
         try:
             candidates = split_hunks(candidate_patch)
         except ValueError as exc:
@@ -957,7 +958,7 @@ class AospBackportAgent(CausalityChecks):
             target_hunks = by_path.get(target, [])
             if not target_hunks:
                 continue
-            if target.endswith('.java') and site is None:
+            if target.endswith('.java') and site is None and not member_insertion:
                 from .continuation_proof import introduced_effects, coverage_gate
                 effects = introduced_effects(hunk.get('patch', ''))
                 if any(not effect['source_excludes_continuation'] for effect in effects):
@@ -1025,19 +1026,39 @@ class AospBackportAgent(CausalityChecks):
                                 in_scope = [b for b in unscoped['blocks']
                                             if scope['line_start'] <= b['line_start'] <= b['line_end'] <= scope['line_end']]
                                 outside = [b for b in unscoped['blocks'] if b not in in_scope]
-                                if in_scope and all(
-                                    any(r['line_start'] <= b['line_start'] <= b['line_end'] <= r['line_end']
-                                        for r in unit_regions)
-                                    or (not _changed_diff_lines(b['patch'], added=False)
-                                        and scope['line_start'] <= b['line_start'] <= scope['line_end'] + 1)
-                                    for b in outside
-                                ):
+                                def permitted(block):
+                                    return (
+                                        any(r['line_start'] <= block['line_start'] <= block['line_end'] <= r['line_end']
+                                            for r in unit_regions)
+                                        or (not _changed_diff_lines(block['patch'], added=False)
+                                            and scope['line_start'] <= block['line_start'] <= scope['line_end'] + 1))
+                                uncovered = [block for block in outside if not permitted(block)]
+                                if in_scope and not uncovered:
                                     matched_scope = in_scope
+                                elif uncovered and self.mapping_plan is not None:
+                                    if in_scope and target.endswith('.java'):
+                                        from .mapped_coverage import mixed_java_block_evidence
+                                        mixed = mixed_java_block_evidence(
+                                            self, hunk, target, baseline, target_hunks, in_scope, uncovered)
+                                        if mixed:
+                                            return {**result, 'mixed_java_blocks': mixed,
+                                                    'error': 'separate edit and absent API evidence requires independent review'}
+                                    locations = self._bound_location_gaps(hunk['id'], scope, target, baseline, uncovered)
+                                    if locations:
+                                        result['reconsider_locations'] = locations
+                        if matched_scope is None and member_insertion and not result.get('reconsider_locations'):
+                            result['error'] = 'Java declaration coverage requires pinned structural evidence'
+                            return result
                         if matched_scope is None:
                             result['site_binding'] = binding
+                            if result.get('reconsider_locations'):
+                                result['error'] = result['reconsider_locations'][0]['error']
                             continue
                         binding = {'status': 'BOUND', 'blocks': matched_scope}
                     if binding['status'] == 'BOUND':
+                        if member_insertion:
+                            result['error'] = 'Java declaration coverage requires pinned structural evidence'
+                            return result
                         region = scope or {'path': target, 'line_start': 1, 'line_end': len(baseline) + 1}
                         evidence = [self._implemented_hunk_evidence(
                             {**hunk, 'patch': block['patch']}, candidate_patch, scope=region,
@@ -1047,6 +1068,9 @@ class AospBackportAgent(CausalityChecks):
                             result.update(ok=True, match=f'candidate edits every bound donor change site in {target}')
                             return result
                         continue
+            if member_insertion:
+                result['error'] = 'Java declaration coverage requires pinned structural evidence'
+                return result
             target_lines: list[str] = []
             for target_hunk in target_hunks:
                 if scope:
@@ -1105,8 +1129,26 @@ class AospBackportAgent(CausalityChecks):
                         match=(f"no novel tokens in rewrap-only donor hunk; "
                                f"target changed: {target}"))
                     return result
-        result["error"] = "no mapped target semantic evidence"
+        result.setdefault("error", "no mapped target semantic evidence")
         return result
+
+    def _bound_location_gaps(self, unit_id, scope, path, baseline, blocks):
+        gaps = []
+        low, high = scope['line_start'], scope['line_end']
+        for block in blocks:
+            first, last = block['line_start'], block['line_end']
+            if not max(1, low - 5) <= first <= last <= min(len(baseline), high + 5):
+                continue
+            start, end = min(low, first), max(high, last)
+            if end - start >= 120:
+                continue
+            gap = {'unit_id': unit_id, 'path': f'{self.mapping_repository}/{path}', 'symbol': scope['symbol'],
+                   'line_start': start, 'line_end': end, 'excerpt': '\n'.join(baseline[start - 1:end]),
+                   'error': f'Pinned donor block {first}-{last} falls outside the edit mapping {low}-{high}. '
+                            'Recheck the exact declaration and map only the necessary edit.'}
+            if gap not in gaps:
+                gaps.append(gap)
+        return gaps[:4]
 
     def _read_dependency_absent_construct(self, hunk: dict[str, Any],
                                           mapped_targets: list[dict[str, Any]] | None = None) -> bool:

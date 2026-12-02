@@ -4,7 +4,7 @@ import re
 from .activation_binding import package_name
 from .activation_flow import branches, ts_key, txt, walk
 from .hunk_scope import change_blocks
-from .java_regions import JavaSource, TYPE_DECLARATIONS, method_name
+from .java_regions import JavaSource, TYPE_DECLARATIONS, method_name, owner
 from .patches import text_hunks
 
 
@@ -215,6 +215,34 @@ def _definition(reader, revision, call):
     return value, receipt
 
 
+def _instance_null_test(source, node):
+    if (node.type != 'binary_expression' or txt(node.child_by_field_name('operator')) != '!='
+            or _expression(node.child_by_field_name('right')).type != 'null_literal'):
+        return None
+    receiver = _expression(node.child_by_field_name('left'))
+    fields = []
+    while receiver.type == 'field_access':
+        field = receiver.child_by_field_name('field')
+        if field is None or field.type != 'identifier':
+            return None
+        fields.append(txt(field))
+        receiver = _expression(receiver.child_by_field_name('object'))
+    if not fields or receiver.type not in ('this', 'identifier'):
+        return None
+    name = txt(receiver)
+    if receiver.type == 'identifier' and (not name[:1].islower() or _has_local_name(source, name)
+            or any(alias.rsplit('.', 1)[-1] == name for static in (False, True) for alias in _imports(source, static=static))
+            or any(re.fullmatch(r'import\s+static\s+[\w.$]+\.\*\s*;', txt(item)) for item in source.imports)):
+        return None
+    method = owner(node, {'method_declaration'})
+    cls = owner(method, TYPE_DECLARATIONS) if method is not None else None
+    if cls is None or owner(cls, TYPE_DECLARATIONS) is not None:
+        return None
+    return (package_name(source.tree), method_name(cls), _tokens(cls.child_by_field_name('superclass'))
+            if cls.child_by_field_name('superclass') is not None else (), ts_key(method),
+            name, tuple(reversed(fields)))
+
+
 def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
     old, new = (_expression(branches(guard)[0]) for guard in (source_guard, candidate_guard))
     source_call, target_call = _static_call(upstream, old), _static_call(candidate, new)
@@ -226,6 +254,9 @@ def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
         if donor and target and donor[0] is not None and donor[0] == target[0]:
             return {'binding': 'equivalent_pinned_return', 'definitions': [donor[1], target[1]]}
         return None
+    instance = _instance_null_test(upstream, old)
+    if instance is not None and instance == _instance_null_test(candidate, new):
+        return {'binding': 'same_instance_null_test_shape'}
     # Accept identical directly stated predicates for review only if their
     # expressions use no unresolved calls or types. Names alone do not bind calls.
     before, after = (_returned_predicate(src, node) for src, node in ((upstream, old), (candidate, new)))

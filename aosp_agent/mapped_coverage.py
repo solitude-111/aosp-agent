@@ -8,11 +8,11 @@ import re
 
 from .activation_flow import branches, compact, literal_truth, ts_key, txt, walk
 from .diff_prompts import LINE, STRING, array, enum, obj
-from .engine import AssessmentError
+from .engine import AssessmentError, _is_test_or_fixture_path
 from .git_policy import OFFLINE_GIT_ENV
 from .hunk_scope import change_blocks
 from .java_regions import CALLABLES, JavaSource, TYPES, TYPE_DECLARATIONS, mapped_name, method_name, owner as _owner
-from .location_regions import import_changes, import_key, inside_java_imports
+from .location_regions import import_changes, import_key, inside_java_imports, type_path
 from .mapping_plan import _excerpt, _shape
 from .patches import split_hunks, text_hunks
 
@@ -126,7 +126,36 @@ def _parse_path(agent, path, hunks):
     return before, after, blocks
 
 
-def _method_evidence(before, after, blocks, region):
+def _bound_private_helpers(before, after, method, blocks, peers):
+    changed_members = {line for first, last, lines in blocks
+                       if any(peer.get('region_kind') == 'member_insertion'
+                              and peer['line_start'] <= first <= last <= peer['line_end'] for peer in peers)
+                       for line in lines}
+    if not changed_members:
+        return []
+    prior = {ts_key(n) for n in before.methods}
+    type_owner = _owner(method, TYPE_DECLARATIONS)
+    declarations = [n for n in after.methods if _owner(n, TYPE_DECLARATIONS) == type_owner]
+    counts = Counter(map(method_name, declarations))
+    edges = []
+    for helper in declarations:
+        name = method_name(helper)
+        modifiers = next((n for n in helper.named_children if n.type == 'modifiers'), None)
+        if (after.first(helper) not in changed_members or ts_key(helper) in prior or counts[name] != 1
+                or modifiers is None or not any(n.type == 'private' for n in modifiers.children)):
+            continue
+        calls = _calls(after, name)
+        if (len(calls) == 1 and _owner(calls[0], CALLABLES) == method
+                and txt(calls[0].child_by_field_name('object')) in ('', 'this')
+                and len(calls[0].child_by_field_name('arguments').named_children)
+                == len(helper.child_by_field_name('parameters').named_children)
+                and not any(n.type == 'method_reference' and re.search(r'\b' + re.escape(name) + r'\b', txt(n))
+                            for n in walk(after.tree.root_node))):
+            edges.append({'call': after.snippet(calls[0]), 'helper': after.snippet(helper)})
+    return edges
+
+
+def _method_evidence(before, after, blocks, region, *, peers=()):
     start, end = region['line_start'], region['line_end']
     typed = region.get('region_kind') in ('method', 'constructor')
     methods = before.overlapping_callables(start, end) if typed else before.overlapping_methods(start, end)
@@ -156,6 +185,8 @@ def _method_evidence(before, after, blocks, region):
               'effective_range': [region['line_start'], region['line_end']]}
     direct = _direct_sites(after, new, blocks, region, baseline_bounds=baseline_bounds)
     if direct:
+        if helpers := _bound_private_helpers(before, after, new, blocks, peers):
+            detail['bound_private_helpers'] = helpers
         return {**detail, 'kind': 'direct_edit', 'added_executable_lines': direct}, None
     if region.get('region_kind') == 'constructor':
         return None, 'constructor coverage requires a changed executable statement in the pinned region'
@@ -283,6 +314,139 @@ def _member_evidence(before, after, blocks, region):
             'candidate_lines': [m['first_line'] for m in members]}, None
 
 
+def _pinned_receiver(agent, targets, source, type_name):
+    from .activation_binding import package_name
+    imports = [compact(node).removeprefix('import').removesuffix(';') for node in source.imports]
+    explicit = [name for name in imports if name.rsplit('.', 1)[-1] == type_name]
+    if len(explicit) > 1:
+        return None
+    namespace = package_name(source.tree)
+    qualified = explicit[0] if explicit else '.'.join(filter(None, (namespace, type_name)))
+    suffix = '/' + qualified.replace('.', '/') + '.java'
+    paths = {row['path'] for row in targets if row['action'] == 'read_dependency' and row['path'].endswith(suffix)}
+    if len(paths) != 1:
+        return None
+    path = paths.pop()
+    prefix = agent.mapping_repository + '/'
+    if path.startswith(prefix):
+        raw = agent._artifact_baseline_text(path[len(prefix):])
+    elif agent.location_handoff is not None:
+        raw = agent.location_handoff.target_content(path)
+    else:
+        return None
+    if raw is None:
+        return None
+    pinned = JavaSource(path, raw)
+    declarations = [n for n in pinned.tree.root_node.named_children
+                    if n.type == 'class_declaration' and method_name(n) == type_name]
+    if (pinned.tree.root_node.has_error or len(declarations) != 1
+            or '.'.join(filter(None, (package_name(pinned.tree), type_name))) != qualified):
+        return None
+    declaration = declarations[0]
+    if declaration.child_by_field_name('superclass') is not None:
+        return None
+    body = declaration.child_by_field_name('body')
+    names = {method_name(n) for n in body.named_children if n.type == 'method_declaration'}
+    return path, names, pinned.text.splitlines()[pinned.first(declaration) - 1:pinned.first(body)]
+
+
+def _absent_api_block(agent, targets, source, target, block):
+    start, end = block['line_start'], block['line_end']
+    if not any(t['action'] == 'read_dependency' and t['path'] == target
+               and t['line_start'] <= start <= end <= t['line_end'] for t in targets):
+        return None
+    methods = source.overlapping_methods(start, end)
+    if len(methods) != 1 or any(r['marker'] == '-' for h in text_hunks(block['patch']) for r in h['lines']):
+        return None
+    old = methods[0]
+    params = {txt(n.child_by_field_name('name')): txt(n.child_by_field_name('type'))
+              for n in old.child_by_field_name('parameters').named_children if n.type == 'formal_parameter'}
+    added = '\n'.join(r['text'] for h in text_hunks(block['patch']) for r in h['lines'] if r['marker'] == '+')
+    donor = JavaSource('DonorBlock.java', 'class DonorBlock { void check() {\n' + added + '\n} }')
+    if donor.tree.root_node.has_error or len(donor.methods) != 1:
+        return None
+    proof = []
+    for stmt in donor.methods[0].child_by_field_name('body').named_children:
+        if stmt.type.endswith('_comment'):
+            continue
+        if stmt.type != 'if_statement':
+            return None
+        condition, body, other = branches(stmt)
+        if other is not None or compact(body) not in ('{returnfalse;}', 'returnfalse;'):
+            return None
+        calls = [(txt(n.child_by_field_name('object')), txt(n.child_by_field_name('name')), n)
+                 for n in walk(condition) if n.type == 'method_invocation']
+        receivers = {receiver for receiver, _, _ in calls if receiver}
+        if len(receivers) != 1 or not receivers <= params.keys():
+            return None
+        receiver = next(iter(receivers))
+        type_name = params[receiver]
+        if not re.fullmatch(r'[A-Za-z_$][\w$]*', type_name):
+            return None
+        if any(method_name(n) == receiver for n in walk(old.child_by_field_name('body'))
+               if n.type in ('variable_declarator', 'formal_parameter', 'catch_formal_parameter')):
+            return None
+        pinned = _pinned_receiver(agent, targets, source, type_name)
+        if pinned is None:
+            return None
+        path, members, declaration = pinned
+        selected = {name for obj, name, _ in calls if obj == receiver}
+        if (not selected or selected & members
+                or any(n.child_by_field_name('arguments').named_children for obj, _, n in calls if obj == receiver)):
+            return None
+        proof.append({'path': path, 'declaration': '\n'.join(declaration), 'receiver': receiver,
+                      'type': type_name, 'missing_members': sorted(selected), 'source_check': txt(stmt),
+                      'target_range': [start, end]})
+    return proof or None
+
+
+def mixed_java_block_evidence(agent, hunk, path, baseline, hunks, edits, outside):
+    """Require separate pinned evidence and semantic review for mixed donor blocks."""
+    plan = agent.mapping_plan.data()
+    unit = next(row for row in plan['assessment']['units'] if row['id'] == hunk['id'])
+    target = agent.mapping_repository + '/' + path
+    candidate = agent.worktree / path
+    if candidate.is_symlink() or not candidate.is_file() or candidate.stat().st_size > 4 * 1024 * 1024:
+        return None
+    before, after = JavaSource(path, '\n'.join(baseline)), JavaSource(path, candidate.read_text())
+    if before.tree.root_node.has_error or after.tree.root_node.has_error:
+        return None
+    changes = [b for item in hunks for b in change_blocks(item['patch'])]
+    if any(any(first <= block['line_end'] and block['line_start'] <= last for first, last, _ in changes)
+           for block in outside):
+        return None
+    skipped = [_absent_api_block(agent, unit['targets'], before, target, block) for block in outside]
+    if not all(skipped):
+        return None
+    members = []
+    baseline_keys = {ts_key(n) for n in before.callables}
+    for block in edits:
+        line = block['line_start']
+        donor_lines = [r for h in text_hunks(block['patch']) for r in h['lines']]
+        if line != block['line_end'] or any(r['marker'] == '-' for r in donor_lines):
+            return None
+        containing = [n for n in walk(before.tree.root_node) if n.type in TYPE_DECLARATIONS
+                      and before.first(n) < line <= before.last(n)]
+        if not containing:
+            return None
+        owner_path = type_path(containing[-1])
+        donor_text = '\n'.join(r['text'] for r in donor_lines if r['marker'] == '+')
+        donor = JavaSource('DonorMembers.java', 'class DonorMembers {\n' + donor_text + '\n}')
+        if donor.tree.root_node.has_error or not donor.methods:
+            return None
+        changed = {r['new_line'] for first, last, rows in changes if first == last == line
+                   for r in rows if r['marker'] == '+'}
+        new_methods = [n for n in after.methods if ts_key(n) not in baseline_keys and after.first(n) in changed
+                       and type_path(_owner(n, TYPE_DECLARATIONS)) == owner_path]
+        names = Counter(method_name(n) for n in donor.methods)
+        if Counter(method_name(n) for n in new_methods) != names:
+            return None
+        members.extend(after.snippet(n) for n in new_methods)
+    return {'members': members, 'absent_source_checks': [entry for group in skipped for entry in group],
+            'pin': plan['targets'][agent.mapping_repository],
+            'candidate_lines': sorted({m['first_line'] for m in members})}
+
+
 def _cpp_equivalent_evidence(agent, path, hunks, region):
     """Anchor a C/C++ substitute to semantic changes in one pinned declaration or region."""
     from .activation_binding import declarator_name, parse_source
@@ -296,19 +460,27 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     _, before = parse_source(path, baseline)
     _, after = parse_source(path, edited)
     start, end = region['line_start'], region['line_end']
-    name = region['symbol'].split('(', 1)[0].rsplit('::', 1)[-1].strip()
+    symbol = re.sub(r'\s+', '', region['symbol'].split('(', 1)[0]).removeprefix('::')
+    name = symbol.rsplit('::', 1)[-1]
     field_mapping = region.get('relationship') == 'data_or_configuration'
-    test_mapping = region.get('relationship') == 'test'
+    file_test_scope = _is_test_or_fixture_path(path) and region['symbol'] in (Path(path).name, path)
+    test_mapping = region.get('relationship') == 'test' or file_test_scope
     is_header = Path(path).suffix in ('.h', '.hh', '.hpp', '.hxx')
 
     def matches(declaration):
-        declared = declarator_name(declaration)
-        if declared == name:
+        declared = declarator_name(declaration, qualified=True).removeprefix('::')
+        if declared == symbol or '::' in declared and declared.endswith('::' + symbol):
             return True
+        if declared == name and '::' in symbol:
+            enclosing = _owner(declaration, {'class_specifier', 'struct_specifier'})
+            if enclosing is not None:
+                owner_name = compact(enclosing.child_by_field_name('name'))
+                if owner_name and symbol.rsplit('::', 2)[-2] == owner_name:
+                    return True
         if test_mapping and declared in ('TEST', 'TEST_F', 'TEST_P', 'TYPED_TEST', 'TYPED_TEST_P'):
             parameters = declaration.child_by_field_name('parameters')
             return (parameters is not None and len(parameters.named_children) == 2
-                    and txt(parameters.named_children[1]) == name)
+                    and (file_test_scope or txt(parameters.named_children[1]) == name))
         return False
 
     def any_top_level_decl(tree):
@@ -320,7 +492,7 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
                 continue
             if node.type in ('function_definition', 'declaration'):
                 declaration = node.child_by_field_name('declarator')
-                if declaration is not None and declarator_name(declaration):
+                if declaration is not None and declarator_name(declaration, qualified=True):
                     yield node
 
     def declarations(tree):
@@ -358,6 +530,12 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
         is_proto = node.type == 'declaration'
         if first <= start <= end <= last or (is_proto or is_header or test_mapping) and first <= end and start <= last:
             old.append(node)
+    if file_test_scope and old:
+        edits_in_range = [(first, last) for hunk in hunks for first, last, _ in change_blocks(hunk['patch'])
+                          if start <= first <= last <= end]
+        old = [node for node in old if edits_in_range and all(
+            bisect_right(old_lines, node.start_byte) <= first <= last
+            <= bisect_right(old_lines, max(0, node.end_byte - 1)) for first, last in edits_in_range)]
     if len(old) > 1:
         defs_only = [node for node in old if node.type == 'function_definition']
         if len(defs_only) == 1:
@@ -367,11 +545,12 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     if len(old) != 1:
         if len(old) == 0 and region_rows:
             region_added = {row['new_line'] for row in region_rows if row['marker'] == '+' and row.get('new_line') is not None}
-            before_top_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_top_level_decl(before)}
+            before_top_names = {declarator_name(n.child_by_field_name('declarator'), qualified=True)
+                                for n in any_top_level_decl(before)}
             new_top_decls = [
                 (n, bisect_right(new_lines, n.start_byte), bisect_right(new_lines, max(0, n.end_byte - 1)))
                 for n in any_top_level_decl(after)
-                if declarator_name(n.child_by_field_name('declarator')) not in before_top_names
+                if declarator_name(n.child_by_field_name('declarator'), qualified=True) not in before_top_names
             ]
             matching_new_top = [
                 (n, nf, nl) for n, nf, nl in new_top_decls
@@ -456,10 +635,10 @@ def _cpp_equivalent_evidence(agent, path, hunks, region):
     sibling_excerpt = None
     if not added_lines and not removed_lines and not signature_lines and not field_mapping and region_rows:
         region_added = {row['new_line'] for row in region_rows if row['marker'] == '+' and row.get('new_line') is not None}
-        before_names = {declarator_name(n.child_by_field_name('declarator')) for n in any_top_level_decl(before)}
+        before_names = {declarator_name(n.child_by_field_name('declarator'), qualified=True) for n in any_top_level_decl(before)}
         new_siblings = []
         for node in any_top_level_decl(after):
-            d_name = declarator_name(node.child_by_field_name('declarator'))
+            d_name = declarator_name(node.child_by_field_name('declarator'), qualified=True)
             n_first = bisect_right(new_lines, node.start_byte)
             n_last = bisect_right(new_lines, max(0, node.end_byte - 1))
             if d_name and d_name not in before_names and any(n_first <= ln <= n_last for ln in region_added):
@@ -554,6 +733,10 @@ def collect_regions(agent, claims, candidate_patch):
             row['mapping'] = region
             if row['ok'] or 'site_binding' in row or 'site_evidence' in row:
                 continue  # Keep exact donor-site contradictions authoritative.
+            if mixed := row.get('mixed_java_blocks'):
+                _queue_review(requests, row, {'id': f"{claim['id']}:{index}", 'mapping': region,
+                    'kind': 'mixed_java_blocks', 'invariant': units[claim['id']]['invariant'], **mixed})
+                continue
             flow = row.get('control_flow_obligations')
             if flow is not None:
                 if flow['status'] == 'REVIEW_REQUIRED':
@@ -626,7 +809,8 @@ def collect_regions(agent, claims, candidate_patch):
                 detail, error = field_evidence(region, cache[path], {
                     p: cache[p] for p in sorted({m['path'] for m in mappings}) if cache[p] is not None})
             else:
-                detail, error = _method_evidence(before, after, blocks, region)
+                peers = [m for m in mappings if m['path'] == path and m != region]
+                detail, error = _method_evidence(before, after, blocks, region, peers=peers)
             if error:
                 row['error'] = error
                 continue
@@ -751,7 +935,9 @@ guard, effect and continuation in reason. For COVERED, cite exactly the union of
 for all supplied conditional_effects.""",
     'direct_edit': """For direct_edit, compare the baseline and candidate method. For COVERED, explain how changed
 executable code implements this region's part of the invariant. In candidate_lines cite one or more
-supporting lines drawn exclusively from this region's added_executable_lines.""",
+supporting lines drawn exclusively from this region's added_executable_lines. Inspect any listed
+bound_private_helpers when the changed executable code delegates to them. A test-visibility annotation
+alone does not establish control or data flow.""",
     'guarded_callers': """For guarded_callers, verify that every listed guard blocks the relevant operation
 for the same object and state at the required time, and that ordinary behavior remains possible.
 For COVERED, candidate_lines must contain exactly the guard.first_line values from all call_edges.""",
@@ -770,6 +956,11 @@ For COVERED, cite one or more changed declaration lines from this region's candi
     'member_insertion': """For member_insertion, explain how the new member implements its repair obligation.
 Where the effect depends on a caller, verify the caller uses it. For COVERED, cite the supporting
 declaration first_line values listed in this region's candidate_lines.""",
+    'mixed_java_blocks': """For mixed_java_blocks, verify both the edited members and the source checks
+that have no applicable target API. Check the pinned receiver and any inherited or older equivalent
+APIs before accepting an omitted check. Verify that the added members implement their part of the
+invariant and are used where needed. For COVERED, cite every listed member declaration first line and
+explain each omitted check. Return UNRESOLVED if either part remains unproven.""",
     'cpp_equivalent_direct_edit': """For cpp_equivalent_direct_edit, compare the pinned target fault with
 the candidate changes. Use context_index (1-based) to find target_evidence, invariant and donor_patch
 in shared_cpp_context. Follow related_hunk_indices (1-based) into related_candidate_hunks for a repair
@@ -815,6 +1006,8 @@ def _candidate_citation_policy(request):
                 for n in proof['required_candidate_lines']}, True
     if kind == 'direct_edit':
         return set(request['added_executable_lines']), False
+    if kind == 'mixed_java_blocks':
+        return set(request['candidate_lines']), True
     if kind == 'import_edit':
         return {entry['first_line'] for entry in request['added_imports']}, True
     if kind in ('type_header_edit', 'member_insertion'):
@@ -835,7 +1028,7 @@ def _review_citation_issues(rows, requests):
         cited = set(row['candidate_lines'])
         removed = set(row.get('removed_baseline_lines') or []) if kind == 'cpp_equivalent_direct_edit' else set()
         allowed_removals = set(request.get('removed_baseline_lines', []))
-        missing_evidence = kind == 'conditional_java_effect' and (not allowed or not row['reason'].strip())
+        missing_evidence = kind in ('conditional_java_effect', 'mixed_java_blocks') and (not allowed or not row['reason'].strip())
         valid = not (cited - allowed or removed - allowed_removals)
         if exact:
             valid = valid and cited == allowed

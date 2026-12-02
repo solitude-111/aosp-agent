@@ -100,8 +100,10 @@ def normalize_java_target(unit, target, lines, java_sources, import_only, adds_c
                 return
 
     callables = source.overlapping_callables(start, end)
-    if len(callables) == 1 and source.first(callables[0]) <= start <= end <= source.last(callables[0]):
-        declaration = source.enclosing_callable(start, end)
+    declaration = callables[0] if len(callables) == 1 else None
+    if declaration is not None and _callable_range(source, declaration, lines, start, end):
+        first, last = source.first(declaration), source.last(declaration)
+        declaration = source.enclosing_callable(max(start, first), min(end, last))
         if declaration is None:
             raise AssessmentError('ambiguous nested Java callable; identify the pinned declaration separately')
         target.update(symbol=method_name(declaration),
@@ -135,3 +137,18 @@ def normalize_java_target(unit, target, lines, java_sources, import_only, adds_c
             if not callables and bounds[0] <= start <= end <= bounds[1]:
                 target.update(symbol=method_name(node), relationship='data_or_configuration', region_kind='type_header')
                 return
+
+
+def _callable_range(source, method, lines, start, end):
+    first, last = source.first(method), source.last(method)
+    if first <= start <= end <= last:
+        return True
+    if not (start <= last and first <= end and first - start <= 5 and end - last <= 5):
+        return False
+    if start < first:
+        previous = method.prev_named_sibling
+        if (previous is None or previous.type != 'block_comment' or not txt(previous).startswith('/**')
+                or not source.first(previous) <= start <= source.last(previous)
+                or any(line.strip() for line in lines[source.last(previous):first - 1])):
+            return False
+    return end <= len(lines) and not any(line.strip() for line in lines[last:end])

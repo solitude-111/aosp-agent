@@ -29,6 +29,127 @@ DONOR = diff('ModernCounter.java', 'void newer() {\n    consumeNew();\n}\n',
              'void newer() {\n    if (freshPolicy) { return; }\n    consumeNew();\n}\n')
 
 
+class BoundCoverageRegressionTest(unittest.TestCase):
+    def agent(self, root, hunk, before, targets, extra=None):
+        agent = object.__new__(AospBackportAgent)
+        agent.worktree = root
+        agent.mapping_repository = 'repo'
+        agent.location_handoff = None
+        agent._current_hunks = [hunk]
+        agent._target_baseline_lines = lambda _: before.splitlines()
+        agent._artifact_baseline_text = lambda path: before if path == hunk['path'] else (extra or {}).get(path)
+        unit = {'id': hunk['id'], 'status': 'AFFECTED', 'targets': targets, 'invariant': 'Keep all applicable checks.'}
+        agent.mapping_plan = MappingPlan.create({'units': [unit], 'writable_paths': ['repo/' + hunk['path']]},
+                                               [SimpleNamespace(key='repo', head='pinned')], [hunk], {})
+        return agent
+
+    def test_outside_edit_reports_exact_pinned_relocation_without_approving_candidate(self):
+        before = BASELINE
+        after = before.replace('    private void sink() {\n        consume();\n    }\n', '')
+        patch = diff(PATH, before, after)
+        hunk, = split_hunks(patch)
+        scope = {'path': 'repo/' + PATH, 'symbol': 'sink', 'line_start': 6, 'line_end': 7, 'action': 'edit'}
+        with TemporaryDirectory() as tmp:
+            agent = self.agent(Path(tmp), hunk, before, [scope])
+            result = agent._implemented_hunk_evidence(hunk, patch)
+        self.assertFalse(result['ok'])
+        region, = result['regions']
+        self.assertEqual(region['site_binding']['status'], 'OUTSIDE_MAPPING')
+        gap, = region['reconsider_locations']
+        self.assertEqual((gap['line_start'], gap['line_end']), (6, 8))
+        self.assertEqual(gap['excerpt'], '\n'.join(before.splitlines()[5:8]))
+
+    def test_outside_edit_reports_javadoc_wholly_before_the_mapped_method(self):
+        before = '''class Policy {
+    /**
+     * Checks an input.
+     * Used by callers.
+     */
+    boolean allows(String value) {
+        return value != null;
+    }
+}
+'''
+        after = before.replace('Checks an input.', 'Checks a request.')
+        after = after.replace('return value != null;', 'return value != null && !value.isEmpty();')
+        patch = diff('Policy.java', before, after)
+        hunk, = split_hunks(patch)
+        scope = {'path': 'repo/Policy.java', 'symbol': 'allows', 'line_start': 6, 'line_end': 8, 'action': 'edit'}
+        with TemporaryDirectory() as tmp:
+            agent = self.agent(Path(tmp), hunk, before, [scope])
+            result = agent._implemented_hunk_evidence(hunk, patch)
+        self.assertFalse(result['ok'])
+        region, = result['regions']
+        self.assertEqual(region['site_binding']['status'], 'OUTSIDE_MAPPING')
+        gap, = region['reconsider_locations']
+        self.assertEqual((gap['line_start'], gap['line_end']), (3, 8))
+
+    def test_mixed_read_only_absence_and_inserted_member_require_joint_review(self):
+        from aosp_agent.mapped_coverage import collect_regions, _review_citation_issues
+        before = """package demo;
+class Policy {
+    boolean check(Request request) {
+        observe();
+        return true;
+    }
+
+    void observe() {}
+}
+"""
+        helper = '    boolean allow(String value) { return value != null; }\n\n'
+        candidate = before.replace('    void observe()', helper + '    void observe()')
+        fixed = candidate.replace('        return true;', '''        if (!allow(request.modernValue())) {
+            return false;
+        }
+        return true;''')
+        path = 'Policy.java'
+        hunk, = split_hunks(diff(path, before, fixed))
+        patch = diff(path, before, candidate)
+        targets = [
+            {'path': 'repo/' + path, 'symbol': 'observe', 'line_start': 8, 'line_end': 8, 'action': 'edit'},
+            {'path': 'repo/' + path, 'symbol': 'check', 'line_start': 3, 'line_end': 6, 'action': 'read_dependency'},
+            {'path': 'repo/demo/Request.java', 'symbol': 'Request', 'line_start': 2,
+             'line_end': 2, 'action': 'read_dependency'},
+        ]
+        for definition, expected in (('class Request {}', True),
+                                     ('class Request { String modernValue() { return null; } }', False)):
+            with self.subTest(definition=definition), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / path).write_text(candidate)
+                agent = self.agent(root, hunk, before, targets, {'demo/Request.java': 'package demo;\n' + definition})
+                evidence = agent._implemented_hunk_evidence(hunk, patch)
+                self.assertFalse(evidence['ok'])
+                requests = collect_regions(agent, [{'id': hunk['id'], 'target_evidence': evidence}], patch)
+                self.assertEqual(bool(requests), expected)
+                if expected:
+                    request, = requests
+                    self.assertEqual(request['kind'], 'mixed_java_blocks')
+                    self.assertEqual(request['absent_source_checks'][0]['missing_members'], ['modernValue'])
+                    self.assertEqual(request['candidate_lines'], [8])
+                    receipt = {'id': request['id'], 'verdict': 'COVERED', 'candidate_lines': [],
+                               'reason': 'No member declaration cited.'}
+                    self.assertTrue(_review_citation_issues([receipt], {request['id']: request}))
+
+    def test_cpp_qualified_definition_uses_the_named_owner(self):
+        from aosp_agent.mapped_coverage import _cpp_equivalent_evidence
+        before = 'int alpha::check() {\n    return 1;\n}\nint beta::check() { return 1; }\n'
+        after = before.replace('    return 1;', '    return 2;')
+        path = 'port.cpp'
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / path).write_text(after)
+            agent = SimpleNamespace(worktree=root, _artifact_baseline_text=lambda _: before,
+                record={'assessment': {'evidence': [], 'causal_chain': {'target_fault_state': 'Wrong default.'}}})
+            region = {'symbol': 'alpha::check', 'line_start': 1, 'line_end': 3, 'relationship': 'same_function'}
+            hunks = split_hunks(diff(path, before, after))
+            proof, error = _cpp_equivalent_evidence(agent, path, hunks, region)
+            self.assertIsNone(error)
+            self.assertEqual(proof['added_executable_lines'], [2])
+            proof, error = _cpp_equivalent_evidence(agent, path, hunks, {**region, 'symbol': 'beta::check'})
+            self.assertIsNone(proof)
+            self.assertIn('declaration', error)
+
+
 class FocusedRetryTest(unittest.TestCase):
     def test_retry_changes_only_failed_candidate_ranges(self):
         after = BASELINE.replace('        sink();', GUARD + '        sink();').replace(
