@@ -174,6 +174,9 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
                                  'line_start': mapping['line_start'], 'line_end': mapping['line_end'],
                                  'symbol': mapping['symbol'],
                                  'error': (region.get('error') or 'unresolved coverage')[:500]}
+                        if covered := region.get('covered_peer_symbols'):
+                            entry['covered_peer_symbols'] = covered
+                            entry['next_scope_step'] = 'Check whether this region needs an edit or pinned proof of absence.'
                         if entry not in blockers:
                             blockers.append(entry)
             for contradiction in result.get('hunk_contradictions', []):

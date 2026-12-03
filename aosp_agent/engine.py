@@ -741,6 +741,7 @@ class AospBackportAgent(CausalityChecks):
                             candidate_patch: str | None = None, *,
                             review_mapped=False) -> dict[str, Any]:
         """Require a complete, non-contradictory donor-hunk ledger."""
+        handoff = getattr(self, 'location_handoff', None)
         guarded = review_mapped and self.mapping_plan and self.mapping_plan.data().get('repair_contract')
         if guarded:
             self.record.pop('repair_obligation_review', None)
@@ -769,7 +770,11 @@ class AospBackportAgent(CausalityChecks):
             if claim["id"] not in hunks:
                 contradictions.append(f"unknown hunk id: {claim['id']}")
             elif claim["status"] == "need_not_ported":
-                if claim['id'] in getattr(self, 'record', {}).get('required_affected_units', ()):
+                absence = getattr(handoff, 'target_absences', {}).get(claim['id'], {})
+                reviewed_absence = (absence.get('whole_unit') and
+                                    re.search(r'\bevidence=no_target_counterpart\b', claim['reason']))
+                if (claim['id'] in getattr(self, 'record', {}).get('required_affected_units', ())
+                        and not reviewed_absence):
                     rejected_ids.add(claim['id'])
                     contradictions.append(f"{claim['id']}: confirmed donor fault requires a covered target edit")
                     continue
@@ -836,8 +841,17 @@ class AospBackportAgent(CausalityChecks):
                 for row in failed:
                     target = row['mapping']
                     citation_failures += bool(row.get('review', {}).get('citation_error'))
-                    contradictions.append(f"{claim['id']}: {target['path']}:{target['line_start']}-"
-                                          f"{target['line_end']} ({target['symbol']}): {row['error']}")
+                    message = f"{claim['id']}: {target['path']}:{target['line_start']}-{target['line_end']}"
+                    covered = [peer['mapping']['symbol'] for peer in evidence['regions']
+                               if peer['ok'] and not peer.get('untouched_ceiling') and 'mapping' in peer]
+                    detail = row['error']
+                    if handoff and target['path'].endswith('.java') and covered:
+                        row['covered_peer_symbols'] = covered
+                        detail += (' Keep covered regions (' + ', '.join(covered) + '). '
+                                   'Check the unresolved region separately against pinned target behavior. '
+                                   'If its behavior is absent, propose target_absences for its grounded '
+                                   'read anchor in the next scope plan; otherwise retain the needed edit.')
+                    contradictions.append(f"{message} ({target['symbol']}): {detail}")
             else:
                 contradictions.append(f"{claim['id']}: {evidence['error']}")
         coverage["accepted"] = sorted(expected_ids.intersection(claimed_ids) - rejected_ids)
@@ -885,18 +899,30 @@ class AospBackportAgent(CausalityChecks):
                             return {'required': True, 'ok': True, 'regions': [],
                                     'targets': sorted(set(covered)),
                                     'match': f'new file created in mapping plan: {covered[0]}'}
-                absent_construct = self._read_dependency_absent_construct(hunk)
-                if absent_construct:
+                absence = getattr(self.location_handoff, 'target_absences', {}).get(hunk['id'], {})
+                if absence.get('whole_unit'):
                     return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
-                            'error': ('unit has no selected edit region in the mapping plan and its '
-                                      'introduced construct appears absent in the mapped target file; '
-                                      'declare need_not_ported with evidence=no_target_counterpart backed '
-                                      'by a view-code UID on its mapped read_dependency region (or '
-                                      'semantic_equivalence / already_present if equivalent target code handles it)')}
-                return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None,
-                        'error': ('unit has no selected edit region in the mapping plan; declare '
-                                  'need_not_ported with evidence=semantic_equivalence or already_present '
-                                  'backed by view-code on its mapped read_dependency region')}
+                            'error': f"HUNK-RESULT {hunk['id']} need_not_ported evidence=no_target_counterpart "
+                                     'controller=reviewed_target_absence; use the independently reviewed receipt.'}
+                absent_construct = self._read_dependency_absent_construct(hunk)
+                category = ('no_target_counterpart' if absent_construct else
+                            'semantic_equivalence|already_present')
+                error = ('unit has no selected edit region in the mapping plan; '
+                         f"HUNK-RESULT {hunk['id']} need_not_ported evidence={category} tools=<uid> <reason>. "
+                         'Choose one category and explain what the pinned target code does.')
+                read_anchors = [(key, target) for key in (
+                    self.location_handoff.controller.by_key if self.location_handoff else (self.mapping_repository,))
+                    for target in self.mapping_plan.targets(key, unit_id=hunk['id'])
+                    if target['action'] == 'read_dependency']
+                if read_anchors:
+                    key, target = read_anchors[0]
+                    pin = self.mapping_plan.data()['targets'][key]
+                    source_args = {'operation': 'view', 'repo': f'target:{key}', 'ref': pin,
+                                   'path': target['path'], 'start': target['line_start'], 'end': target['line_end']}
+                    error += ' Obtain the UID by calling aosp_source with ' + json.dumps(source_args) + '.'
+                else:
+                    error += ' If a source anchor is needed, report the location gap.'
+                return {'required': True, 'ok': False, 'regions': [], 'targets': [], 'match': None, 'error': error}
             evidence = [self._implemented_hunk_evidence(hunk, candidate_patch, scope=region)
                         for region in regions]
             if len(regions) > 1 and candidate_patch:
@@ -1229,6 +1255,10 @@ class AospBackportAgent(CausalityChecks):
             return {"ok": True, "category": category, "tool_uids": []}
         if category == "no_target_counterpart":
             if self.location_handoff:
+                absence = getattr(self.location_handoff, 'target_absences', {}).get(hunk['id'], {})
+                if absence.get('whole_unit'):
+                    return {'ok': True, 'category': category, 'tool_uids': [],
+                            'controller_evidence': absence}
                 receipt = self.location_handoff.flag_support.get(hunk['id'])
                 if receipt:
                     return {'ok': True, 'category': category, 'tool_uids': [], 'controller_evidence': receipt}
@@ -2092,6 +2122,14 @@ class AospBackportAgent(CausalityChecks):
                 base_prompt += ('\nThe controller verified these donor flag cleanups have no target counterpart. '
                                 'Use evidence=no_target_counterpart for the listed units if they require no edit.\n'
                                 + json.dumps(handoff.flag_support, ensure_ascii=False))
+            if handoff and handoff.target_absences:
+                whole = sorted(ident for ident, receipt in handoff.target_absences.items() if receipt['whole_unit'])
+                mixed = sorted(handoff.target_absences.keys() - set(whole))
+                base_prompt += ('\nIndependently reviewed target behavior absences. For each whole unit, emit '
+                                'HUNK-RESULT <id> need_not_ported evidence=no_target_counterpart '
+                                'controller=reviewed_target_absence. For a mixed unit, implement and cite '
+                                'its remaining selected edits.\n'
+                                + json.dumps({'whole_units': whole, 'mixed_units': mixed}))
             if handoff:
                 base_prompt += handoff.coverage_feedback_prompt()
             if handoff and handoff.location_gaps:

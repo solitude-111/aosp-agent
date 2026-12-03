@@ -777,6 +777,83 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertEqual(child['assessment']['evidence'][0]['path'], 'peer/helper.py')
             self.assertEqual([Path(path).name for path in scopes[-1][1]], ['counter.py'])
 
+    def test_mixed_unit_absence_keeps_the_selected_edit_and_rejects_a_writable_citation(self):
+        for index in (1, 2):
+            with self.subTest(index=index), GitFixture() as fx:
+                candidate = location()
+                unit = candidate['units'][0]
+                unit['targets'].append({
+                    'path': 'repo/verify_contract.py', 'symbol': 'check entry point',
+                    'line_start': 1, 'line_end': 1, 'action': 'read_dependency',
+                    'relationship': 'dependency', 'reason': 'Pinned reader.',
+                })
+                unit['evidence'].append(unassociated_reference(fx))
+                response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+                response['target_absences'] = [{'unit_id': 'f001-h001', 'target_indices': [index],
+                                               'reason': 'The reader has no separate adjustment.'}]
+                review = {'regions': [{'id': 'f001-h001', 'verdict': 'COVERED', 'candidate_lines': [],
+                                       'absence_citations': [1], 'reason': 'Keep the producer edit.'}]}
+                outcome, calls, _ = self.execute(fx, response, located=candidate, turns={
+                    'sdk-mapped-coverage.jsonl': [(review, None)],
+                }, extras=[('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.',
+                            write_counter(FIXED))])
+                round_record = json.loads(Path(outcome['final_round_record']).read_text())
+                if index == 1:
+                    self.assertEqual(round_record['migration_scope_diagnostic']['path'],
+                                     '/target_absences/0/target_indices')
+                    self.assertTrue(all(call['read_only'] for call in calls))
+                else:
+                    receipt, = round_record['target_behavior_absences']
+                    self.assertFalse(receipt['whole_unit'])
+                    self.assertEqual(round_record['required_affected_units'], ['f001-h001'])
+                    self.assertEqual(outcome['patches']['repo']['replay'], 'pass')
+
+    def test_whole_unit_absence_requires_independent_pinned_review(self):
+        for verdict, citations, accepted in (
+                ('COVERED', [1], True), ('UNRESOLVED', [], False), ('COVERED', [2], False)):
+            with self.subTest(verdict=verdict, citations=citations), GitFixture() as fx:
+                git(fx.repo, 'checkout', '--detach', '-q', fx.donor)
+                (fx.repo / 'z.py').write_text('def show_total():\n    return 42\n')
+                git(fx.repo, 'add', 'z.py')
+                git(fx.repo, 'commit', '--amend', '--no-edit', '-q')
+                fx.donor = git(fx.repo, 'rev-parse', 'HEAD')
+                git(fx.repo, 'checkout', '--detach', '-q', fx.target)
+                route = routing_fixtures.ProjectFirstTest().plan()
+                route['obligations'].append({'unit_id': 'f002-h001', 'security_operation': 'Print a total.',
+                                             'questions': ['Does the target contain that caller?']})
+                candidate = location()
+                anchor = {
+                    'path': 'repo/verify_contract.py', 'symbol': 'validation entry point',
+                    'line_start': 1, 'line_end': 5, 'action': 'read_dependency',
+                    'relationship': 'dependency', 'reason': 'Existing checks only.',
+                }
+                candidate['units'].append({'id': 'f002-h001', 'targets': [anchor],
+                    'evidence': [{**unassociated_reference(fx), 'line_end': 5,
+                                  'excerpt': (fx.repo / 'verify_contract.py').read_text().strip()}],
+                    'location_notes': 'Read the target check body.'})
+                response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
+                response['target_absences'] = [{'unit_id': 'f002-h001', 'target_indices': [1],
+                                               'reason': 'The target check never calls show_total.'}]
+                review = {'regions': [{'id': 'f002-h001', 'verdict': verdict, 'candidate_lines': [],
+                                       'absence_citations': citations, 'reason': 'Inspect the target check.'}]}
+                with patch('aosp_agent.location_handoff.affected_fault_units',
+                           return_value={'f001-h001', 'f002-h001'}):
+                    outcome, calls, _ = self.execute(fx, response, located=candidate, turns={
+                        'sdk-routing-1.jsonl': [(route, None)], 'sdk-mapped-coverage.jsonl': [(review, None)],
+                    }, extras=[('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.\n'
+                                'HUNK-RESULT f002-h001 need_not_ported evidence=no_target_counterpart '
+                                'controller=reviewed_target_absence', write_counter(FIXED))])
+                self.assertEqual(outcome['impact_decision'], 'AFFECTED')
+                review_turn = next(call for call in calls if 'read_dependencies as absence_citations' in call['prompt'])
+                self.assertTrue(review_turn['read_only'])
+                self.assertIn(fx.target, review_turn['prompt'])
+                self.assertIn('from counter import normalize_count', review_turn['prompt'])
+                self.assertEqual(any(not call['read_only'] for call in calls), accepted)
+                if accepted:
+                    self.assertEqual(outcome['patches']['repo']['replay'], 'pass')
+                else:
+                    self.assertNotIn(outcome['status'], ('PATCH_UNVERIFIED', 'VALIDATED'))
+
     def test_read_only_donor_context_requires_a_grounded_coverage_disposition(self):
         for grounded in (False, True):
             with self.subTest(grounded=grounded), GitFixture() as fx:

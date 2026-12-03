@@ -41,6 +41,10 @@ EDIT_SCHEMA = obj(EDIT_FIELDS)
 def backend_report_schema(guarded_obligations, *, reused_impact=False, validate_selection=True):
     """Bind model-authored obligations to the controller's list for this run."""
     schema = deepcopy(EDIT_SCHEMA if reused_impact else BACKEND_SCHEMA)
+    schema['properties']['target_absences'] = {**array(obj({
+        'unit_id': STRING, 'target_indices': {**array(LINE), 'minItems': 1, 'maxItems': 8},
+        'reason': STRING,
+    })), 'maxItems': 8}
     allowed = list(dict.fromkeys(row['id'] for row in guarded_obligations))
     obligations = schema['properties']['repair_obligations']
     obligations['maxItems'] = len(allowed)
@@ -422,7 +426,10 @@ Use names observed in the target. When the donor API is missing, look for the ol
 its entrypoint or caller. Do not invent a matching declaration. Mark possible edits as edit
 and other evidence as read_dependency. For a needed new helper, quote the boundary between
 adjacent members of the actual target class and separately map affected callers. This is a
-candidate scope for a later backend, not a required edit. For imports, fields, tests and
+candidate scope for a later backend, not a required edit. In a hunk with both additions and
+checks, map new members separately from existing methods. Give absent-behavior checks a
+read_dependency anchor with pinned evidence about the older receiver or caller.
+For imports, fields, tests and
 configuration map the actual region. Cite target files only when they are mapped in the same
 unit. For a required dependency, map its region as read_dependency and cite the pinned lines.
 Choose the investigation that matches the donor change. For Binder or AIDL, trace the target
@@ -447,7 +454,9 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             '\nRecheck only these gaps; preserve still-valid locations. '
             'Any target region reported in location_gaps, migration_scope_error, or coverage_blockers '
             'as requiring target code modifications (including callers, dispatchers, headers, hook tables, '
-            'or state declarations outside the donor file) MUST be mapped with action: "edit", NOT "read_dependency":\n'
+            'or state declarations outside the donor file) MUST be mapped with action: "edit", NOT "read_dependency". '
+            'When a mixed-unit blocker asks to check absence, keep the covered regions and map the '
+            'disputed behavior as read_dependency only if the pinned source supports that conclusion:\n'
             + json.dumps(feedback, ensure_ascii=False)
         )
     hints = compact_location(location)
@@ -795,6 +804,49 @@ def migration_restart_seed(controller, result):
     return snapshot
 
 
+def target_absence_requests(controller, assessment, proposals):
+    """Build a review only from admitted, pinned read dependencies of that unit."""
+    units = {row['id']: row for row in assessment['units']}
+    source = {unit['id']: unit for unit in controller.units}
+    requests = []
+    for index, proposal in enumerate(proposals):
+        ident = proposal['unit_id']
+        targets = units.get(ident, {}).get('targets', [])
+        selected = [t for t in targets if t['action'] == 'edit']
+        indices = proposal['target_indices']
+        pointer = f'/target_absences/{index}'
+        if (not targets or not proposal['reason'].strip() or len(set(indices)) != len(indices)
+                or any(row['id'] == ident for row in requests)
+                or any(not 1 <= i <= len(targets) for i in indices)):
+            raise BackendEditSelectionError('target absence needs a unique grounded unit and target indices',
+                                            pointer)
+        dependencies = [targets[i - 1] for i in indices]
+        if any(t['action'] != 'read_dependency' or any(
+                t['path'] == edit['path'] and t['line_start'] <= edit['line_end']
+                and edit['line_start'] <= t['line_end'] for edit in selected) for t in dependencies):
+            raise BackendEditSelectionError('target absence must cite read dependencies outside its selected edits',
+                                            pointer + '/target_indices')
+        pinned = []
+        for target in dependencies:
+            repo, path = controller._owner(target['path'])
+            start, end = target['line_start'], target['line_end']
+            try:
+                lines = repo.read(path).splitlines()
+            except RepositoryReadConstraintError as exc:
+                raise BackendEditSelectionError('target absence source is unavailable at its pin',
+                                                pointer + '/target_indices') from exc
+            if not 1 <= start <= end <= len(lines):
+                raise BackendEditSelectionError('target absence requires a readable pinned source range',
+                                                pointer + '/target_indices')
+            pinned.append({**target, 'revision': repo.head, 'excerpt': '\n'.join(lines[start - 1:end])})
+        context = [t for t in targets if t not in dependencies and t['action'] == 'read_dependency']
+        requests.append({'id': ident, 'kind': 'target_behavior_absence', 'whole_unit': not selected,
+                         'proposal': proposal['reason'], 'donor_patch': source[ident]['patch'],
+                         'read_dependencies': pinned, 'other_read_dependencies': context,
+                         'selected_edits': selected})
+    return requests
+
+
 class BackendHandoff:
     def __init__(self, controller, location):
         from .retrieval import ACTIVE_BUDGET
@@ -802,6 +854,7 @@ class BackendHandoff:
         self.primary = location['primary_repository']
         self.migration = None
         self.flag_support = {}
+        self.target_absences = {}
         self.location_gaps = []
         self.budget = ACTIVE_BUDGET.get()
         seed = controller.backend_impact_seed
@@ -914,7 +967,13 @@ unit belongs outside edits, while any required changes to consumers belong in ed
 The controller checks the donor delta and target flag references. Return an empty array
 for either field when it does not apply.
 Select a member_insertion only if a new target member is required. Its insertion_lines
-name the permitted boundary; the wider quoted range is context.
+name the permitted boundary; the wider quoted range is context. For a mixed unit, keep required
+member insertions and method edits in edits. Use target_absences for a pinned read dependency
+that explains a donor behavior absent from this target. Give the unit ID, the 1-based indices
+of the omitted read anchors, and the target behavior that rules out an older equivalent path.
+If the whole unit is absent, omit it from edits. If one block is absent, keep the other edits.
+The controller independently reviews the cited ranges. A missing name or API does not establish
+absence. Keep an edit or report a location gap when the target still needs the protection.
 ''' + '\n' + assessment + scope_feedback + challenge + gap_instructions + self.coverage_feedback_prompt()
                 + '\nGrounded locations: ' + json.dumps(self.location, ensure_ascii=False)
                 + '\nUnverified location gaps: ' + json.dumps(self.controller.record.get('location_gaps', []), ensure_ascii=False)
@@ -925,7 +984,8 @@ name the permitted boundary; the wider quoted range is context.
             return ''
         return ('\nThe previous candidate did not establish the behaviors below. Recheck the cited '
                 'state writes, consumers and ordering using pinned source. Use these diagnostics '
-                'to correct the edit plan or report a grounded location gap.\n'
+                'to correct the edit plan or report a grounded location gap. For a mixed Java unit, preserve '
+                'covered regions and choose edit versus target_absences separately for the unresolved region.\n'
                 + json.dumps(self.coverage_feedback, ensure_ascii=False))
 
     def _ground_impact_gap(self, impact, proposal):
@@ -1093,7 +1153,28 @@ name the permitted boundary; the wider quoted range is context.
             primary = getattr(self, 'primary', self.location.get('primary_repository', ''))
             effective_location = _promote_selected_reads(controller, self.location, coalesced, primary)
             assessment, ids = select_edits(effective_location, coalesced)
-            missing = required - ids
+            proposals = response.get('target_absences', []) if ids else []
+            requests = target_absence_requests(controller, assessment, proposals)
+            verified_absences = {}
+            if requests:
+                from .mapped_coverage import _review
+                chain = impact.get('causal_chain', {})
+                for request in requests:
+                    request['required_fault_unit'] = request['id'] in required
+                    request['case_target_fault'] = chain.get('target_fault_state', '')
+                    request['target_fault_evidence'] = [
+                        impact['evidence'][i - 1] for i in chain.get('target_fault_evidence', [])]
+                reviewed = _review(child, requests, '')
+                for index, request in enumerate(requests):
+                    ident = request['id']
+                    review = reviewed[ident]
+                    if review['verdict'] != 'COVERED':
+                        raise BackendEditSelectionError(
+                            f'{ident}: target behavior absence unresolved: {review["reason"]}',
+                            f'/target_absences/{index}')
+                    verified_absences[ident] = {**request, 'review': review}
+            omitted = {ident for ident, receipt in verified_absences.items() if receipt['whole_unit']}
+            missing = required - ids - omitted
             if missing:
                 with_edit_anchor = {unit['id'] for unit in effective_location['units']
                                     if any(target['action'] == 'edit' for target in unit['targets'])}
@@ -1139,7 +1220,8 @@ name the permitted boundary; the wider quoted range is context.
                     'kind': BackendEditSelectionError.kind, 'diagnostic': diagnostic,
                     'verified_no_edit_units': sorted(verified_no_edit),
                     'targets': location['targets'], 'location_digest': digest(controller.grounded_location),
-                    'report': {key: deepcopy(response[key]) for key in EDIT_FIELDS}}
+                    'report': {key: deepcopy(response[key]) for key in (*EDIT_FIELDS, 'target_absences')
+                               if key in response}}
                 controller.record['replan_required'] = 'BACKEND_SCOPE_CORRECTION_REQUIRED'
             return self.unresolved(child, 'MIGRATION_SCOPE_UNRESOLVED', str(exc))
         except BackendLocationGap as exc:
@@ -1150,6 +1232,10 @@ name the permitted boundary; the wider quoted range is context.
             controller.record['replan_required'] = 'LOCATION_SCOPE_UNRESOLVED'
             return self.unresolved(child, 'MIGRATION_SCOPE_UNRESOLVED', str(exc))
         self.flag_support = verified_no_edit
+        self.target_absences = verified_absences
+        if self.target_absences:
+            for record in (controller.record, child.record):
+                record['target_behavior_absences'] = list(self.target_absences.values())
         if repair:
             controller.record['causal_evidence'] = {'status': 'BACKEND_CONFIRMED',
                                                     'groups': [{'repair_obligations': repair}]}
@@ -1207,6 +1293,10 @@ name the permitted boundary; the wider quoted range is context.
         if seed['causal_evidence']:
             controller.record['causal_evidence'] = deepcopy(seed['causal_evidence'])
         self.flag_support = deepcopy(seed['flag_support'])
+        self.target_absences = deepcopy(seed.get('target_absences', {}))
+        if self.target_absences:
+            for record in (controller.record, child.record):
+                record['target_behavior_absences'] = list(self.target_absences.values())
         if self.flag_support:
             controller.record['no_target_edit_support'] = list(self.flag_support.values())
             child.record['no_target_edit_support'] = list(self.flag_support.values())
@@ -1233,7 +1323,8 @@ name the permitted boundary; the wider quoted range is context.
             'plan': plan.data(), 'mapping_sha256': plan.sha256, 'primary': self.primary,
             'location': deepcopy(controller.grounded_location), 'impact': deepcopy(child.record['assessment']),
             'causal_evidence': deepcopy(controller.record.get('causal_evidence')),
-            'flag_support': deepcopy(self.flag_support), 'mechanical_hunk_ids': sorted(child.mechanical_hunk_ids),
+            'flag_support': deepcopy(self.flag_support), 'target_absences': deepcopy(self.target_absences),
+            'mechanical_hunk_ids': sorted(child.mechanical_hunk_ids),
             'required_affected_units': list(child.record['required_affected_units']),
             'previous_round': controller.run_dir.name}
 

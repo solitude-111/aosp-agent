@@ -229,6 +229,43 @@ class CppEquivalentCoverageTest(unittest.TestCase):
         self.assertEqual(_cpp_read_dependency_changes(agent, 'f001-h001', path, hunks,
             [edit, dependency], [edit, {**dependency, 'action': 'edit'}]), [])
 
+    def test_deduplicates_long_excerpts_with_or_without_last_line(self):
+        from aosp_agent.mapped_coverage import _dedupe_repeated_snippets
+
+        for snippet in ({'first_line': 5, 'excerpt': '  write_count();\n' * 40},
+                        {'first_line': 5, 'last_line': 44, 'excerpt': '  write_count();\n' * 40},
+                        {'first_line': 5, 'excerpt': '  write_count();\n'}):
+            with self.subTest(fields=tuple(snippet), length=len(snippet['excerpt'])):
+                rows = [{'id': ident, 'mapping': {'path': 'counter.cc'}, 'baseline': snippet}
+                        for ident in ('first', 'second')]
+                first, second = _dedupe_repeated_snippets(rows)
+                self.assertEqual(first['baseline'], snippet)
+                if len(snippet['excerpt']) > 512:
+                    self.assertEqual(second['baseline'], {
+                        **{key: value for key, value in snippet.items() if key != 'excerpt'},
+                        'same_as': 'first',
+                    })
+                else:
+                    self.assertEqual(second['baseline'], snippet)
+
+    def test_cpp_compaction_keeps_duplicate_excerpt_references(self):
+        from unittest.mock import patch
+        from aosp_agent.mapped_coverage import _review_payload
+
+        before = 'void count() {\n' + '    total += 1;\n' * 38 + '    display(total);\n}\n'
+        after = before.replace('display(total)', 'display(total + 1)')
+        shared = {'kind': 'cpp_equivalent_direct_edit', 'target_fault': 'Counter display.',
+                  'target_evidence': [], 'invariant': 'Display the desired total.', 'donor_patch': '',
+                  'mapping': {'path': 'count.cc'},
+                  'baseline': {'first_line': 1, 'excerpt': before},
+                  'candidate': {'first_line': 1, 'excerpt': after},
+                  'related_candidate_hunks': [{'path': 'count.cc', 'patch': diff('count.cc', before, after)}]}
+        with patch('aosp_agent.mapped_coverage.MAX_CONTEXT', 1):
+            payload = json.loads(_review_payload([{**shared, 'id': 'one'}, {**shared, 'id': 'two'}]))
+        self.assertTrue(payload['regions'][0]['candidate']['from_diff'])
+        for role in ('baseline', 'candidate'):
+            self.assertEqual(payload['regions'][1][role], {'first_line': 1, 'same_as': 'one'})
+
     def test_cpp_regions_share_identical_evidence_without_losing_region_references(self):
         from aosp_agent.mapped_coverage import _review_payload
         shared = {'kind': 'cpp_equivalent_direct_edit', 'target_fault': 'Shared state.',

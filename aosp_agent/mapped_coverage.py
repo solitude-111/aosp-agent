@@ -24,6 +24,7 @@ REVIEW_SCHEMA = obj({'regions': array(obj({
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['state_evidence'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['needed_target_citations'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['removed_baseline_lines'] = array(LINE)
+REVIEW_SCHEMA['properties']['regions']['items']['properties']['absence_citations'] = array(LINE)
 MAX_CONTEXT = 64 * 1024
 STATEMENTS = {'if_statement', 'return_statement', 'throw_statement',
               'expression_statement', 'local_variable_declaration'}
@@ -838,20 +839,25 @@ def _compact_cpp_review(payload):
                     and '\n'.join(lines[n] for n in numbers).strip() == excerpt['excerpt'].strip())
 
         baseline, candidate = region['baseline'], region['candidate']
-        restored = baseline['excerpt'].splitlines()
-        blocks = sorted((block for patch in patches for block in change_blocks(patch)),
-                        key=lambda block: block[0], reverse=True)
-        for first, _, changed in blocks:
-            index = first - baseline['first_line']
-            if not 0 <= index < len(restored):
-                continue
-            removed = [row['text'] for row in changed if row['marker'] == '-']
-            previous = restored[index:index + len(removed)]
-            if previous == removed or index == 0 and '\n'.join(previous).strip() == '\n'.join(removed).strip():
-                restored[index:index + len(removed)] = [row['text'] for row in changed if row['marker'] == '+']
-        if visible(candidate, new) or patches and '\n'.join(restored).strip() == candidate['excerpt'].strip():
-            region['candidate'] = {'first_line': candidate['first_line'], 'from_diff': True}
-        if visible(baseline, old):
+        if 'excerpt' in candidate:
+            candidate_in_diff = visible(candidate, new)
+            if not candidate_in_diff and 'excerpt' in baseline and patches:
+                restored = baseline['excerpt'].splitlines()
+                blocks = sorted((block for patch in patches for block in change_blocks(patch)),
+                                key=lambda block: block[0], reverse=True)
+                for first, _, changed in blocks:
+                    index = first - baseline['first_line']
+                    if not 0 <= index < len(restored):
+                        continue
+                    removed = [row['text'] for row in changed if row['marker'] == '-']
+                    previous = restored[index:index + len(removed)]
+                    if (previous == removed or index == 0
+                            and '\n'.join(previous).strip() == '\n'.join(removed).strip()):
+                        restored[index:index + len(removed)] = [row['text'] for row in changed if row['marker'] == '+']
+                candidate_in_diff = '\n'.join(restored).strip() == candidate['excerpt'].strip()
+            if candidate_in_diff:
+                region['candidate'] = {'first_line': candidate['first_line'], 'from_diff': True}
+        if 'excerpt' in baseline and visible(baseline, old):
             region['baseline'] = {'first_line': baseline['first_line'], 'from_diff': True}
 
     for index, hunk in enumerate(related):
@@ -875,8 +881,9 @@ def _dedupe_repeated_snippets(requests):
                        snippet.get('last_line'), snippet['excerpt'])
                 owner = seen.get(key)
                 if owner is not None:
-                    entry[role] = {'first_line': snippet['first_line'],
-                                   'last_line': snippet['last_line'], 'same_as': owner}
+                    entry[role] = {field: snippet[field] for field in ('first_line', 'last_line')
+                                   if field in snippet}
+                    entry[role]['same_as'] = owner
                 else:
                     seen[key] = request['id']
         compacted.append(entry)
@@ -926,6 +933,15 @@ def _review_response(result, schema, request_ids):
 
 
 _REVIEW_BY_KIND = {
+    'target_behavior_absence': """Verify the omission against the donor change, pinned read dependencies and
+the selected edit regions. For a whole unit, determine whether any target behavior still needs the
+donor protection. For a required fault unit, reconcile any omission with the grounded case target
+fault evidence. For a mixed unit, verify only the behavior tied to the omitted regions, and check
+that the remaining edit regions retain the other obligations. A missing symbol, API or an inconclusive
+search is insufficient. Explain the older or equivalent execution paths and why they cannot perform
+the omitted behavior. Return UNRESOLVED if a selected edit or an unexamined implementation could
+still be needed. For COVERED, return candidate_lines: [] and cite the supporting 1-based indices in
+read_dependencies as absence_citations.""",
     'conditional_java_effect': """For conditional_java_effect, use the controller's pinned source parent,
 fix and predicate binding to establish the required effect. Examine whether the source guard requests denial,
 termination, or closing of the protected operation. If preserving the caller's normal flow leaves that
@@ -998,6 +1014,8 @@ entries. Work read-only and report source coverage only."""
 def _candidate_citation_policy(request):
     """Return the controller's allowed candidate lines and whether all are required."""
     kind = request['kind']
+    if kind == 'target_behavior_absence':
+        return set(), True
     if kind == 'cpp_equivalent_direct_edit':
         return set(request['added_executable_lines'] + request['changed_field_lines']
                    + request['changed_signature_lines']), False
@@ -1034,6 +1052,10 @@ def _review_citation_issues(rows, requests):
             valid = valid and cited == allowed
         else:
             valid = valid and bool(cited or removed)
+        if kind == 'target_behavior_absence':
+            indices = row.get('absence_citations', [])
+            missing_evidence = (not indices or not row['reason'].strip()
+                                or any(not 1 <= i <= len(request['read_dependencies']) for i in indices))
         if kind == 'field_lifecycle':
             from .java_field_coverage import ROLES, receiver_key
             uses = request['state_uses']
@@ -1119,8 +1141,9 @@ def _review(agent, requests, candidate_patch, contract=()):
     scope = agent.model_scope(read_only=True)
     by_id = {request['id']: request for request in requests}
     cpp_regions = sum(r['kind'] == 'cpp_equivalent_direct_edit' for r in requests)
-    conditional_review = any(r['kind'] == 'conditional_java_effect' for r in requests)
-    if (contract or cpp_regions or conditional_review) and scope is not None:
+    pinned_review = any(r['kind'] in ('conditional_java_effect', 'target_behavior_absence')
+                             for r in requests)
+    if (contract or cpp_regions or pinned_review) and scope is not None:
         from dataclasses import replace
         scope = replace(scope, tool_readable=(), tool_context=None, tool_repositories={})
     try:
