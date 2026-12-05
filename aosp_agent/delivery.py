@@ -140,6 +140,11 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         notice = None
     else:
         replay, coverage, build = (checks[key] for key in ('replay', 'coverage', 'build'))
+        review = checks['post_fix_review']
+        review_alert = review in ('NEEDS_REVIEW', 'STALE')
+        review_text = {'NEEDS_REVIEW': '补丁复核提示存在风险', 'STALE': '补丁复核回执已失效',
+                       'INCOMPLETE': '补丁复核未完成', 'NOT_REQUESTED': '未运行补丁复核',
+                       'PASS': '补丁复核通过'}[review]
         if semantic_counterexample:
             tags.append('SEMANTIC_NOT_EQUIVALENT')
         if replay == 'FAIL':
@@ -149,6 +154,11 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         if coverage_conflict:
             tags.append('COVERAGE_CONFLICT')
         failures = bool(tags)
+        if review_alert:
+            tags.append('POST_FIX_' + review)
+            notice = review_text + '，须人工复核'
+        elif review != 'PASS':
+            tags.append('POST_FIX_UNREVIEWED')
         if selection == 'fallback':
             tags.append('FALLBACK_CANDIDATE')
         if interrupted:
@@ -171,19 +181,20 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             failure = (f'语义不等价（{semantic_counterexample}）' if semantic_counterexample else
                        '候选回放验证失败' if replay == 'FAIL' else
                        '候选构建验证失败' if build == 'FAIL' else f'覆盖证据冲突（{coverage_conflict}）')
-            summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}，仅供人工评审。'
-        elif (not partial_scope and replay == coverage == 'PASS' and checks['semantic'] == 'PASS'
-              and build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN')):
-            level = 'HIGH' if build == 'PASS' else 'MEDIUM'
+            review_note = f'，{review_text}' if review_alert else ''
+            summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}{review_note}，仅供人工评审。'
+        elif (not partial_scope and not review_alert and replay == coverage == 'PASS'
+              and checks['semantic'] == 'PASS' and build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN')):
+            level = 'HIGH' if build == review == 'PASS' else 'MEDIUM'
             label = '高置信' if level == 'HIGH' else '中置信'
-            summary = f'{label}，回放与语义覆盖校验通过，{build_text}。'
+            summary = f'{label}，回放与语义覆盖校验通过，{build_text}，{review_text}。'
             if level == 'HIGH':
                 notice = None
         else:
             level = 'TENTATIVE'
             detail = f'（{reason}）' if reason and coverage != 'PASS' else ''
             coverage_text = '语义覆盖校验已通过' if coverage == 'PASS' else '语义覆盖尚待补证'
-            summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，仅供人工复核。'
+            summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，{review_text}，仅供人工复核。'
     return {'level': level, 'tags': tags, 'summary': summary,
             'fallback_used': selection == 'fallback', 'selection': selection,
             'partial_scope': partial_scope, 'source_candidate_id': candidate_id,

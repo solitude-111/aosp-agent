@@ -1,4 +1,5 @@
 """Ground a conditionally applied Java effect before asking for semantic review."""
+import operator
 import re
 
 from .activation_binding import package_name
@@ -167,6 +168,26 @@ def _returned_predicate(source, node, constants=()):
     return None
 
 
+def _named_type(nodes, name):
+    matches = [node for node in nodes if node.type in TYPE_DECLARATIONS and method_name(node) == name]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _literal_constants(members):
+    constants = {}
+    for member in members:
+        if member.type != 'field_declaration' or not any(
+                n.type == 'modifiers' and {'static', 'final'} <= set(_tokens(n)) for n in member.named_children):
+            continue
+        for var in member.named_children:
+            if var.type != 'variable_declarator' or var.child_by_field_name('value') is None:
+                continue
+            value = _expression(var.child_by_field_name('value'))
+            if value.type in _SCALARS:
+                constants[method_name(var)] = (value.type, txt(value))
+    return constants
+
+
 def _definition(reader, revision, call):
     """Resolve only a pinned static boolean function with a provable return value."""
     found = reader(revision, call) if reader else None
@@ -182,11 +203,10 @@ def _definition(reader, revision, call):
     package, class_name = cls.rsplit('.', 1)
     if package_name(source.tree) != package:
         return None
-    classes = [n for n in source.tree.root_node.named_children
-               if n.type in TYPE_DECLARATIONS and method_name(n) == class_name]
-    if len(classes) != 1:
+    definition = _named_type(source.tree.root_node.named_children, class_name)
+    if definition is None:
         return None
-    members = _statements(classes[0].child_by_field_name('body'))
+    members = _statements(definition.child_by_field_name('body'))
     methods = [m for m in members if m.type == 'method_declaration' and method_name(m) == method
                and txt(m.child_by_field_name('type')) == 'boolean'
                and not m.child_by_field_name('parameters').named_children
@@ -196,17 +216,7 @@ def _definition(reader, revision, call):
     body = _statements(methods[0].child_by_field_name('body'))
     if len(body) != 1 or body[0].type != 'return_statement':
         return None
-    constants = {}
-    for member in members:
-        if member.type != 'field_declaration' or not any(
-                n.type == 'modifiers' and {'static', 'final'} <= set(_tokens(n)) for n in member.named_children):
-            continue
-        for var in member.named_children:
-            if var.type != 'variable_declarator' or var.child_by_field_name('value') is None:
-                continue
-            value = _expression(var.child_by_field_name('value'))
-            if value.type in _SCALARS:
-                constants[method_name(var)] = (value.type, txt(value))
+    constants = _literal_constants(members)
     expressed = _statements(body[0])
     if len(expressed) != 1:
         return None
@@ -243,24 +253,90 @@ def _instance_null_test(source, node):
             name, tuple(reversed(fields)))
 
 
-def _sdk_counterexample(donor, target):
-    # Only cite a difference on the same resolved SDK_INT field when a
-    # specific integer gives opposite outcomes in the two pinned returns.
-    field = ('field', 'android.os.Build.VERSION.SDK_INT')
-    if (not donor or not target or len(donor) != 3 or len(target) != 3
-            or donor[:2] != ('>=', field) or target[:2] != ('>=', field)):
+_SDK_INT = ('field', 'android.os.Build.VERSION.SDK_INT')
+_VERSION_CODES = 'android.os.Build.VERSION_CODES'
+_JAVA_INT_MAX = 2**31 - 1
+_ORDERS = {'<': operator.lt, '<=': operator.le, '>': operator.gt, '>=': operator.ge}
+_REVERSED_ORDER = {'<': '>', '<=': '>=', '>': '<', '>=': '<='}
+
+
+def _integer_value(value):
+    kind, number = value
+    if kind != 'decimal_integer_literal' or not re.fullmatch(r'(0|[1-9][0-9_]*)', number):
         return None
-    thresholds = [value[2] for value in (donor, target)]
-    if not all(len(value) == 2 and value[0] == 'decimal_integer_literal'
-               and re.fullmatch(r'[1-9][0-9]{0,8}', value[1]) for value in thresholds):
+    digits = number.replace('_', '')
+    return int(digits) if len(digits) <= 10 and int(digits) <= _JAVA_INT_MAX else None
+
+
+def _pinned_version_code(reader, revision, field):
+    name = field.removeprefix(_VERSION_CODES + '.')
+    if not field.startswith(_VERSION_CODES + '.') or not re.fullmatch(r'[A-Z][A-Z0-9_]*', name):
         return None
-    old, new = (int(value) for _, value in thresholds)
-    if old == new:
+    # This selector uses the existing bounded reader for the owning Build.java.
+    found = reader(revision, _VERSION_CODES) if reader else None
+    if found is None:
         return None
-    sdk = min(old, new)
-    source_effect = '执行' if sdk >= old else '跳过'
-    target_effect = '执行' if sdk >= new else '跳过'
-    return f'SDK_INT={sdk} 时，源守卫{source_effect}该操作，候选守卫{target_effect}该操作'
+    path, pin, text = found
+    source = JavaSource(path, text)
+    if not pin or source.tree.root_node.has_error or package_name(source.tree) != 'android.os':
+        return None
+    build = _named_type(source.tree.root_node.named_children, 'Build')
+    if build is None:
+        return None
+    codes = _named_type(_statements(build.child_by_field_name('body')), 'VERSION_CODES')
+    if codes is None:
+        return None
+    constants = _literal_constants(_statements(codes.child_by_field_name('body')))
+    value = _integer_value(constants[name]) if name in constants else None
+    if value is None:
+        return None
+    return value, {'path': path, 'revision': pin, 'symbol': field, 'value': value}
+
+
+def _sdk_comparison(predicate, reader, revision):
+    if predicate is None or len(predicate) != 3 or predicate[0] not in _ORDERS:
+        return None
+    order, left, right = predicate
+    if right == _SDK_INT:
+        order, left, right = _REVERSED_ORDER[order], right, left
+    if left != _SDK_INT or len(right) != 2:
+        return None
+    if right[0] == 'field':
+        constant = _pinned_version_code(reader, revision, right[1])
+        return (order, *constant) if constant else None
+    value = _integer_value(right)
+    return (order, value, None) if value is not None else None
+
+
+def _guard_counterexample(donor, target, reader):
+    if donor is None or target is None:
+        return None
+    booleans = (('true', 'true'), ('false', 'false'))
+    if donor in booleans and target in booleans and donor != target:
+        return {'semantic_counterexample': f'两个锁定守卫分别固定返回 {donor[0]} 和 {target[0]}'}
+    if donor == ('!', target) or target == ('!', donor):
+        return {'semantic_counterexample': '同一已绑定布尔表达式在两个守卫中互为取反'}
+
+    old = _sdk_comparison(donor, reader, 'donor')
+    new = _sdk_comparison(target, reader, 'target')
+    if old is None or new is None:
+        return None
+    old_order, old_boundary, old_constant = old
+    new_order, new_boundary, new_constant = new
+    # For two ordered comparisons, one integer per interval and both boundary
+    # points suffice. Consider only positive values representable by SDK_INT.
+    probes = {1} | {boundary + offset for boundary in (old_boundary, new_boundary)
+                    for offset in (-1, 0, 1)}
+    for sdk in sorted(probes):
+        if not 1 <= sdk <= _JAVA_INT_MAX:
+            continue
+        source = _ORDERS[old_order](sdk, old_boundary)
+        candidate = _ORDERS[new_order](sdk, new_boundary)
+        if source != candidate:
+            outcomes = ['执行' if match else '跳过' for match in (source, candidate)]
+            return {'semantic_counterexample': f'SDK_INT={sdk} 时，源中{outcomes[0]}该操作，候选中{outcomes[1]}该操作',
+                    'sdk_witness': sdk, 'version_code_definitions': [ref for ref in (old_constant, new_constant) if ref]}
+    return None
 
 
 def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
@@ -274,9 +350,9 @@ def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
         if donor and target:
             if donor[0] is not None and donor[0] == target[0]:
                 return {'binding': 'equivalent_pinned_return', 'definitions': [donor[1], target[1]]}
-            counterexample = _sdk_counterexample(donor[0], target[0])
+            counterexample = _guard_counterexample(donor[0], target[0], reader)
             if counterexample:
-                return {'semantic_counterexample': counterexample, 'definitions': [donor[1], target[1]]}
+                return {**counterexample, 'definitions': [donor[1], target[1]]}
         return None
     instance = _instance_null_test(upstream, old)
     if instance is not None and instance == _instance_null_test(candidate, new):
@@ -286,7 +362,7 @@ def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
     before, after = (_returned_predicate(src, node) for src, node in ((upstream, old), (candidate, new)))
     if before is not None and before == after:
         return {'binding': 'same_resolved_expression'}
-    return None
+    return _guard_counterexample(before, after, reader)
 
 
 def source_effect_context(patch, path, parent, fix):

@@ -399,30 +399,27 @@ class ProjectFirstAgent:
                         result = self._run(inspect_only=inspect_only, max_attempts=max_attempts or 3, verify=verify,
                                          impact_only=impact_only, mechanical=mechanical, _source_lease=lease)
                     self.execution.set_investigation_time(self.budget.data()['elapsed_seconds'])
-                    from .candidate_delivery import no_candidate, select_candidate
-                    from .output_budget import OutputBudgetUnavailable
-                    try:
-                        result['candidate_delivery'] = select_candidate(
-                            result, self.execution.root / 'candidate-store', self.run_dir)
-                    except (OSError, ValueError, OutputBudgetUnavailable) as exc:
-                        result['candidate_delivery'] = no_candidate(type(exc).__name__)
-                    self._save()
-                    return result
+                    return self._finalize_candidate_delivery(result)
             except LeaseBusy as exc:
-                from .candidate_delivery import no_candidate
                 self.record.update(status='BLOCKED', impact_decision='UNKNOWN', completion_blocked_by='ACTIVE_SOURCE_LEASE',
-                                   error={'type': type(exc).__name__, 'message': str(exc)},
-                                   candidate_delivery=no_candidate('ACTIVE_SOURCE_LEASE'))
-                self._save()
-                return self.record
+                                   error={'type': type(exc).__name__, 'message': str(exc)})
             except (BudgetExceeded, RecoveryBlocked) as exc:
-                from .candidate_delivery import no_candidate
-                reason = getattr(exc, 'kind', 'EXECUTION_OR_RECOVERY_BARRIER')
-                self.record.update(status='INCONCLUSIVE' if isinstance(exc, BudgetExceeded) else 'BLOCKED',
-                    completion_blocked_by=reason, error={'type': type(exc).__name__, 'message': str(exc)},
-                    candidate_delivery=no_candidate(reason))
-                self._save()
-                return self.record
+                exhausted = isinstance(exc, BudgetExceeded)
+                default_reason = 'BUDGET_EXHAUSTED' if exhausted else 'EXECUTION_OR_RECOVERY_BARRIER'
+                self.record.update(status='INCONCLUSIVE' if exhausted else 'BLOCKED',
+                    completion_blocked_by=getattr(exc, 'kind', None) or default_reason,
+                    error={'type': type(exc).__name__, 'message': str(exc)})
+            return self._finalize_candidate_delivery(self.record)
+
+    def _finalize_candidate_delivery(self, result):
+        from .candidate_delivery import no_candidate, select_candidate
+        try:
+            result['candidate_delivery'] = select_candidate(
+                result, self.execution.root / 'candidate-store', self.run_dir)
+        except (OSError, ValueError) as exc:
+            result['candidate_delivery'] = no_candidate(type(exc).__name__)
+        self._save()
+        return result
 
     def _run(self, *, inspect_only=False, max_attempts=3, verify=False, impact_only=False, mechanical=True,
              _source_lease=None):

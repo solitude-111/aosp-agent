@@ -13,7 +13,8 @@ from .output_budget import write_text
 
 UNSAFE = frozenset(('NATIVE_TOOL_BYPASS', 'SOURCE_AUDIT_UNVERIFIED', 'EDIT_SCOPE_CHANGED',
                    'BACKGROUND_CLEANUP_FAILED', 'ISOLATION_RESTORE_UNVERIFIED',
-                   'VERIFIER_CLEANUP_UNVERIFIED', 'SOURCE_VIEW_UNVERIFIED'))
+                   'VERIFIER_CLEANUP_UNVERIFIED', 'SOURCE_VIEW_UNVERIFIED',
+                   'ACTIVE_SOURCE_LEASE', 'EXECUTION_OR_RECOVERY_BARRIER'))
 UNCHECKED = {'replay': 'NOT_RUN', 'coverage': 'NOT_RUN', 'semantic': 'NOT_RUN',
              'build': 'NOT_RUN', 'post_fix_review': 'NOT_REQUESTED'}
 
@@ -114,8 +115,9 @@ def _checks(members, receipt, partial):
             build = 'NOT_RUN'
         else:
             build = 'INCOMPLETE'
-    review = _review(receipt)['status']
-    review = {'PASSED': 'PASS', 'INCOMPLETE': 'NOT_REQUESTED'}.get(review, review)
+    review = _review(receipt)['status'] if receipt.get('post_fix_review') else 'NOT_REQUESTED'
+    if review == 'PASSED':
+        review = 'PASS'
     checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review)
     return checks, fraction, reason, conflict, counterexample
 

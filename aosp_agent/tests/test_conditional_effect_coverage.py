@@ -1,10 +1,14 @@
 """Regressions for introducing a conditional effect while preserving normal flow."""
+import hashlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
+from aosp_agent.candidate_delivery import select_candidate
+from aosp_agent.candidate_store import CandidateStore, agent_identity
 from aosp_agent.continuation_proof import coverage_gate
+from aosp_agent.execution_budget import ExecutionBudget
 from aosp_agent.engine import AospBackportAgent
 from aosp_agent.mapping_plan import MappingPlan
 from aosp_agent.patches import split_hunks
@@ -124,6 +128,94 @@ class ConditionalEffectCoverageTest(unittest.TestCase):
                 result = check(candidate, reader=available)
                 self.assertEqual(result['status'], 'UNRESOLVED')
                 self.assertEqual(result['obligations'][0]['local_proof']['status'], 'GUARD_UNPROVEN')
+
+    def test_counterexamples_require_a_concrete_or_logical_difference(self):
+        candidate = FIX.replace('gate.Api', 'other.Version').replace('Api.ready()', 'Version.supported()')
+        build = ('package android.os; class Build { static class VERSION_CODES {'
+                 ' static final int UPSIDE_DOWN_CAKE = 34; } }')
+        for donor, target, expected in (
+                ('Build.VERSION.SDK_INT >= 31', 'SDK_INT > 31', 'SDK_INT=31'),
+                ('Build.VERSION.SDK_INT < 31', 'SDK_INT <= 31', 'SDK_INT=31'),
+                ('Build.VERSION.SDK_INT >= 31', 'SDK_INT > 30', None),
+                ('Build.VERSION.SDK_INT >= 31', 'SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE', 'SDK_INT=31'),
+                ('Build.VERSION.SDK_INT >= 31', 'SDK_INT >= CUTOVER', 'SDK_INT=31'),
+                ('true', 'false', '固定返回'),
+                ('Build.VERSION.SDK_INT >= 31', '!(SDK_INT >= 31)', '互为取反'),
+                ('Build.VERSION.SDK_INT >= 31', 'SDK_INT >= Build.VERSION_CODES.UNKNOWN', None),
+                ('Build.VERSION.SDK_INT >= 31', 'previewAllowed() || SDK_INT >= 31', None)):
+            with self.subTest(donor=donor, target=target):
+                donor_source = DONOR_API.replace('Build.VERSION.SDK_INT >= 31', donor)
+                target_source = TARGET_API.replace('SDK_INT >= 31', target).replace(
+                    'package other;', 'package other; import android.os.Build;').replace(
+                    'class Version {', 'class Version { static final int CUTOVER = 32;')
+                definitions = {('donor', 'gate.Api.ready'): ('Api.java', 'donor-pin', donor_source),
+                               ('target', 'other.Version.supported'): ('Version.java', 'target-pin', target_source),
+                               ('target', 'android.os.Build.VERSION_CODES'): ('Build.java', 'sdk-pin', build)}
+                result = check(candidate, reader=lambda rev, api: definitions.get((rev, api)))
+                proof = result['obligations'][0]['local_proof']
+                self.assertEqual(proof['status'], 'GUARD_UNPROVEN')
+                if expected:
+                    self.assertIn(expected, proof['semantic_counterexample'])
+                    if 'VERSION_CODES' in target:
+                        self.assertEqual(proof['version_code_definitions'][0]['revision'], 'sdk-pin')
+                else:
+                    self.assertNotIn('semantic_counterexample', proof)
+
+    def test_counterexample_reaches_archived_candidate_confidence(self):
+        candidate = FIX.replace('gate.Api', 'other.Version').replace('Api.ready()', 'Version.supported()')
+        patch = diff(PATH, BASELINE, candidate)
+        sha = hashlib.sha256(patch.encode()).hexdigest()
+        hunk, = split_hunks(diff(PATH, BASELINE, FIX))
+        ident = hunk['id']
+        region = {'path': 'repo/' + PATH, 'symbol': 'handle', 'line_start': 4, 'line_end': 7,
+                  'action': 'edit', 'relationship': 'same_function', 'reason': 'Defines the effect.'}
+        unit = {'id': ident, 'status': 'AFFECTED', 'invariant': 'Enable the flag on supported releases.',
+                'targets': [region]}
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source_sha = 'a' * 64
+            ledger = ExecutionBudget(root, source_sha)
+            round_record = root / 'run.json'
+            round_record.write_text('{"status":"VALIDATION_FAILED"}')
+            (root / PATH).write_text(candidate)
+            store = CandidateStore(root / 'candidate-store')
+            agent = object.__new__(AospBackportAgent)
+            agent.record = {'required_affected_units': [ident], 'patch_sha256': sha}
+            agent.case = SimpleNamespace(files=(PATH,), repository='repo', target_commit='pinned',
+                source_parent='parent-pin', source_commit='fix-pin', donor_repository=None)
+            agent.input_diff = None
+            agent._current_hunks = [hunk]
+            agent.worktree = agent.run_dir = root
+            agent.mapping_repository = 'repo'
+            agent.mapping_plan = MappingPlan.create({'units': [unit], 'writable_paths': ['repo/' + PATH]},
+                [SimpleNamespace(key='repo', head='pinned')], [hunk], {})
+            agent._target_baseline_lines = lambda _: BASELINE.splitlines()
+            agent._artifact_baseline_text = lambda _: BASELINE
+            agent._conditional_donor_sources = lambda _: (PATH, BASELINE, FIX)
+            definitions = {('donor', 'gate.Api.ready'): ('Api.java', 'donor-pin', DONOR_API),
+                ('target', 'other.Version.supported'): ('Version.java', 'target-pin',
+                    TARGET_API.replace('SDK_INT >= 31', 'SDK_INT > 31'))}
+            agent._read_conditional_predicate = lambda _, rev, api: definitions.get((rev, api))
+            agent._candidate_store = store
+            with ledger.active():
+                attempt = store.begin(agent_identity(agent), source_record=round_record)
+                row_id = store.observe(attempt, patch)
+                agent.record['candidate_id'] = row_id
+                scope = agent.mapping_plan.sha256
+                store.evidence(row_id, 'export_audit', {'status': 'PASS', 'patch_sha256': sha,
+                    'mapping_plan_sha256': scope, 'expected_edit_repositories': ['repo'],
+                    'round_record': str(round_record), 'attempt_id': attempt})
+                store.finish(attempt, status='VALIDATION_FAILED')
+                claims = agent._check_hunk_results(f'HUNK-RESULT {ident} implemented conditional effect',
+                                                   [PATH], patch, review_mapped=True)
+                self.assertFalse(claims['ok'])
+                agent._record_candidate_coverage(claims)
+            confidence = select_candidate({'input_patch_sha256': source_sha, 'status': 'INCONCLUSIVE'},
+                                          store.root, root)['confidence']
+            self.assertEqual(confidence['level'], 'LOW')
+            self.assertEqual(confidence['checks']['semantic'], 'NOT_EQUIVALENT')
+            self.assertIn('SEMANTIC_NOT_EQUIVALENT', confidence['tags'])
+            self.assertIn('SDK_INT=31', confidence['summary'])
 
     def test_retains_identity_of_newly_created_returned_value(self):
         baseline = BASELINE.replace('void handle()', 'Dialog handle()').replace(

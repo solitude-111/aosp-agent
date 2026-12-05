@@ -116,6 +116,42 @@ class ProjectFirstTest(unittest.TestCase):
             self.assertEqual(exported['patches']['repo']['sha256'], result['patches']['repo']['sha256'])
             self.assertEqual(result, json.loads((agent.run_dir / 'run.json').read_text()))
 
+    def test_entry_budget_exhaustion_returns_previously_archived_candidate(self):
+        from aosp_agent.mapped_backend import SourceAuditUnverified
+        from aosp_agent.retrieval import BudgetExceeded
+        with GitFixture() as fx:
+            stub = SimpleNamespace(units=diff_units(self.source().decode()))
+            coverage = workflow.DiffWorkflowTest().coverage(stub)
+            runtime = QueueRuntime([(self.assessment(), None),
+                (coverage, lambda cwd: (cwd / 'repo/counter.py').write_text(FIXED))])
+            catalog = self.catalog(fx)
+            agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=catalog,
+                repository_keys=['repo'], runtime_factory=runtime.factory, auto_validation=False)
+            original = agent.run()['candidate_delivery']
+            self.assertEqual(original['confidence']['level'], 'MEDIUM')
+
+            for name, error, level in (
+                    ('resumed-budget', BudgetExceeded('entry execution time exhausted'), 'MEDIUM'),
+                    ('resumed-audit', SourceAuditUnverified('unverified source scope'), 'NONE')):
+                with self.subTest(name=name):
+                    resume = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, task_id=name,
+                        catalog=catalog, repository_keys=['repo'], execution_budget=agent.execution,
+                        auto_validation=False)
+                    with patch.object(resume.execution, 'active', side_effect=error), patch.object(resume, '_run') as run:
+                        result = resume.run()
+                    run.assert_not_called()
+                    self.assertEqual(result['delivery_status'], 'BLOCKED')
+                    exported = result['candidate_delivery']
+                    self.assertEqual(exported['confidence']['level'], level)
+                    if level == 'MEDIUM':
+                        self.assertEqual(result['status'], 'INCONCLUSIVE')
+                        self.assertEqual(result['completion_blocked_by'], 'BUDGET_EXHAUSTED')
+                        self.assertEqual(exported['confidence']['selection'], 'fallback')
+                        self.assertEqual(exported['patches'], original['patches'])
+                    else:
+                        self.assertEqual(result['status'], 'BLOCKED')
+                        self.assertEqual(exported['patches'], {})
+
     def test_replanning_correction_keeps_admitted_projects_without_another_router(self):
         with GitFixture() as fx:
             catalog = self.catalog(fx, peer=True)

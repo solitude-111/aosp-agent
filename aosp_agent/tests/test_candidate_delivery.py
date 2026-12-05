@@ -7,6 +7,7 @@ import unittest
 from aosp_agent.candidate_delivery import select_candidate
 from aosp_agent.candidate_store import CandidateStore
 from aosp_agent.delivery import candidate_summary
+from test_delivery import review
 
 
 class CandidateDeliveryTest(unittest.TestCase):
@@ -80,7 +81,10 @@ class CandidateDeliveryTest(unittest.TestCase):
         self.assertEqual(self.select()['confidence']['level'], 'NONE')
         one, round_record, patch, verified = self.archive('complete', coverage='PASS', replay='pass', build='PASS')
         self.record.update(status='VALIDATED', patches={'alpha': patch}, verification={'alpha': verified},
-                           final_round_record=round_record)
+                           final_round_record=round_record, candidate_bundle_sha256='exact-bundle',
+                           post_fix_review={'status': 'COMPLETED', 'bundle_sha256': 'exact-bundle',
+                               'patches': {'alpha': patch['sha256']}, 'repositories': {'alpha': 'COMPLETED'}},
+                           post_fix_impact={'alpha': review()})
         exported = self.select()
         confidence = exported['confidence']
         self.assertEqual((confidence['level'], confidence['selection']), ('HIGH', 'primary'))
@@ -90,6 +94,29 @@ class CandidateDeliveryTest(unittest.TestCase):
         confidence = self.select()['confidence']
         self.assertEqual((confidence['level'], confidence['selection']), ('MEDIUM', 'fallback'))
         self.assertIn('BUILD_UNVERIFIED', confidence['tags'])
+
+    def test_bound_post_fix_review_controls_the_highest_eligible_confidence(self):
+        _, round_record, patch, verified = self.archive('ready', coverage='PASS', replay='pass', build='PASS')
+        completed = {'status': 'COMPLETED', 'bundle_sha256': 'exact-bundle',
+                     'patches': {'alpha': patch['sha256']}, 'repositories': {'alpha': 'COMPLETED'}}
+        self.record.update(status='VALIDATED', patches={'alpha': patch}, verification={'alpha': verified},
+                           final_round_record=round_record, candidate_bundle_sha256='exact-bundle')
+        for receipt, risk, check, level, tag in (
+                (completed, 'low', 'PASS', 'HIGH', None),
+                (completed, 'high', 'NEEDS_REVIEW', 'TENTATIVE', 'POST_FIX_NEEDS_REVIEW'),
+                (dict(completed, bundle_sha256='older-bundle'), 'low', 'STALE', 'TENTATIVE', 'POST_FIX_STALE'),
+                ({'status': 'NOT_REQUESTED'}, 'low', 'NOT_REQUESTED', 'MEDIUM', 'POST_FIX_UNREVIEWED'),
+                ({'status': 'INCOMPLETE'}, 'low', 'INCOMPLETE', 'MEDIUM', 'POST_FIX_UNREVIEWED')):
+            with self.subTest(check=check):
+                self.record.update(post_fix_review=receipt, post_fix_impact={'alpha': review(risk)})
+                confidence = self.select()['confidence']
+                self.assertEqual(confidence['checks']['post_fix_review'], check)
+                self.assertEqual(confidence['level'], level)
+                if tag:
+                    self.assertIn(tag, confidence['tags'])
+                    self.assertTrue(confidence['advisory_notice'])
+                else:
+                    self.assertIsNone(confidence['advisory_notice'])
 
     def test_explicit_negative_evidence_is_distinct_from_missing_proof(self):
         bad, _, _, _ = self.archive('bad guard', coverage='FAIL', replay='pass',
