@@ -804,11 +804,27 @@ def migration_restart_seed(controller, result):
     return snapshot
 
 
-def target_absence_requests(controller, assessment, proposals):
-    """Build a review only from admitted, pinned read dependencies of that unit."""
+def target_absence_requests(controller, assessment, proposals, *, impact, required):
+    """Build a bounded review from selected and supporting pinned read anchors."""
+    from .mapped_coverage import MAX_CONTEXT
+
     units = {row['id']: row for row in assessment['units']}
     source = {unit['id']: unit for unit in controller.units}
-    requests = []
+    chain = impact.get('causal_chain', {})
+    fault_evidence = [impact['evidence'][i - 1] for i in chain.get('target_fault_evidence', [])]
+    requests, files = [], {}
+
+    def pinned_excerpt(target):
+        workspace_path = target['path']
+        if workspace_path not in files:
+            repo, path = controller._owner(workspace_path)
+            files[workspace_path] = repo.head, repo.read(path).splitlines()
+        revision, lines = files[workspace_path]
+        start, end = target['line_start'], target['line_end']
+        if not 1 <= start <= end <= len(lines):
+            raise RepositoryReadConstraintError('invalid pinned source range')
+        return {**target, 'revision': revision, 'excerpt': '\n'.join(lines[start - 1:end])}
+
     for index, proposal in enumerate(proposals):
         ident = proposal['unit_id']
         targets = units.get(ident, {}).get('targets', [])
@@ -820,30 +836,40 @@ def target_absence_requests(controller, assessment, proposals):
                 or any(not 1 <= i <= len(targets) for i in indices)):
             raise BackendEditSelectionError('target absence needs a unique grounded unit and target indices',
                                             pointer)
-        dependencies = [targets[i - 1] for i in indices]
-        if any(t['action'] != 'read_dependency' or any(
-                t['path'] == edit['path'] and t['line_start'] <= edit['line_end']
-                and edit['line_start'] <= t['line_end'] for edit in selected) for t in dependencies):
+        read_targets = {i: {**t, 'target_index': i} for i, t in enumerate(targets, 1)
+                        if t['action'] == 'read_dependency' and not any(
+                            t['path'] == e['path'] and t['line_start'] <= e['line_end']
+                            and e['line_start'] <= t['line_end'] for e in selected)}
+        if any(i not in read_targets for i in indices):
             raise BackendEditSelectionError('target absence must cite read dependencies outside its selected edits',
                                             pointer + '/target_indices')
-        pinned = []
-        for target in dependencies:
-            repo, path = controller._owner(target['path'])
-            start, end = target['line_start'], target['line_end']
-            try:
-                lines = repo.read(path).splitlines()
-            except RepositoryReadConstraintError as exc:
-                raise BackendEditSelectionError('target absence source is unavailable at its pin',
-                                                pointer + '/target_indices') from exc
-            if not 1 <= start <= end <= len(lines):
-                raise BackendEditSelectionError('target absence requires a readable pinned source range',
-                                                pointer + '/target_indices')
-            pinned.append({**target, 'revision': repo.head, 'excerpt': '\n'.join(lines[start - 1:end])})
-        context = [t for t in targets if t not in dependencies and t['action'] == 'read_dependency']
+        try:
+            pinned = [pinned_excerpt(read_targets[i]) for i in indices]
+        except RepositoryReadConstraintError as exc:
+            raise BackendEditSelectionError('target absence requires a readable pinned source range',
+                                            pointer + '/target_indices') from exc
+        context = [t for i, t in read_targets.items() if i not in indices]
         requests.append({'id': ident, 'kind': 'target_behavior_absence', 'whole_unit': not selected,
                          'proposal': proposal['reason'], 'donor_patch': source[ident]['patch'],
                          'read_dependencies': pinned, 'other_read_dependencies': context,
-                         'selected_edits': selected})
+                         'selected_edits': selected, 'required_fault_unit': ident in required,
+                         'case_target_fault': chain.get('target_fault_state', ''),
+                         'target_fault_evidence': fault_evidence})
+    # Preserve explicitly chosen excerpts first. Additional grounded ranges can
+    # supply the receiver or older implementation that makes an omission valid.
+    for request in requests:
+        context = request['other_read_dependencies']
+        pinned = request['read_dependencies']
+        for target in tuple(context):
+            try:
+                excerpt = pinned_excerpt(target)
+            except RepositoryReadConstraintError:
+                continue
+            pinned.append(excerpt)
+            if len(json.dumps(requests, ensure_ascii=False).encode()) <= MAX_CONTEXT:
+                context.remove(target)
+            else:
+                pinned.pop()
     return requests
 
 
@@ -1154,23 +1180,20 @@ absence. Keep an edit or report a location gap when the target still needs the p
             effective_location = _promote_selected_reads(controller, self.location, coalesced, primary)
             assessment, ids = select_edits(effective_location, coalesced)
             proposals = response.get('target_absences', []) if ids else []
-            requests = target_absence_requests(controller, assessment, proposals)
+            requests = target_absence_requests(controller, assessment, proposals,
+                                               impact=impact, required=required)
             verified_absences = {}
             if requests:
                 from .mapped_coverage import _review
-                chain = impact.get('causal_chain', {})
-                for request in requests:
-                    request['required_fault_unit'] = request['id'] in required
-                    request['case_target_fault'] = chain.get('target_fault_state', '')
-                    request['target_fault_evidence'] = [
-                        impact['evidence'][i - 1] for i in chain.get('target_fault_evidence', [])]
                 reviewed = _review(child, requests, '')
                 for index, request in enumerate(requests):
                     ident = request['id']
                     review = reviewed[ident]
                     if review['verdict'] != 'COVERED':
+                        missing = [t['target_index'] for t in request['other_read_dependencies']]
+                        detail = f' Grounded target_indices without excerpts: {missing}.' if missing else ''
                         raise BackendEditSelectionError(
-                            f'{ident}: target behavior absence unresolved: {review["reason"]}',
+                            f'{ident}: target behavior absence unresolved: {review["reason"]}{detail}',
                             f'/target_absences/{index}')
                     verified_absences[ident] = {**request, 'review': review}
             omitted = {ident for ident, receipt in verified_absences.items() if receipt['whole_unit']}

@@ -788,13 +788,25 @@ class LocationHandoffTest(unittest.TestCase):
                     'relationship': 'dependency', 'reason': 'Pinned reader.',
                 })
                 unit['evidence'].append(unassociated_reference(fx))
+                reader_path = 'repo/check_lower.py'
+                reader_lines = (fx.repo / 'check_lower.py').read_text().splitlines()
+                unit['targets'].append({
+                    'path': reader_path, 'symbol': 'lower bound reader',
+                    'line_start': 1, 'line_end': 2, 'action': 'read_dependency',
+                    'relationship': 'dependency', 'reason': 'Older receiver implementation.',
+                })
+                unit['evidence'].append({
+                    'origin': 'target', 'path': reader_path, 'line_start': 1, 'line_end': 2,
+                    'excerpt': '\n'.join(reader_lines[:2]), 'claim': 'Pinned reader behavior.',
+                })
                 response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
                 response['target_absences'] = [{'unit_id': 'f001-h001', 'target_indices': [index],
                                                'reason': 'The reader has no separate adjustment.'}]
                 review = {'regions': [{'id': 'f001-h001', 'verdict': 'COVERED', 'candidate_lines': [],
-                                       'absence_citations': [1], 'reason': 'Keep the producer edit.'}]}
+                                       'absence_citations': [1, 3], 'reason': 'Keep the producer edit.'}]}
+                corrected = {'regions': [{**review['regions'][0], 'absence_citations': [1, 2]}]}
                 outcome, calls, _ = self.execute(fx, response, located=candidate, turns={
-                    'sdk-mapped-coverage.jsonl': [(review, None)],
+                    'sdk-mapped-coverage.jsonl': [(review, None), (corrected, None)],
                 }, extras=[('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.',
                             write_counter(FIXED))])
                 round_record = json.loads(Path(outcome['final_round_record']).read_text())
@@ -805,6 +817,15 @@ class LocationHandoffTest(unittest.TestCase):
                 else:
                     receipt, = round_record['target_behavior_absences']
                     self.assertFalse(receipt['whole_unit'])
+                    self.assertEqual([item['target_index'] for item in receipt['read_dependencies']], [2, 3])
+                    self.assertEqual(receipt['read_dependencies'][1]['revision'], fx.target)
+                    self.assertEqual(receipt['read_dependencies'][1]['excerpt'], '\n'.join(reader_lines[:2]))
+                    self.assertEqual(receipt['review']['absence_citations'], [1, 2])
+                    correction, = [call for call in calls if 'Citation errors:' in call['prompt']]
+                    self.assertTrue(correction['read_only'])
+                    self.assertIn('"CITATION_INVALID"', correction['prompt'])
+                    self.assertIn('"invalid_absence_citations": [3]', correction['prompt'])
+                    self.assertIn('"allowed_absence_citations": [1, 2]', correction['prompt'])
                     self.assertEqual(round_record['required_affected_units'], ['f001-h001'])
                     self.assertEqual(outcome['patches']['repo']['replay'], 'pass')
 
@@ -838,8 +859,9 @@ class LocationHandoffTest(unittest.TestCase):
                                        'absence_citations': citations, 'reason': 'Inspect the target check.'}]}
                 with patch('aosp_agent.location_handoff.affected_fault_units',
                            return_value={'f001-h001', 'f002-h001'}):
+                    review_turns = [(review, None)] * (2 if citations == [2] else 1)
                     outcome, calls, _ = self.execute(fx, response, located=candidate, turns={
-                        'sdk-routing-1.jsonl': [(route, None)], 'sdk-mapped-coverage.jsonl': [(review, None)],
+                        'sdk-routing-1.jsonl': [(route, None)], 'sdk-mapped-coverage.jsonl': review_turns,
                     }, extras=[('HUNK-RESULT f001-h001 implemented evidence=ordinary Fixed.\n'
                                 'HUNK-RESULT f002-h001 need_not_ported evidence=no_target_counterpart '
                                 'controller=reviewed_target_absence', write_counter(FIXED))])
@@ -849,6 +871,8 @@ class LocationHandoffTest(unittest.TestCase):
                 self.assertIn(fx.target, review_turn['prompt'])
                 self.assertIn('from counter import normalize_count', review_turn['prompt'])
                 self.assertEqual(any(not call['read_only'] for call in calls), accepted)
+                self.assertEqual(sum('Citation errors:' in call['prompt'] for call in calls),
+                                 int(citations == [2]))
                 if accepted:
                     self.assertEqual(outcome['patches']['repo']['replay'], 'pass')
                 else:

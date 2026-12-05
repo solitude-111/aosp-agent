@@ -706,7 +706,10 @@ def _cpp_read_dependency_changes(agent, unit_id, path, hunks, targets, edits):
 
 
 def _queue_review(requests, row, request):
-    if len(requests) >= 16 or len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT:
+    if len(requests) >= 16 or (
+            len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT
+            and (request['kind'] != 'cpp_equivalent_direct_edit'
+                 or len(_review_payload([request]).encode()) > MAX_CONTEXT)):
         row['error'] = 'mapped coverage proof exceeds its bounded source window'
         return
     row.update(coverage_request=request['id'], coverage_kind=request['kind'],
@@ -724,6 +727,7 @@ def collect_regions(agent, claims, candidate_patch):
     cache, requests = {}, []
     edits = [row for row in plan.targets(agent.mapping_repository)
              if row['action'] == 'edit' and row['status'] == 'AFFECTED']
+    cpp_candidate_hunks = None
     for claim in claims:
         evidence = claim.get('target_evidence')
         if not evidence or evidence['ok']:
@@ -777,15 +781,14 @@ def collect_regions(agent, claims, candidate_patch):
                     continue
                 detail, error = _cpp_equivalent_evidence(agent, path, candidate_hunks, region)
                 if detail:
-                    # Include scoped hunks from the whole unit. A wrapper can
-                    # move its implementation elsewhere in its own edit range.
-                    detail['related_candidate_hunks'] = [
-                        {'path': hunk['path'], 'patch': hunk['patch']} for hunk in hunks
-                        if any(hunk['path'] == peer['path']
-                               and any(peer['line_start'] <= first <= last <= peer['line_end']
-                                       for first, last, _ in change_blocks(hunk['patch']))
-                               for peer in mappings)
-                    ]
+                    # Calls, definitions and declarations may belong to different mapped units.
+                    if cpp_candidate_hunks is None:
+                        cpp_candidate_hunks = [
+                            {'path': hunk['path'], 'patch': hunk['patch']} for hunk in hunks
+                            if any(edit['path'] == hunk['path']
+                                   and edit['line_start'] <= first <= last <= edit['line_end']
+                                   for first, last, _ in change_blocks(hunk['patch']) for edit in edits)]
+                    detail['related_candidate_hunks'] = cpp_candidate_hunks
             elif region.get('region_kind') == 'imports' or (
                     not region.get('region_kind')
                     and inside_java_imports(before, region['line_start'], region['line_end'])):
@@ -941,7 +944,10 @@ that the remaining edit regions retain the other obligations. A missing symbol, 
 search is insufficient. Explain the older or equivalent execution paths and why they cannot perform
 the omitted behavior. Return UNRESOLVED if a selected edit or an unexamined implementation could
 still be needed. For COVERED, return candidate_lines: [] and cite the supporting 1-based indices in
-read_dependencies as absence_citations.""",
+read_dependencies as absence_citations. The optional target_index identifies the original
+location target, not a citation index. Entries under other_read_dependencies are location hints
+without source excerpts. If source is missing, name the receiver or implementation needed and
+any original target_index that could ground it.""",
     'conditional_java_effect': """For conditional_java_effect, use the controller's pinned source parent,
 fix and predicate binding to establish the required effect. Examine whether the source guard requests denial,
 termination, or closing of the protected operation. If preserving the caller's normal flow leaves that
@@ -979,8 +985,10 @@ invariant and are used where needed. For COVERED, cite every listed member decla
 explain each omitted check. Return UNRESOLVED if either part remains unproven.""",
     'cpp_equivalent_direct_edit': """For cpp_equivalent_direct_edit, compare the pinned target fault with
 the candidate changes. Use context_index (1-based) to find target_evidence, invariant and donor_patch
-in shared_cpp_context. Follow related_hunk_indices (1-based) into related_candidate_hunks for a repair
-spanning functions. A baseline marked from_diff uses the old side of those hunks. Reconstruct a
+in shared_cpp_context. The target_evidence describes the pinned baseline. Follow related_hunk_indices
+(1-based) into related_candidate_hunks for the exact candidate changes across mapped units, and check
+those changes before drawing conclusions from baseline excerpts. A baseline marked from_diff uses the
+old side of those hunks. Reconstruct a
 candidate marked from_diff from the baseline and those exact changes.
 Verify what closes the faulty path, including when a statement is removed or the donor API is absent.
 For shared state, check ownership, lifetime, producer and consumer ordering, overlapping calls and
@@ -1054,8 +1062,10 @@ def _review_citation_issues(rows, requests):
             valid = valid and bool(cited or removed)
         if kind == 'target_behavior_absence':
             indices = row.get('absence_citations', [])
-            missing_evidence = (not indices or not row['reason'].strip()
-                                or any(not 1 <= i <= len(request['read_dependencies']) for i in indices))
+            allowed_absence = set(range(1, len(request['read_dependencies']) + 1))
+            invalid_absence = set(indices) - allowed_absence
+            missing_evidence = not (indices and row['reason'].strip() and allowed_absence)
+            valid = valid and not invalid_absence
         if kind == 'field_lifecycle':
             from .java_field_coverage import ROLES, receiver_key
             uses = request['state_uses']
@@ -1072,6 +1082,9 @@ def _review_citation_issues(rows, requests):
             if kind == 'cpp_equivalent_direct_edit':
                 issue.update(allowed_removed_baseline_lines=sorted(allowed_removals),
                              invalid_removed_baseline_lines=sorted(removed - allowed_removals))
+            if kind == 'target_behavior_absence':
+                issue.update(allowed_absence_citations=sorted(allowed_absence),
+                             invalid_absence_citations=sorted(invalid_absence))
             if kind == 'field_lifecycle':
                 issue['invalid_state_evidence'] = sorted(i for i in indices if not 1 <= i <= len(uses))
             issues[row['id']] = issue
@@ -1108,8 +1121,11 @@ def _repair_review_citations(runtime, rows, requests):
                 raise
     for ident, issue in issues.items():
         citation_error = issue['error'] == 'CITATION_INVALID'
-        reason = ('mapped coverage review cites ungrounded candidate lines for ' if citation_error else
-                  'mapped coverage review lacks required semantic evidence for ')
+        if citation_error and requests[ident]['kind'] == 'target_behavior_absence':
+            reason = 'mapped coverage review cites ungrounded pinned read dependencies for '
+        else:
+            reason = ('mapped coverage review cites ungrounded candidate lines for ' if citation_error else
+                      'mapped coverage review lacks required semantic evidence for ')
         replacements.setdefault(ident, {'id': ident, 'verdict': 'UNRESOLVED', 'candidate_lines': [],
             'citation_error': citation_error, 'citation_diagnostic': issue, 'reason': reason + ident})
     return [replacements.get(row['id'], row) for row in rows]

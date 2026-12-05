@@ -282,6 +282,67 @@ class CppEquivalentCoverageTest(unittest.TestCase):
         self.assertEqual(payload['related_candidate_hunks'], [first, second])
         self.assertEqual([r['related_hunk_indices'] for r in payload['regions']], [[1, 2], [2]])
 
+    def test_cpp_review_sees_candidate_caller_definition_and_header_across_units(self):
+        from aosp_agent.mapped_coverage import review_regions
+
+        before = {
+            'entry.cc': 'void open_port() {\n  store(0);\n}\n',
+            'state.cc': 'void store(int mode) {\n  update(mode);\n}\n',
+            'state.h': 'void store(int mode);\n',
+            'unmapped.cc': 'int debug_mode = 0;\n',
+        }
+        after = {
+            'entry.cc': before['entry.cc'].replace('store(0)', 'store(1, true)'),
+            'state.cc': 'void store(int mode, bool fresh) {\n  update(fresh ? mode : 0);\n}\n',
+            'state.h': 'void store(int mode, bool fresh);\n',
+            'unmapped.cc': 'int debug_mode = 1;\n',
+        }
+        mapped_paths = ('entry.cc', 'state.cc', 'state.h')
+        def file_patch(path):
+            return f'diff --git a/{path} b/{path}\n' + diff(path, before[path], after[path])
+
+        donors = split_hunks(''.join(file_patch(path) for path in mapped_paths))
+        candidate = ''.join(file_patch(path) for path in before)
+        targets = [{'path': 'repo/' + path, 'symbol': symbol, 'line_start': 1,
+                    'line_end': len(before[path].splitlines()), 'action': 'edit',
+                    'relationship': 'same_function', 'reason': 'Mapped implementation.'}
+                   for path, symbol in zip(mapped_paths, ('open_port', 'store', 'store'))]
+        units = [{'id': donor['id'], 'status': 'AFFECTED', 'invariant': 'Pass the intended mode.',
+                  'targets': [target]} for donor, target in zip(donors, targets)]
+        plan = MappingPlan.create({'units': units, 'writable_paths': [t['path'] for t in targets]},
+                                  [SimpleNamespace(key='repo', head='pinned')], donors, {})
+        request_id = donors[0]['id'] + ':1'
+        runtime = QueueRuntime([({'regions': [{'id': request_id, 'verdict': 'COVERED',
+            'candidate_lines': [2], 'reason': 'The call, definition and prototype use the same arguments.'}]}, None)])
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for path, content in after.items():
+                (root / path).write_text(content)
+            records = {}
+            agent = SimpleNamespace(
+                mapping_plan=plan, mapping_repository='repo', _current_hunks=donors,
+                _artifact_baseline_text=before.get, worktree=root, run_dir=root,
+                runtime_factory=runtime.factory, model=None, model_provider=None, turn_timeout=10,
+                model_scope=lambda **_: None, audit_diff=lambda: {}, _render_patch=lambda _: candidate,
+                _json=records.__setitem__, record={'assessment': {
+                    'causal_chain': {'target_fault_state': 'Wrong mode passed to store.'},
+                    'evidence': [{'revision': 'target', 'path': 'repo/state.h',
+                                  'excerpt': before['state.h']}],
+                }})
+            evidence = {'ok': False, 'regions': [{'ok': False}]}
+            review_regions(agent, [{'id': donors[0]['id'], 'target_evidence': evidence}], candidate)
+
+        self.assertTrue(evidence['ok'], evidence)
+        prompt = runtime.calls[0]['prompt']
+        payload = json.loads(prompt.split('\nController evidence:\n', 1)[1])
+        region, = payload['regions']
+        related = [payload['related_candidate_hunks'][i - 1] for i in region['related_hunk_indices']]
+        self.assertEqual([h['path'] for h in related], list(mapped_paths))
+        self.assertIn('+void store(int mode, bool fresh);', related[2]['patch'])
+        self.assertNotIn('unmapped.cc', prompt)
+        receipt, = records.values()
+        self.assertEqual(receipt['patch_sha256'], hashlib.sha256(candidate.encode()).hexdigest())
+
     def test_cpp_substitute_requires_changed_code_and_an_independent_verdict(self):
         before = 'void connect() {\n  attach_shared_state();\n}\n'
         donor = diff('modern.cc', 'void modern() {\n  store_modern_global_mode();\n}\n',
@@ -533,6 +594,22 @@ class MappedCoverageTest(unittest.TestCase):
         self.assertEqual([call['read_only'] for call in calls], [True, True])
         self.assertIn('"invalid_candidate_lines": [1]', calls[-1]['prompt'])
         self.assertIn('"allowed_candidate_lines": [7]', calls[-1]['prompt'])
+
+    def test_absence_review_does_not_retry_when_required_evidence_is_missing(self):
+        from aosp_agent.mapped_coverage import _repair_review_citations
+
+        request = {'id': 'absence', 'kind': 'target_behavior_absence', 'read_dependencies': [{}]}
+        row = {'id': 'absence', 'verdict': 'COVERED', 'candidate_lines': [],
+               'reason': 'Reviewed pinned source.', 'absence_citations': [1]}
+        for req, reply in ((request, {**row, 'absence_citations': []}),
+                           (request, {**row, 'reason': ''}),
+                           ({**request, 'read_dependencies': []}, row)):
+            with self.subTest(request=req, reply=reply):
+                runtime = QueueRuntime([])
+                reviewed, = _repair_review_citations(runtime, [reply], {'absence': req})
+                self.assertEqual(reviewed['verdict'], 'UNRESOLVED')
+                self.assertEqual(reviewed['citation_diagnostic']['error'], 'EVIDENCE_MISSING')
+                self.assertFalse(runtime.calls)
 
     def test_unrepaired_review_row_preserves_a_valid_sibling(self):
         from aosp_agent.mapped_coverage import _repair_review_citations
