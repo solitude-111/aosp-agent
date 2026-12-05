@@ -243,6 +243,26 @@ def _instance_null_test(source, node):
             name, tuple(reversed(fields)))
 
 
+def _sdk_counterexample(donor, target):
+    # Only cite a difference on the same resolved SDK_INT field when a
+    # specific integer gives opposite outcomes in the two pinned returns.
+    field = ('field', 'android.os.Build.VERSION.SDK_INT')
+    if (not donor or not target or len(donor) != 3 or len(target) != 3
+            or donor[:2] != ('>=', field) or target[:2] != ('>=', field)):
+        return None
+    thresholds = [value[2] for value in (donor, target)]
+    if not all(len(value) == 2 and value[0] == 'decimal_integer_literal'
+               and re.fullmatch(r'[1-9][0-9]{0,8}', value[1]) for value in thresholds):
+        return None
+    old, new = (int(value) for _, value in thresholds)
+    if old == new:
+        return None
+    sdk = min(old, new)
+    source_effect = '执行' if sdk >= old else '跳过'
+    target_effect = '执行' if sdk >= new else '跳过'
+    return f'SDK_INT={sdk} 时，源守卫{source_effect}该操作，候选守卫{target_effect}该操作'
+
+
 def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
     old, new = (_expression(branches(guard)[0]) for guard in (source_guard, candidate_guard))
     source_call, target_call = _static_call(upstream, old), _static_call(candidate, new)
@@ -251,8 +271,12 @@ def _guard_evidence(upstream, source_guard, candidate, candidate_guard, reader):
     if source_call and target_call:
         donor = _definition(reader, 'donor', source_call)
         target = _definition(reader, 'target', target_call)
-        if donor and target and donor[0] is not None and donor[0] == target[0]:
-            return {'binding': 'equivalent_pinned_return', 'definitions': [donor[1], target[1]]}
+        if donor and target:
+            if donor[0] is not None and donor[0] == target[0]:
+                return {'binding': 'equivalent_pinned_return', 'definitions': [donor[1], target[1]]}
+            counterexample = _sdk_counterexample(donor[0], target[0])
+            if counterexample:
+                return {'semantic_counterexample': counterexample, 'definitions': [donor[1], target[1]]}
         return None
     instance = _instance_null_test(upstream, old)
     if instance is not None and instance == _instance_null_test(candidate, new):
@@ -317,8 +341,8 @@ def conditional_effect_proof(effect, upstream, baseline, candidate, candidate_hu
                 'candidate must bind one guarded effect with the expected receiver, arguments and normal continuation'}
     guard, block = matches[0]
     proof = _guard_evidence(fix, source_guard, after, guard, reader)
-    if proof is None:
-        return {'status': 'GUARD_UNPROVEN', 'reason':
+    if proof is None or 'binding' not in proof:
+        return {**(proof or {}), 'status': 'GUARD_UNPROVEN', 'reason':
                 'candidate predicate is not grounded as equivalent; use the same bound predicate or cite pinned implementations',
                 'donor_guard': txt(branches(source_guard)[0]),
                 'candidate_guard': txt(branches(guard)[0])}

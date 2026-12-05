@@ -173,7 +173,7 @@ def _main() -> int:
             if output_error is None:
                 raise
             record = {}
-        from .delivery import update_delivery
+        from .delivery import CANDIDATE_SUMMARY_FIELDS, update_delivery
         saved_status = record.get('status')
         live_state = process_state(args.record.parent)
         interrupted_states = {'PREPARED', 'PREPARING', 'RUNNING', 'INVESTIGATING', 'REPLANNING'}
@@ -186,7 +186,7 @@ def _main() -> int:
         result_fields = ('impact_decision', 'impact_analysis', 'migration', 'budget_interruption',
                          'candidate_history', 'build_environment', 'runtime_build_discovery',
                          'dependency_evidence_revalidation', 'preparation_receipt', 'batch_budget',
-                         'effective_stage_limits')
+                         'effective_stage_limits', 'candidate_delivery', *CANDIDATE_SUMMARY_FIELDS)
         compacted = isinstance(output_error, OutputBudgetExceeded) and record.get('record_compacted')
         phases = ({key: record[key] for key in result_fields if key in record}
                   if output_error is None or compacted else {})
@@ -206,13 +206,15 @@ def _main() -> int:
                           'counts': record.get('counts'), **phases}, ensure_ascii=False, indent=2))
         return 0
     if args.command == 'resume':
+        from .delivery import CANDIDATE_SUMMARY_FIELDS
         from .resume import resume_project, resume_batch
         try:
             old = json.loads(args.record.read_text())
             result = (resume_batch(args.record) if old.get('execution') == 'serial_project_first' else resume_project(args.record))
             print(json.dumps({k: result[k] for k in ('status', 'impact_decision', 'record', 'resumed_from', 'counts', 'delivery_counts',
                 'build_validation', 'review_status', 'delivery_status', 'delivery', 'error',
-                'impact_analysis', 'migration', 'budget_interruption', 'stage_read_usage') if k in result},
+                'impact_analysis', 'migration', 'budget_interruption', 'stage_read_usage',
+                'candidate_delivery', *CANDIDATE_SUMMARY_FIELDS) if k in result},
                              ensure_ascii=False, indent=2))
             if result.get('execution') == 'serial_project_first':
                 return (exit_status(result['status']) if result['status'] != 'COMPLETED' else
@@ -223,6 +225,7 @@ def _main() -> int:
             print(json.dumps({'status': status, 'error': {'type': type(exc).__name__, 'message': str(exc)}}, ensure_ascii=False))
             return exit_status(status)
     if args.command == 'batch':
+        from .delivery import CANDIDATE_SUMMARY_FIELDS
         from .runtime_batch import RuntimeBatch
         try:
             runner = RuntimeBatch(args.input, args.target_root, args.run_root, args.donor_root,
@@ -235,7 +238,7 @@ def _main() -> int:
                     'joint_validation': json.loads(args.joint_validation.read_text()) if args.joint_validation else None})
             result = runner.run(inspect_only=args.inspect_only, impact_only=args.impact_only,
                                 verify=args.verify, max_attempts=args.max_attempts)
-            print(json.dumps({k: result[k] for k in ('task_id', 'status', 'row_count', 'counts', 'delivery_counts')} |
+            print(json.dumps({k: result[k] for k in ('task_id', 'status', 'row_count', 'counts', 'delivery_counts', *CANDIDATE_SUMMARY_FIELDS)} |
                              {'record': str(runner.run_dir / 'batch-status.json')}, ensure_ascii=False, indent=2))
             return (exit_status(result['status']) if result['status'] != 'COMPLETED' else
                     max((exit_status(row['status']) for row in result['rows']), default=2))
@@ -273,7 +276,8 @@ def _main() -> int:
         summary = {k: result[k] for k in ("task_id", "status", "impact_decision", "model", "patches", "error", "record",
                                         "inventory_status", "completion_blocked_by", "execution_path", "selected_projects",
                                         "impact_analysis", "migration", "budget_interruption", "stage_read_usage",
-                                        "build_validation", "review_status", "delivery_status", "delivery") if k in result}
+                                        "build_validation", "review_status", "delivery_status", "delivery",
+                                        "candidate_delivery") if k in result}
         if agent:
             summary["record"] = str(agent.run_dir / "run.json")
         print(json.dumps(summary, ensure_ascii=False, indent=2))

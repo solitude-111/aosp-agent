@@ -11,7 +11,8 @@ from .project_first import ProjectFirstAgent
 from .retrieval import ReadBudget, BudgetExceeded
 from .runtime_input import RuntimeInput, resolve_sources
 from .lifecycle import run_lease, source_lease, LeaseBusy, RecoveryBlocked
-from .delivery import update_delivery
+from .delivery import update_delivery, candidate_summary
+from .candidate_delivery import no_candidate, unsafe_for_export
 from .failure_policy import classify_failure
 
 
@@ -78,6 +79,7 @@ class RuntimeBatch:
     def _save(self):
         self.record['counts'] = dict(Counter(row['status'] for row in self.record['rows']))
         self.record['delivery_counts'] = dict(Counter(row.get('delivery_status', 'PENDING') for row in self.record['rows']))
+        self.record.update(candidate_summary(self.record['rows']))
         self.record['remaining_rows'] = self.record['row_count'] - len(self.record['rows'])
         if self.output_budget is not None:
             self.record['output_budget'] = self.output_budget.data()
@@ -164,6 +166,8 @@ class RuntimeBatch:
                     result['failure_policy'] = classification
                     if classification['scope'] == 'shared':
                         result.update(status='BLOCKED', completion_blocked_by=classification['kind'])
+                    if result.get('candidate_delivery') and unsafe_for_export(result):
+                        result['candidate_delivery'] = no_candidate(classification['kind'])
                     _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
                     if result['status'] == 'CANCELLED' or classification['scope'] == 'shared':
                         self.record['status'] = result['status']; self._save()
@@ -246,6 +250,8 @@ class RuntimeBatch:
                 result.update(status='BLOCKED', completion_blocked_by=classification['kind'])
             elif classification['kind'] == 'CASE_OUTPUT_BUDGET_EXHAUSTED':
                 result['status'] = 'INCONCLUSIVE'
+            if result.get('candidate_delivery') and unsafe_for_export(result):
+                result['candidate_delivery'] = no_candidate(classification['kind'])
             _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
             if result['status'] == 'CANCELLED' or classification['scope'] == 'shared':
                 self.record['status'] = result['status']; self._save()

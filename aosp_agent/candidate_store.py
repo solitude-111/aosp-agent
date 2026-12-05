@@ -269,6 +269,18 @@ class CandidateStore:
                 'latest_delivery_eligible_candidate': eligible,
                 'candidate_count': len(set(ids)), 'attempt_count': len(attempts)}
 
+    def read_receipt(self, reference):
+        path = self.root / reference['artifact']
+        if path.is_symlink() or not path.resolve().is_relative_to(self.root / 'evidence'):
+            raise RecoveryBlocked('candidate receipt escapes its store')
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != reference['sha256']:
+            raise RecoveryBlocked('candidate receipt checksum mismatch')
+        receipt = json.loads(data)
+        if not isinstance(receipt, dict):
+            raise RecoveryBlocked('candidate receipt must be a JSON object')
+        return receipt
+
     def load(self, candidate_id, identity):
         value = self.snapshot()
         row = value['candidates'].get(candidate_id)
@@ -360,7 +372,8 @@ def archive_controller_candidates(controller, *, final=False):
         if replay:
             store.evidence(ident, 'replay', {**replay, 'patch_sha256': exported['sha256']})
         verification = child.record.get('final_verification')
-        if verification and verification.get('patch_sha256') == exported['sha256']:
+        if (verification and verification.get('patch_sha256') == exported['sha256']
+                and not child.record.get('verification_context')):
             store.evidence(ident, 'verification', verification)
         ids[key] = ident
     if ids:
@@ -368,7 +381,7 @@ def archive_controller_candidates(controller, *, final=False):
         controller.record['candidate_bundle_id'] = bundle
         if final:
             keys = ('status', 'patches', 'verification', 'joint_verification', 'candidate_bundle_sha256',
-                    'post_fix_review', 'post_fix_impact', 'completion_blocked_by')
+                    'post_fix_review', 'post_fix_impact', 'completion_blocked_by', 'mapping_plan_sha256')
             receipt = {key: controller.record[key] for key in keys if key in controller.record}
             receipt['source_record'] = str(controller.run_dir / 'run.json')
             store.bundle_evidence(bundle, receipt)
@@ -458,6 +471,11 @@ def recover_stopped_candidates(record_path):
         if patch.strip():
             _assert_patch_paths(patch, allowed)
         ident = store.observe(attempt['id'], patch, source_kind='recovered_workspace', outcome='INTERRUPTED_DRAFT')
+        scope = recovery.get('export_scope')
+        if ident and scope:
+            store.evidence(ident, 'export_audit', {**scope, 'status': 'PASS',
+                'patch_sha256': hashlib.sha256(patch.encode()).hexdigest(),
+                'attempt_id': attempt['id'], 'interrupted': True})
         store.finish(attempt['id'], status='INTERRUPTED', error={'kind': 'PROCESS_EXITED',
             'message': 'Recovered raw bytes after source lease and workspace audit; validation remains unperformed.',
             'runtime_cleanup': runtime_cleanup})

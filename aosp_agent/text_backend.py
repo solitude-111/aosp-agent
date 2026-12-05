@@ -51,10 +51,13 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                 if feedback:
                     prompt += ('\nRepair the current candidate without changing mapping or checks. Controller feedback:\n'
                                + json.dumps(feedback, ensure_ascii=False))
+                child._begin_candidate_attempt('model', 'text_migration', runtime)
+                child._backend_turn_audit = (None, False)
                 try:
                     raw = controller._turn(runtime, prompt, MIGRATION_SCHEMA, read_only=False)
                 finally:
                     controller._audit_peers(key, peers)
+                    child._backend_turn_audit = None
                 _write(child.run_dir / f'coverage-{attempt}.json', raw)
                 error, blocked = None, 'HUNK_LEDGER'
                 try:
@@ -74,6 +77,7 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                     ledger = child._check_hunk_results(declarations, child._last_audit['changed_files'],
                                                        patch, review_mapped=guarded)
                     child.record['hunk_results'] = ledger['claims']
+                    child._record_candidate_coverage(ledger)
                     if not ledger['ok']:
                         error = ledger['feedback']
                 verification = ({'status': 'NOT_RUN', 'blocked_by': blocked} if error else
@@ -87,6 +91,9 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                 else:
                     child.record.pop('coverage_error', None)
                 child.record.setdefault('attempt_verifications', {})[str(attempt)] = verification
+                if verification.get('patch_sha256'):
+                    child._candidate_evidence('verification', verification)
+                child._finish_candidate_attempt(status)
                 child._write_record()
                 if status in ('VALIDATED', 'PATCH_UNVERIFIED'):
                     return
@@ -95,7 +102,13 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                                       'verification_status': verification.get('status')})
                 feedback = {'coverage_error': error, 'verification': verification,
                             'history': prior_history[-5:]}
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
+        child._preserve_interrupted_candidate(exc)
+        cancelled = isinstance(exc, KeyboardInterrupt)
+        error = {'type': type(exc).__name__, 'kind': getattr(exc, 'kind', None)}
+        child._finish_candidate_attempt('CANCELLED' if cancelled else 'FAILED', error)
+        if cancelled:
+            raise
         # Source/plan/scope violations remain fatal. Ordinary runtime exhaustion
         # is local and must not prevent later independent repositories running.
         child.record.update(status='FAILED', error={'type': type(exc).__name__,

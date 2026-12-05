@@ -99,6 +99,23 @@ class ProjectFirstTest(unittest.TestCase):
                 self.assertEqual(result['rounds'], [])
                 self.assertEqual(len(runtime.calls), min(model_limit, 2))
 
+    def test_terminal_candidate_delivery_uses_the_archived_patch(self):
+        with GitFixture() as fx:
+            stub = SimpleNamespace(units=diff_units(self.source().decode()))
+            coverage = workflow.DiffWorkflowTest().coverage(stub)
+            runtime = QueueRuntime([(self.assessment(), None),
+                (coverage, lambda cwd: (cwd / 'repo/counter.py').write_text(FIXED))])
+            agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=self.catalog(fx),
+                repository_keys=['repo'], runtime_factory=runtime.factory, auto_validation=False)
+            result = agent.run()
+            self.assertEqual(result['status'], 'PATCH_UNVERIFIED')
+            self.assertEqual(result['delivery_status'], 'UNVERIFIED')
+            exported = result['candidate_delivery']
+            self.assertEqual(exported['confidence']['selection'], 'primary')
+            self.assertEqual(exported['confidence']['level'], 'MEDIUM')
+            self.assertEqual(exported['patches']['repo']['sha256'], result['patches']['repo']['sha256'])
+            self.assertEqual(result, json.loads((agent.run_dir / 'run.json').read_text()))
+
     def test_replanning_correction_keeps_admitted_projects_without_another_router(self):
         with GitFixture() as fx:
             catalog = self.catalog(fx, peer=True)

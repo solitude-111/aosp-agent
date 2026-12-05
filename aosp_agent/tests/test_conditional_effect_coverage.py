@@ -114,6 +114,10 @@ class ConditionalEffectCoverageTest(unittest.TestCase):
         self.assertEqual(accepted['status'], 'REVIEW_REQUIRED')
         receipts = accepted['obligations'][0]['local_proof']['guard_binding']['definitions']
         self.assertEqual([receipt['revision'] for receipt in receipts], ['donor-pin', 'target-pin'])
+        different = check(candidate, reader=reader(TARGET_API.replace('31', '32')))
+        proof = different['obligations'][0]['local_proof']
+        self.assertIn('SDK_INT=31', proof['semantic_counterexample'])
+        self.assertEqual([row['revision'] for row in proof['definitions']], ['donor-pin', 'target-pin'])
         preview = TARGET_API.replace('return SDK_INT', 'return previewAllowed() || SDK_INT')
         for available in (reader(preview), reader(TARGET_API.replace('31', '32')), None):
             with self.subTest(reader=available):

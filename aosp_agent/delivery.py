@@ -121,3 +121,85 @@ def update_delivery(record):
                   delivery={'policy': 'build_and_review_v1', 'status': delivery, 'reasons': reasons,
                             'scope': 'candidate_handoff_only', 'runtime_security_proven': False})
     return record
+
+
+CONFIDENCE_LEVELS = ('HIGH', 'MEDIUM', 'TENTATIVE', 'LOW', 'NONE')
+CANDIDATE_SUMMARY_FIELDS = ('confidence_counts', 'strict_passed_count',
+                            'replayable_candidate_count', 'returned_patch_count')
+
+
+def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id=None,
+                         attempt_id=None, interrupted=False, coverage_conflict=None,
+                         semantic_counterexample=None, reason=None):
+    """Classify a single immutable candidate using its already-bound receipts."""
+    tags = []
+    notice = '仅供人工评审或作为修复起点'
+    if selection == 'none':
+        level = 'NONE'
+        summary = f'无可用候选补丁（{reason}）。' if reason else '无可用候选补丁。'
+        notice = None
+    else:
+        replay, coverage, build = (checks[key] for key in ('replay', 'coverage', 'build'))
+        if semantic_counterexample:
+            tags.append('SEMANTIC_NOT_EQUIVALENT')
+        if replay == 'FAIL':
+            tags.append('REPLAY_FAILED')
+        if build == 'FAIL':
+            tags.append('BUILD_FAILED')
+        if coverage_conflict:
+            tags.append('COVERAGE_CONFLICT')
+        failures = bool(tags)
+        if selection == 'fallback':
+            tags.append('FALLBACK_CANDIDATE')
+        if interrupted:
+            tags.append('INTERRUPTED_FALLBACK')
+        if partial_scope:
+            tags.append('PARTIAL_SCOPE')
+        if build not in ('PASS', 'FAIL'):
+            tags.append('BUILD_UNVERIFIED')
+        if replay == 'NOT_RUN':
+            tags.append('REPLAY_NOT_RUN')
+        if checks['semantic'] in ('UNPROVEN', 'NOT_RUN'):
+            tags.append('SEMANTIC_UNPROVEN')
+
+        replay_text = {'PASS': '补丁可干净回放', 'FAIL': '回放失败', 'NOT_RUN': '回放未运行'}[replay]
+        build_text = {'PASS': '构建验证通过', 'FAIL': '构建验证失败', 'INCOMPLETE': '构建验证不完整',
+                      'NOT_CONFIGURED': '未配置构建验证', 'NOT_RUN': '构建验证未运行'}[build]
+        scope = '仅返回部分预期编辑仓，' if partial_scope else ''
+        if failures:
+            level = 'LOW'
+            failure = (f'语义不等价（{semantic_counterexample}）' if semantic_counterexample else
+                       '候选回放验证失败' if replay == 'FAIL' else
+                       '候选构建验证失败' if build == 'FAIL' else f'覆盖证据冲突（{coverage_conflict}）')
+            summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}，仅供人工评审。'
+        elif (not partial_scope and replay == coverage == 'PASS' and checks['semantic'] == 'PASS'
+              and build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN')):
+            level = 'HIGH' if build == 'PASS' else 'MEDIUM'
+            label = '高置信' if level == 'HIGH' else '中置信'
+            summary = f'{label}，回放与语义覆盖校验通过，{build_text}。'
+            if level == 'HIGH':
+                notice = None
+        else:
+            level = 'TENTATIVE'
+            detail = f'（{reason}）' if reason and coverage != 'PASS' else ''
+            coverage_text = '语义覆盖校验已通过' if coverage == 'PASS' else '语义覆盖尚待补证'
+            summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，仅供人工复核。'
+    return {'level': level, 'tags': tags, 'summary': summary,
+            'fallback_used': selection == 'fallback', 'selection': selection,
+            'partial_scope': partial_scope, 'source_candidate_id': candidate_id,
+            'source_attempt_id': attempt_id, 'checks': checks, 'advisory_notice': notice}
+
+
+def candidate_summary(rows):
+    counts = dict.fromkeys(CONFIDENCE_LEVELS, 0)
+    strict = replayable = returned = 0
+    for row in rows:
+        strict += row.get('status') == 'VALIDATED'
+        candidate = row.get('candidate_delivery') or {}
+        confidence = candidate.get('confidence') or {}
+        counts[confidence.get('level', 'NONE')] += 1
+        if candidate.get('patches'):
+            returned += 1
+            replayable += confidence.get('checks', {}).get('replay') == 'PASS'
+    return dict(confidence_counts=counts, strict_passed_count=strict,
+                replayable_candidate_count=replayable, returned_patch_count=returned)

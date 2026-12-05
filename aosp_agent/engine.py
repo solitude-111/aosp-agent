@@ -2085,6 +2085,7 @@ class AospBackportAgent(CausalityChecks):
             if migration.get('applied'):
                 self._begin_candidate_attempt('mechanical')
                 self._archive_candidate(self._render_patch(), outcome='MECHANICAL_DRAFT')
+                self._record_candidate_export_audit()
                 self._finish_candidate_attempt('MECHANICAL_DRAFT')
             ladder_ctx: dict[str, Any] = {
                 "applied_hunk_ids": migration["applied"],
@@ -2260,6 +2261,8 @@ class AospBackportAgent(CausalityChecks):
                     retry["unchanged_from_previous_attempt"] = True
                 previous_patch_shas.append(self.record["patch_sha256"])
                 if handoff and handoff.location_gaps and patch.strip():
+                    self._candidate_evidence('coverage', {'status': 'NOT_RUN',
+                        'patch_sha256': self.record['patch_sha256'], 'reason': handoff.location_gaps[0]})
                     self.record.update(status='MIGRATION_INCOMPLETE', final_verification={
                         'status': 'NOT_RUN', 'blocked_by': 'MIGRATION_SCOPE_UNRESOLVED',
                         'patch_sha256': self.record['patch_sha256'], 'commands': []})
@@ -2292,10 +2295,7 @@ class AospBackportAgent(CausalityChecks):
                     self.record.pop("hunk_contradictions", None)
                 else:
                     self.record["hunk_contradictions"] = claims["contradictions"]
-                self._candidate_evidence('coverage', {
-                    'status': 'PASS' if claims['ok'] else 'FAIL',
-                    'claims': claims, 'repair_obligation_review': self.record.get('repair_obligation_review'),
-                    'patch_sha256': self.record['patch_sha256']})
+                self._record_candidate_coverage(claims)
                 self._migration_progress(claims=claims)
                 retry["accepted_hunk_declarations"] = claims.get("coverage", {}).get("accepted", [])
                 obligation_review = self.record.get('repair_obligation_review')
@@ -2463,7 +2463,8 @@ class AospBackportAgent(CausalityChecks):
             'worktree': str(self.worktree), 'source_root': str(self._source_scope),
             'source_repo': str(self.repo), 'source_state': self._source_before,
             'target_commit': self.record.get('target_commit', self.case.target_commit),
-            'allowlist': list(self.case.files), 'artifact_paths': sorted(self._artifact_paths)}
+            'allowlist': list(self.case.files), 'artifact_paths': sorted(self._artifact_paths),
+            'export_scope': self._candidate_export_scope()}
         self._candidate_attempt_id = for_agent(self).begin(agent_identity(self),
             source_record=self.run_dir / 'run.json', source_kind=source_kind,
             strategy=strategy, operation_id=operation.get('id') if operation else None,
@@ -2495,10 +2496,48 @@ class AospBackportAgent(CausalityChecks):
         self.record['candidate_history'] = for_agent(self).summary(agent_identity(self))
         return ident
 
+    def _record_candidate_coverage(self, claims):
+        counterexample = None
+        for claim in claims.get('claims', []):
+            target = claim.get('target_evidence') or {}
+            for row in [target, *target.get('regions', [])]:
+                flow = row.get('control_flow_obligations') or {}
+                for obligation in flow.get('obligations', []):
+                    proof = obligation.get('local_proof') or {}
+                    counterexample = counterexample or proof.get('semantic_counterexample')
+        self._candidate_evidence('coverage', {'status': 'PASS' if claims['ok'] else 'FAIL',
+            'claims': claims, 'repair_obligation_review': self.record.get('repair_obligation_review'),
+            'patch_sha256': self.record['patch_sha256'], 'semantic_counterexample': counterexample})
+
+    def _candidate_export_scope(self):
+        plan = self.mapping_plan
+        key = self.mapping_repository
+        if plan is None or key is None or set(plan.files(key)) != set(self.case.files):
+            return
+        data = plan.data()
+        repositories = sorted(data['targets'], key=len, reverse=True)
+        owners = {next((name for name in repositories if path.startswith(name + '/')), None)
+                  for path in data['assessment']['writable_paths']}
+        if None in owners or key not in owners:
+            return
+        expected = sorted(owners)
+        round_dir = self.run_dir.parents[len(Path(key).parts)]
+        return {'mapping_plan_sha256': plan.sha256, 'expected_edit_repositories': expected,
+                'round_record': str(round_dir / 'run.json')}
+
+    def _record_candidate_export_audit(self, *, interrupted=False):
+        scope = self._candidate_export_scope()
+        if scope:
+            self._candidate_evidence('export_audit', {**scope, 'status': 'PASS',
+                'patch_sha256': self.record['patch_sha256'],
+                'attempt_id': self._candidate_attempt_id, 'interrupted': interrupted})
+
     def _candidate_evidence(self, kind, receipt):
         from .candidate_store import for_agent, agent_identity
         ident = self.record.get('candidate_id')
         if ident:
+            if self.mapping_plan is not None and kind in ('coverage', 'source_integration'):
+                receipt = {**receipt, 'mapping_plan_sha256': self.mapping_plan.sha256}
             for_agent(self).evidence(ident, kind, receipt)
             self.record['candidate_history'] = for_agent(self).summary(agent_identity(self))
 
@@ -2520,7 +2559,7 @@ class AospBackportAgent(CausalityChecks):
             return
         peer_audit = getattr(self, '_backend_turn_audit', None)
         if (getattr(exc, 'kind', None) in ('BACKGROUND_CLEANUP_FAILED', 'NATIVE_TOOL_BYPASS',
-                                          'SOURCE_AUDIT_UNVERIFIED')
+                                          'SOURCE_AUDIT_UNVERIFIED', 'EDIT_SCOPE_CHANGED')
                 or peer_audit and not peer_audit[1]):
             self.record['candidate_preservation'] = {'status': 'BLOCKED',
                 'reason': getattr(exc, 'kind', 'SOURCE_AUDIT_UNVERIFIED')}
@@ -2540,6 +2579,7 @@ class AospBackportAgent(CausalityChecks):
                 else:
                     ident = self._archive_candidate(patch, outcome='INTERRUPTED_DRAFT',
                                                     source_kind='recovered_workspace')
+                    self._record_candidate_export_audit(interrupted=True)
             self.record['candidate_preservation'] = {'status': 'SAVED' if ident else 'NO_NEW_CANDIDATE',
                 'candidate_id': ident, 'validation_reused': False}
         except Exception as preservation_error:
@@ -2862,6 +2902,7 @@ class AospBackportAgent(CausalityChecks):
         audit = self.audit_diff()
         patch = self._render_patch(audit)
         self._archive_candidate(patch, outcome='EXPORTED_DRAFT')
+        self._record_candidate_export_audit()
         new_file_audit = self._new_file_integration_audit(audit, patch)
         self.record.setdefault("new_file_audits", {})[str(attempt)] = new_file_audit
         self._json(f"new-file-audit-{attempt}.json", new_file_audit)
