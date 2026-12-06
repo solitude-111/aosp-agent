@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import ast
 from dataclasses import dataclass
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -49,6 +50,10 @@ class ExclusionCounterpartChallenge(ExclusionReviewError):
         self.details = details
         super().__init__('feature-absence not established; reconsider old-operation counterparts: '
                          + json.dumps(details, ensure_ascii=False))
+
+
+class ExclusionReviewCallTimeout(TimeoutError):
+    kind = 'EXCLUSION_REVIEW_CALL_TIMEOUT'
 
 
 class ExclusionReviewUnresolved(ExclusionReviewError):
@@ -275,7 +280,7 @@ def review_exclusions(controller, assessment, inventory, attempt, *, initial_imp
         if entry['batches'] and entry['batches'][-1]['status'] == 'REVIEWING':
             entry['batches'][-1].update(status='INTERRUPTED', interruption=kind)
         if kind == 'EXCLUSION_REVIEW_CALL_TIMEOUT':
-            raise ExclusionReviewUnresolved(f'{kind}: {exc}') from exc
+            raise ExclusionReviewCallTimeout(str(exc)) from exc
         raise
     finally:
         controller._save()
@@ -296,35 +301,88 @@ def _review_batches(units):
     return batches
 
 
+def _cached_exclusion_batch(ledger, identity, units):
+    # The case ledger indexes only fully grounded batches. Validate both the
+    # original bytes and the expected decisions before using the pinned proof.
+    receipt = ledger.exclusion_batch_receipt(identity)
+    if receipt is None:
+        return None
+    artifact = ledger.root / receipt['file']
+    try:
+        if (artifact.is_symlink() or not artifact.resolve().is_relative_to(ledger.root)
+                or not artifact.is_file() or artifact.stat().st_size > 2 * 1024 * 1024):
+            return None
+        contents = artifact.read_bytes()
+        if hashlib.sha256(contents).hexdigest() != receipt['sha256']:
+            return None
+        response = json.loads(contents)
+        _shape(response, REVIEW_SCHEMA)
+    except (OSError, ValueError, AssessmentError):
+        return None
+    verdicts = {'NOT_AFFECTED': 'CONFIRMED_ABSENT', 'ALREADY_FIXED': 'CONFIRMED_PROTECTED'}
+    expected = {unit['id']: verdicts[unit['status']] for unit in units}
+    if (len(response['units']) == len(expected)
+            and {u['id']: u['verdict'] for u in response['units']} == expected):
+        return response, receipt
+
+
 def _review_exclusions(controller, assessment, inventory, path, entry, excluded, review):
     from .diff_engine import _write
 
     batches = _review_batches(excluded)
     raw = {'units': [], 'limitations': []}
-    challenged, cache = [], {}
+    challenged, cache, identities = [], {}, []
+    ledger = review.ledger if review else None
+    boundary = {'input_sha256': controller.digest, 'donor': controller.donor,
+                'pins': {repo.key: repo.head for repo in controller.repos},
+                'inventory': {row['key']: {'head': row.get('head'), 'status': row.get('status')}
+                              for row in inventory},
+                'reviewer': [controller.mapping_model, controller.provider]}
+    has_counterpart = False
     for index, units in enumerate(batches, 1):
         batch_path = (path if len(batches) == 1 else path.with_name(f'{path.stem}-batch-{index}.json'))
         batch = {'units': [unit['id'] for unit in units], 'file': batch_path.name, 'status': 'REVIEWING'}
         entry['batches'].append(batch)
         controller._save()
-        try:
-            response, unresolved = _review_batch(
-                controller, {**assessment, 'units': units}, inventory, batch_path, entry, cache)
-        except ExclusionReviewUnresolved:
-            batch['status'] = 'REJECTED'
-            raise
+        batch_assessment = {**assessment, 'units': units}
+        identity = None
+        cached = None
+        if ledger is not None:
+            unit_ids = set(batch['units'])
+            guarded = [row for row in controller.guarded_obligations if row['unit_id'] in unit_ids]
+            identity = digest({'boundary': boundary, 'units': units, 'guarded': guarded})
+            identities.append(identity)
+            if not has_counterpart:
+                cached = _cached_exclusion_batch(ledger, identity, units)
+        if cached is not None:
+            response, source = cached
+            unresolved = []
+            _write(batch_path, response)
+            controller._protect(batch_path)
+            batch['reused_from'] = source['file']
+        else:
+            if review is not None:
+                review.remaining()
+            try:
+                response, unresolved = _review_batch(
+                    controller, batch_assessment, inventory, batch_path, entry, cache)
+            except ExclusionReviewUnresolved:
+                batch['status'] = 'REJECTED'
+                raise
         batch.update(status='GROUNDED', sha256=controller.protected[batch_path],
                      confirmed_units=[unit['id'] for unit in units if unit['id'] not in unresolved])
         controller._save()
+        found_counterpart = any(u['verdict'] == 'COUNTERPART_POSSIBLE' for u in response['units'])
+        if found_counterpart and ledger is not None:
+            ledger.discard_exclusion_batches(identities)
+        has_counterpart = has_counterpart or found_counterpart
+        if review is not None and batch['confirmed_units']:
+            review.exclusion_progress = batch
+            if cached is None and not unresolved and not has_counterpart:
+                ledger.record_exclusion_batch(identity, batch_path, batch['sha256'])
         raw['units'].extend(response['units'])
         raw['limitations'].extend(response['limitations'])
         challenged.extend(unresolved)
-        if review is not None and index < len(batches):
-            # The receipt and confirmed IDs have already been persisted.
-            progress = next((row for row in reversed(entry['batches']) if row.get('confirmed_units')), None)
-            review.seconds = review.ledger.exclusion_review_allowance(
-                min(2 * controller.timeout, 1800), elapsed=review.data()['elapsed_seconds'],
-                next_call_seconds=controller.timeout, progress=progress)
     if len(batches) > 1:
         _write(path, raw)
         controller._protect(path)
@@ -337,6 +395,8 @@ def _review_exclusions(controller, assessment, inventory, path, entry, excluded,
                 'independent review did not confirm exclusion for: ' + ', '.join(challenged),
                 details=unresolved_details,
             )
+        if ledger is not None:
+            ledger.discard_exclusion_batches(identities)
         entry.update(status='REMAP_REQUIRED', units=[u['id'] for u in details])
         entry['proposal']['status'] = 'CHALLENGED'
         raise ExclusionCounterpartChallenge(details)

@@ -676,8 +676,8 @@ class DiffBackportAgent:
                     + json.dumps(self.guarded_obligations, ensure_ascii=False))
             with (budget.phase('IMPACT_ANALYSIS') if budget else nullcontext()), ExitStack() as runtimes:
                 from .assessment_repair import REPAIR_SCHEMA, apply_repair, repair_prompt, seed_context
-                from .exclusion_review import (ExclusionReviewError, ExclusionReviewUnresolved,
-                                               review_exclusions, unresolved_exclusions)
+                from .exclusion_review import (ExclusionReviewCallTimeout, ExclusionReviewError,
+                                               ExclusionReviewUnresolved, review_exclusions, unresolved_exclusions)
                 from .mapped_impact import ImpactProofError, PROOF_CONTEXT, check_impact_proofs
                 require_causality = (self.require_scope_closure or self.donor['status'] == 'VERIFIED_SEQUENCE'
                                      or bool(self.guarded_obligations))
@@ -764,7 +764,8 @@ class DiffBackportAgent:
                         self.record.pop('grounded_mapping', None)
                         try:
                             review_exclusions(self, assessment, inventory, attempt)
-                        except ExclusionReviewBudgetExceeded as exc:
+                        except (ExclusionReviewBudgetExceeded, ExclusionReviewCallTimeout) as exc:
+                            self.record['completion_blocked_by'] = exc.kind
                             assessment = unresolved_exclusions(self, assessment, exc.kind)
                             break
                         except (BudgetExceeded, KeyboardInterrupt):
@@ -807,8 +808,10 @@ class DiffBackportAgent:
             if decision == 'UNKNOWN' and any(group['status'] == 'AFFECTED' for group in
                                              self.record.get('causal_evidence', {}).get('groups', [])):
                 decision = 'AFFECTED'
-                self.record.update(completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED',
-                                   replan_required='MIGRATION_SCOPE_UNRESOLVED')
+                if self.record.get('completion_blocked_by') not in (
+                        ExclusionReviewBudgetExceeded.kind, ExclusionReviewCallTimeout.kind):
+                    self.record.update(completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED',
+                                       replan_required='MIGRATION_SCOPE_UNRESOLVED')
             self._record_assessment(assessment, decision)
             if assessment['status'] != 'AFFECTED':
                 self.record['status'] = 'INCONCLUSIVE' if assessment['status'] == 'UNKNOWN' else assessment['status']

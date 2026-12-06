@@ -416,6 +416,25 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertEqual(entry['interruption']['kind'], 'EXCLUSION_REVIEW_TIME_EXHAUSTED')
             self.assertTrue(all(call['read_only'] for call in calls))
 
+    def test_exclusion_call_timeout_preserves_the_runtime_blocker_without_impact_recheck(self):
+        from aosp_agent.sdk_runtime import CodexRuntimeError
+
+        def timeout(root):
+            raise CodexRuntimeError('read-only call timed out', kind='TIMEOUT')
+
+        with GitFixture() as fx:
+            outcome, calls, _ = self.execute(fx, impact_reply(fx, 'NOT_AFFECTED'), max_rounds=3, turns={
+                'sdk-exclusion-review-1.jsonl': [(None, timeout)]})
+            self.assertEqual(outcome['status'], 'INCONCLUSIVE', outcome)
+            self.assertEqual(outcome['impact_decision'], 'UNKNOWN')
+            self.assertEqual(outcome['completion_blocked_by'], 'EXCLUSION_REVIEW_CALL_TIMEOUT')
+            result = json.loads(Path(outcome['execution_record']).read_text())
+            self.assertNotIn('impact_challenge', result)
+            self.assertNotIn('replan_required', result)
+            self.assertEqual(result['impact_analysis']['reason'], 'EXCLUSION_REVIEW_CALL_TIMEOUT')
+            self.assertEqual(result['exclusion_reviews'][0]['proposal']['status'], 'PENDING_REVIEW')
+            self.assertTrue(all(call['read_only'] for call in calls))
+
     def test_exclusion_challenge_rechecks_impact_without_repeating_location(self):
         for second_status in ('UNKNOWN', 'NOT_AFFECTED', 'UNKNOWN_WITH_SOURCE_GAP'):
             with self.subTest(second_status=second_status), GitFixture() as fx:

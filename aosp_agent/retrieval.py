@@ -79,6 +79,8 @@ class ReadBudget:
         self.started, self.seconds, self.operations = time.monotonic(), seconds, operations
         self.tracks_investigation = tracks_investigation and not exclusion_review
         self.exclusion_review = exclusion_review
+        self.exclusion_turn_timeout = 0
+        self.exclusion_progress = None
         self.used, self.paused_seconds = 0, 0
         self.byte_limit, self.bytes_used = output_bytes, 0
         if ledger is None:
@@ -100,6 +102,9 @@ class ReadBudget:
         allowance = self.seconds
         if self.ledger is not None:
             if self.exclusion_review:
+                allowance = self.ledger.exclusion_review_allowance(
+                    self.seconds, elapsed=elapsed, next_call_seconds=self.exclusion_turn_timeout,
+                    progress=self.exclusion_progress)
                 self.ledger.set_exclusion_review_time(elapsed, allowance, active=True)
             elif self.tracks_investigation:
                 active = ACTIVE_READ_PHASE.get()
@@ -259,14 +264,16 @@ def exclusion_review_budget(turn_timeout):
     ledger = budget.ledger
     seconds = min(2 * turn_timeout, 1800)
     with suspend_investigation_budget():
-        review = ReadBudget(ledger.exclusion_review_allowance(seconds), ledger=ledger, exclusion_review=True)
+        review = ReadBudget(seconds, ledger=ledger, exclusion_review=True)
+        review.exclusion_turn_timeout = turn_timeout
         review.paused_seconds = -ledger.snapshot().get('exclusion_review_ms', 0) / 1000
         with review.active(), budget.phase('EXCLUSION_REVIEW'):
+            ledger.remaining_seconds()
             try:
-                review.remaining()
                 yield review
             finally:
-                ledger.set_exclusion_review_time(review.data()['elapsed_seconds'], review.seconds, active=False)
+                allowance = ledger.exclusion_review_allowance(seconds)
+                ledger.set_exclusion_review_time(review.data()['elapsed_seconds'], allowance, active=False)
                 with budget._lock:
                     budget.used += review.used
                     budget.bytes_used += review.bytes_used

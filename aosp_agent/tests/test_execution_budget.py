@@ -145,7 +145,7 @@ with b.active():
             budget.note_investigation_workload(21, 2000)
             self.assertEqual(budget.investigation_allowance(2700, 'IMPACT_ANALYSIS'), 2700)
             budget.note_investigation_workload(21, 46959)
-            self.assertEqual(budget.investigation_allowance(2500, 'IMPACT_ANALYSIS'), 2700)
+            self.assertEqual(budget.investigation_allowance(1700, 'IMPACT_ANALYSIS'), 2700)
             self.assertEqual(budget.investigation_allowance(1700, 'LOCATION'), 2700)
             self.assertEqual(budget.investigation_allowance(2418, 'LOCATION'), 3600)
             resumed = ExecutionBudget(directory, 'input', existing=True)
@@ -154,6 +154,31 @@ with b.active():
             self.assertEqual(resumed.snapshot()['investigation_workload']['granted_seconds'], 900)
             self.assertEqual(resumed.snapshot()['investigation_workload']['phase'], 'LOCATION')
             self.assertEqual(resumed.limits['execution_seconds'], 14400)
+
+    def test_large_patch_allowance_granted_before_impact_inherits_short_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            budget = ExecutionBudget(directory, 'input', limits={'investigation_seconds': 2700})
+            budget.note_investigation_workload(21, 46959)
+            self.assertEqual(budget.investigation_allowance(1700, 'LOCATION'), 2700)
+            self.assertEqual(budget.investigation_allowance(2200, 'IMPACT_ANALYSIS'), 3600)
+            self.assertEqual(budget.snapshot()['investigation_workload']['phase'], 'IMPACT_ANALYSIS')
+            self.assertEqual(budget.investigation_allowance(3450, 'LOCATION'), 3600)
+
+    def test_read_budget_grants_time_when_a_later_review_call_crosses_threshold(self):
+        now = [1000]
+        with (tempfile.TemporaryDirectory() as directory,
+              patch('aosp_agent.execution_budget.time.monotonic', side_effect=lambda: now[0])):
+            ledger = ExecutionBudget(directory, 'input')
+            with ReadBudget(2700, ledger=ledger).active(), exclusion_review_budget(900) as review:
+                now[0] += 800
+                review.exclusion_progress = {'file': 'part.json', 'confirmed_units': ['first']}
+                self.assertEqual(review.remaining(), 1000)
+                self.assertNotIn('exclusion_review_extension', ledger.snapshot())
+                now[0] += 101
+                self.assertEqual(review.remaining(), 1199)
+                now[0] += 100
+                self.assertEqual(review.remaining(), 1099)
+            self.assertEqual(ledger.snapshot()['exclusion_review_seconds'], 2100)
 
     def test_exclusion_extension_requires_a_completed_review_and_is_case_wide(self):
         receipt = {'file': 'review-batch-1.json', 'sha256': 'digest', 'confirmed_units': ['first']}

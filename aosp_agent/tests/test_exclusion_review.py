@@ -11,8 +11,9 @@ from unittest.mock import patch
 from aosp_agent.assessment_repair import digest
 from aosp_agent.diff_engine import DiffBackportAgent
 from aosp_agent.engine import AssessmentError
-from aosp_agent.exclusion_review import ExclusionReviewUnresolved, ground_review, review_exclusions, review_prompt
-from aosp_agent.retrieval import ExclusionReviewBudgetExceeded
+from aosp_agent.exclusion_review import ExclusionReviewCallTimeout, ground_review, review_exclusions, review_prompt
+from aosp_agent.execution_budget import ExecutionBudget
+from aosp_agent.retrieval import ExclusionReviewBudgetExceeded, ReadBudget
 from aosp_agent.sdk_runtime import CodexRuntimeError
 from aosp_agent.mapped_run import from_case
 from engine_fixtures import BASELINE, FIXED, GitFixture, git
@@ -226,7 +227,7 @@ class ExclusionReviewTest(unittest.TestCase):
         for interruption, kind, error_type in (
                 (None, None, None),
                 (CodexRuntimeError('single call timed out', kind='TIMEOUT'),
-                 'EXCLUSION_REVIEW_CALL_TIMEOUT', ExclusionReviewUnresolved),
+                 'EXCLUSION_REVIEW_CALL_TIMEOUT', ExclusionReviewCallTimeout),
                 (ExclusionReviewBudgetExceeded('phase expired'),
                  'EXCLUSION_REVIEW_TIME_EXHAUSTED', ExclusionReviewBudgetExceeded)):
             with self.subTest(kind=kind), GitFixture() as fx:
@@ -258,6 +259,60 @@ class ExclusionReviewTest(unittest.TestCase):
                     combined = json.loads((agent.run_dir / record['file']).read_text())
                     self.assertEqual([unit['id'] for unit in combined['units']], [first['id'], second['id']])
                     self.assertEqual(record['proposal']['status'], 'CONFIRMED')
+
+    def test_reuses_only_matching_verified_batches_across_rounds(self):
+        for variant in ('matching', 'changed_proposal', 'modified_receipt', 'changed_pin'):
+            with self.subTest(variant=variant), GitFixture() as fx:
+                agent = self.agent(fx, absent=True)
+                ledger = ExecutionBudget(fx.run_root, agent.digest)
+                first, = agent.ground(self.proposal(agent))['units']
+                second = {**first, 'id': first['id'] + '-second'}
+                assessment = agent.ground(self.proposal(agent))
+                assessment['units'] = [{**u, 'targets': [{}] * 21} for u in (first, second)]
+                agent.units.append({**agent.units[0], 'id': second['id']})
+                response = self.review(agent, 'CONFIRMED_ABSENT')
+                other = {**response, 'units': [{**response['units'][0], 'id': second['id']}]}
+                self.wire(agent, [assessment], [])
+                with (ReadBudget(2700, ledger=ledger).active(),
+                      patch.object(agent, '_turn', side_effect=[response, CodexRuntimeError('timeout', kind='TIMEOUT')]),
+                      self.assertRaises(ExclusionReviewCallTimeout)):
+                    review_exclusions(agent, assessment, [], 1)
+                batch, _ = agent.record['exclusion_reviews'][0]['batches']
+                if variant == 'modified_receipt':
+                    artifact = agent.run_dir / batch['file']
+                    artifact.write_text(artifact.read_text() + ' ')
+                if variant == 'changed_proposal':
+                    assessment['units'][0] = {**assessment['units'][0], 'reasoning': 'Different proposal.'}
+                if variant == 'changed_pin':
+                    (fx.repo / 'note.txt').write_text('Different target revision')
+                    git(fx.repo, 'add', 'note.txt')
+                    git(fx.repo, 'commit', '-qm', 'change target pin')
+                fx.run_root = fx.run_root / 'round-2'
+                resumed = self.agent(fx)
+                resumed.units.append({**resumed.units[0], 'id': second['id']})
+                self.wire(resumed, [assessment], [])
+                restored = ExecutionBudget(ledger.root, agent.digest, existing=True)
+                replies = [other] if variant == 'matching' else [response, other]
+                with (ReadBudget(2700, ledger=restored).active(),
+                      patch.object(resumed, '_turn', side_effect=replies) as turn):
+                    review_exclusions(resumed, assessment, [], 1)
+                self.assertEqual(turn.call_count, len(replies))
+                result, = resumed.record['exclusion_reviews']
+                self.assertEqual(result['proposal']['status'], 'CONFIRMED')
+                self.assertEqual('reused_from' in result['batches'][0], variant == 'matching')
+
+    def test_legacy_exclusion_call_timeout_is_not_a_semantic_rejection(self):
+        with GitFixture() as fx:
+            agent = self.agent(fx)
+            _, reviewer, _ = self.wire(agent, [self.proposal(agent)], [])
+            def timeout(root):
+                raise CodexRuntimeError('read-only call timed out', kind='TIMEOUT')
+            reviewer.replies.append((None, timeout))
+            result = agent.run(max_attempts=1)
+            self.assertEqual(result['status'], 'INCONCLUSIVE')
+            self.assertEqual(result['impact_decision'], 'UNKNOWN')
+            self.assertEqual(result['completion_blocked_by'], 'EXCLUSION_REVIEW_CALL_TIMEOUT')
+            self.assertNotIn('assessment_rejections', result)
 
     def test_review_must_cover_every_excluded_unit(self):
         with GitFixture() as fx:

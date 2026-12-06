@@ -248,10 +248,8 @@ class ExecutionBudget:
             allowance = self._investigation_seconds(state)
             workload = state.get('investigation_workload')
             workload_grant = min(900, state['limits']['investigation_seconds'] / 3, remaining_case_time)
-            # LOCATION can start a long call with part of the original allowance left.
-            # Grant before the call inherits that smaller remainder as its timeout.
-            grant_threshold = workload_grant if phase == 'LOCATION' else 30
-            if (phase in ('IMPACT_ANALYSIS', 'LOCATION') and allowance - elapsed <= grant_threshold
+            # Grant before a long read-only call inherits a smaller remainder as its timeout.
+            if (phase in ('IMPACT_ANALYSIS', 'LOCATION') and allowance - elapsed <= workload_grant
                     and workload and not workload.get('granted_seconds')):
                 workload.update(granted_seconds=workload_grant, phase=phase)
                 self._save(state)
@@ -537,6 +535,30 @@ class ExecutionBudget:
                 state['exclusion_review_extension'] = extension
                 self._save(state)
             return base_seconds + extension['seconds']
+
+    def exclusion_batch_receipt(self, identity):
+        with self._locked() as state:
+            return state.get('exclusion_batch_receipts', {}).get(identity)
+
+    def record_exclusion_batch(self, identity, path, sha256):
+        path = path.resolve()
+        if not path.is_relative_to(self.root):
+            return
+        relative = path.relative_to(self.root).as_posix()
+        if len(relative) > 1024:
+            return
+        with self._locked() as state:
+            batches = state.setdefault('exclusion_batch_receipts', {})
+            if identity in batches or len(batches) < 64:
+                batches[identity] = {'file': relative, 'sha256': sha256}
+                self._save(state)
+
+    def discard_exclusion_batches(self, identities):
+        with self._locked() as state:
+            batches = state.get('exclusion_batch_receipts', {})
+            removed = [batches.pop(identity, None) for identity in identities]
+            if any(removed):
+                self._save(state)
 
     def set_exclusion_review_time(self, seconds, allowance, *, active):
         with self._locked() as state:

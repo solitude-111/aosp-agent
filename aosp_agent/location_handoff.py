@@ -1093,8 +1093,8 @@ absence. Keep an edit or report a location gap when the target still needs the p
         return self.unresolved(child, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
 
     def accept(self, child, impact, response, *, impact_only):
-        from .exclusion_review import (ExclusionCounterpartChallenge, ExclusionReviewError,
-                                       ExclusionReviewUnresolved, review_exclusions)
+        from .exclusion_review import (ExclusionCounterpartChallenge, ExclusionReviewCallTimeout,
+                                       ExclusionReviewError, ExclusionReviewUnresolved, review_exclusions)
         from .mapped_impact import RepairContractError, ground_repair_contract
         from .retrieval import ExclusionReviewBudgetExceeded
 
@@ -1130,7 +1130,7 @@ absence. Keep an edit or report a location gap when the target still needs the p
                 for unit in self.location['units']]}
             try:
                 review_exclusions(controller, proposals, controller.record['repositories'], 1, initial_impact=impact)
-            except ExclusionReviewBudgetExceeded as exc:
+            except (ExclusionReviewBudgetExceeded, ExclusionReviewCallTimeout) as exc:
                 return self.unresolved(child, exc.kind, str(exc))
             except ExclusionReviewUnresolved as exc:
                 details = getattr(exc, 'details', None) or []
