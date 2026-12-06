@@ -85,7 +85,8 @@ class LocationHandoffTest(unittest.TestCase):
 
         class Runtime(QueueRuntime):
             def run(self, prompt, read_only, output_schema):
-                events.append({'prompt': prompt, 'read_only': read_only})
+                events.append({'prompt': prompt, 'read_only': read_only,
+                               'defer_schema_errors': getattr(self, 'defer_schema_errors', False)})
                 result = super().run(prompt, read_only, output_schema)
                 parsed = json.loads(result['final_response'])
                 if isinstance(parsed, str):
@@ -223,6 +224,40 @@ class LocationHandoffTest(unittest.TestCase):
             self.assertIn('Return only base_sha256 and replacements', calls[2]['prompt'])
             record = Path(outcome['final_round_record']).parent
             self.assertEqual(json.loads((record / 'grounded-location.json').read_text()), location())
+
+    def test_initial_location_schema_error_uses_bounded_correction(self):
+        valid = location()
+        unit = {k: v for k, v in valid['units'][0].items() if k != 'evidence'}
+        missing = {**valid, 'units': [unit]}
+        extra = {**valid, 'evidence': []}
+        replacement = {'path': '/units/0', 'value_json': json.dumps(valid['units'][0])}
+
+        def rejected(report, pointer, constraint):
+            def fail(_):
+                raise CodexRuntimeError('invalid location report', kind='INVALID_OUTPUT', details={
+                    'parsed_output': report, 'output_diagnostic': {
+                        'category': 'REPORT_SCHEMA', 'path': pointer, 'constraint': constraint},
+                })
+            return None, fail
+
+        for variant, turns, expected in (
+                ('missing field', [rejected(missing, '/units/0/evidence', 'required'),
+                                   ({'base_sha256': digest(missing), 'replacements': [replacement]}, None)], True),
+                ('extra root field', [rejected(extra, '/', 'additionalProperties'), (valid, None)], True),
+                ('unrepaired field', [rejected(missing, '/units/0/evidence', 'required'),
+                                     ({'base_sha256': digest(missing), 'replacements': []}, None)], False)):
+            with self.subTest(variant=variant), GitFixture() as fx:
+                outcome, calls, _ = self.execute(fx, impact_reply(fx, 'UNKNOWN'), max_attempts=2,
+                                               turns={'sdk-location-handoff.jsonl': turns})
+                self.assertTrue(all(call['read_only'] for call in calls))
+                if expected:
+                    self.assertEqual(outcome['location_handoff']['status'], 'READY', outcome)
+                else:
+                    self.assertEqual(outcome['completion_blocked_by'], 'LOCATION_UNRESOLVED', outcome)
+                correction_prompt = ('original schema' if variant == 'extra root field'
+                                     else 'Return only base_sha256 and replacements')
+                self.assertIn(correction_prompt, calls[2]['prompt'])
+                self.assertTrue(all(call['defer_schema_errors'] for call in calls[1:3]))
 
     def test_unknown_with_grounded_gap_rechecks_before_opening_writes(self):
         with GitFixture() as fx:

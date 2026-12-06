@@ -488,8 +488,9 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
     prompt += controller._donor_tools_context()
     controller.record.update(stage='LOCATION', location_handoff={'status': 'RUNNING'})
     controller._save()
-    raw, errors = None, []
+    raw, errors, schema_repair = None, [], False
     with controller._runtime('location-handoff') as runtime:
+        getattr(runtime, "runtime", runtime).defer_schema_errors = True
         runtime.start(controller.run_dir, 'Resolve source locations. Read pinned objects only.')
         from .execution_budget import ACTIVE_EXECUTION
         execution = ACTIVE_EXECUTION.get()
@@ -507,10 +508,10 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                         execution.charge('report_corrections', phase='LOCATION')
                     correction = controller._turn(runtime, prompt, REPAIR_SCHEMA, read_only=True)
                     _write(controller.run_dir / f'location-repair-{attempt}.json', correction)
-                    raw = _qualify_unique_repo_paths(
-                        controller,
-                        _merge_seeded_units(controller, apply_repair(raw, correction, schema=LOCATION_SCHEMA)),
-                    )
+                    repaired = apply_repair(raw, correction, schema=LOCATION_SCHEMA)
+                    raw = _qualify_unique_repo_paths(controller, _merge_seeded_units(controller, repaired))
+                    _shape(raw, LOCATION_SCHEMA)
+                    schema_repair = False
                 errors = []
                 _write(controller.run_dir / f'location-attempt-{attempt}.json', raw)
                 grounded = ground_locations(controller, raw, unassociated=unassociated)
@@ -521,6 +522,8 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             except AssessmentError as exc:
                 grounded = None
                 controller.record.setdefault('location_rejections', []).append(str(exc))
+                if schema_repair:
+                    break
                 if isinstance(exc, MappingEvidenceError):
                     errors = exc.errors
                 if raw is not None:
@@ -531,10 +534,25 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                     controller._save()
                     break
             except CodexRuntimeError as exc:
-                if raw is None or exc.kind != 'INVALID_OUTPUT':
+                diagnostic = exc.details.get('output_diagnostic') or {}
+                if exc.kind != 'INVALID_OUTPUT' or (raw is None and diagnostic.get('category') != 'REPORT_SCHEMA'):
                     raise
+                controller._audit()
                 controller.record.setdefault('location_rejections', []).append(str(exc)[:1000])
-                break
+                if raw is not None or attempt == limit:
+                    break
+                parsed = exc.details.get('parsed_output')
+                if isinstance(parsed, dict) and parsed.keys() <= LOCATION_SCHEMA['properties'].keys():
+                    raw, schema_repair = parsed, True
+                    prompt = repair_prompt(raw, diagnostic, schema=LOCATION_SCHEMA)
+                    prompt += '\nFor a missing nested field, replace its existing parent entry and preserve sibling fields.'
+                elif attempt == 1:
+                    if execution is not None:
+                        execution.charge('report_corrections', phase='LOCATION')
+                    prompt += '\nCorrect the previous location report using the original schema: ' + json.dumps(diagnostic)
+                else:
+                    break
+                continue
             if unassociated:
                 controller.record.setdefault('location_unassociated_evidence', []).extend(
                     {**entry, 'attempt': attempt} for entry in unassociated)
