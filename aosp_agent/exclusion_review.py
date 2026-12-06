@@ -241,7 +241,8 @@ Use UNKNOWN if the proof is incomplete. Do not edit source or change the origina
 
 def review_exclusions(controller, assessment, inventory, attempt, *, initial_impact=None):
     """Challenge exclusions independently and correct grounding in the same session."""
-    if not any(u['status'] in ('NOT_AFFECTED', 'ALREADY_FIXED') for u in assessment['units']):
+    excluded = [u for u in assessment['units'] if u['status'] in ('NOT_AFFECTED', 'ALREADY_FIXED')]
+    if not excluded:
         return
     from .diff_engine import _write
     from .execution_budget import model_context
@@ -256,7 +257,7 @@ def review_exclusions(controller, assessment, inventory, attempt, *, initial_imp
         proposal['backend_impact'] = initial_impact
     _write(proposal_path, proposal)
     controller._protect(proposal_path)
-    entry = {'attempt': attempt, 'file': path.name, 'status': 'UNRESOLVED', 'corrections': [],
+    entry = {'attempt': attempt, 'file': path.name, 'status': 'UNRESOLVED', 'corrections': [], 'batches': [],
              'proposal': {'file': proposal_path.name, 'sha256': controller.protected[proposal_path],
                           'status': 'PENDING_REVIEW',
                           'decisions': {unit['id']: unit['status'] for unit in assessment['units']
@@ -264,19 +265,90 @@ def review_exclusions(controller, assessment, inventory, attempt, *, initial_imp
     controller.record.setdefault('exclusion_reviews', []).append(entry)
     controller._save()
     try:
-        with exclusion_review_budget(controller.timeout), model_context('EXCLUSION_REVIEW'):
-            _review_exclusions(controller, assessment, inventory, name, path, entry)
+        with exclusion_review_budget(controller.timeout) as review, model_context('EXCLUSION_REVIEW'):
+            _review_exclusions(controller, assessment, inventory, path, entry, excluded, review)
     except (BudgetExceeded, CodexRuntimeError) as exc:
-        entry['interruption'] = {'kind': getattr(exc, 'kind', 'BUDGET_EXHAUSTED'), 'reason': str(exc)}
+        kind = getattr(exc, 'kind', 'BUDGET_EXHAUSTED')
+        if kind == 'TIMEOUT':
+            kind = 'EXCLUSION_REVIEW_CALL_TIMEOUT'
+        entry['interruption'] = {'kind': kind, 'reason': str(exc)}
+        if entry['batches'] and entry['batches'][-1]['status'] == 'REVIEWING':
+            entry['batches'][-1].update(status='INTERRUPTED', interruption=kind)
+        if kind == 'EXCLUSION_REVIEW_CALL_TIMEOUT':
+            raise ExclusionReviewUnresolved(f'{kind}: {exc}') from exc
         raise
     finally:
         controller._save()
 
 
-def _review_exclusions(controller, assessment, inventory, name, path, entry):
+def _review_batches(units):
+    # Bound the number of units and grounded anchors in a call. A single large
+    # unit stays intact because its entry, state flow and protection must agree.
+    batches, batch, weight = [], [], 0
+    for unit in units:
+        anchors = max(1, len(unit.get('targets', ())) + len(unit.get('evidence', ())))
+        if batch and (len(batch) == 4 or weight + anchors > 40):
+            batches.append(batch)
+            batch, weight = [], 0
+        batch.append(unit)
+        weight += anchors
+    batches.append(batch)
+    return batches
+
+
+def _review_exclusions(controller, assessment, inventory, path, entry, excluded, review):
     from .diff_engine import _write
 
-    cache = {}
+    batches = _review_batches(excluded)
+    raw = {'units': [], 'limitations': []}
+    challenged, cache = [], {}
+    for index, units in enumerate(batches, 1):
+        batch_path = (path if len(batches) == 1 else path.with_name(f'{path.stem}-batch-{index}.json'))
+        batch = {'units': [unit['id'] for unit in units], 'file': batch_path.name, 'status': 'REVIEWING'}
+        entry['batches'].append(batch)
+        controller._save()
+        try:
+            response, unresolved = _review_batch(
+                controller, {**assessment, 'units': units}, inventory, batch_path, entry, cache)
+        except ExclusionReviewUnresolved:
+            batch['status'] = 'REJECTED'
+            raise
+        batch.update(status='GROUNDED', sha256=controller.protected[batch_path],
+                     confirmed_units=[unit['id'] for unit in units if unit['id'] not in unresolved])
+        controller._save()
+        raw['units'].extend(response['units'])
+        raw['limitations'].extend(response['limitations'])
+        challenged.extend(unresolved)
+        if review is not None and index < len(batches):
+            # The receipt and confirmed IDs have already been persisted.
+            progress = next((row for row in reversed(entry['batches']) if row.get('confirmed_units')), None)
+            review.seconds = review.ledger.exclusion_review_allowance(
+                min(2 * controller.timeout, 1800), elapsed=review.data()['elapsed_seconds'],
+                next_call_seconds=controller.timeout, progress=progress)
+    if len(batches) > 1:
+        _write(path, raw)
+        controller._protect(path)
+    if challenged:
+        details = [u for u in raw['units'] if u['id'] in challenged and u['verdict'] == 'COUNTERPART_POSSIBLE']
+        if not details:
+            entry['units'] = challenged
+            unresolved_details = [u for u in raw['units'] if u['id'] in challenged]
+            raise ExclusionReviewUnresolved(
+                'independent review did not confirm exclusion for: ' + ', '.join(challenged),
+                details=unresolved_details,
+            )
+        entry.update(status='REMAP_REQUIRED', units=[u['id'] for u in details])
+        entry['proposal']['status'] = 'CHALLENGED'
+        raise ExclusionCounterpartChallenge(details)
+    entry['status'] = ('CONFIRMED_ABSENT' if all(u['status'] != 'ALREADY_FIXED' for u in assessment['units'])
+                       else 'CONFIRMED_EXCLUSIONS')
+    entry['proposal']['status'] = 'CONFIRMED'
+
+
+def _review_batch(controller, assessment, inventory, path, entry, cache):
+    from .diff_engine import _write
+
+    name = path.stem
     with controller._runtime(name) as runtime:
         runtime.start(controller.run_dir, 'Independently review feature-absence claims. Strictly read only; original repositories must remain unchanged.')
         raw = controller._turn(runtime, review_prompt(controller, assessment, inventory), REVIEW_SCHEMA, read_only=True)
@@ -310,21 +382,7 @@ def _review_exclusions(controller, assessment, inventory, name, path, entry):
     controller._protect(path)
     if 'error' in entry:
         raise ExclusionReviewUnresolved('feature-absence review rejected: ' + entry['error'])
-    if challenged:
-        details = [u for u in raw['units'] if u['id'] in challenged and u['verdict'] == 'COUNTERPART_POSSIBLE']
-        if not details:
-            entry['units'] = challenged
-            unresolved_details = [u for u in raw['units'] if u['id'] in challenged]
-            raise ExclusionReviewUnresolved(
-                'independent review did not confirm exclusion for: ' + ', '.join(challenged),
-                details=unresolved_details,
-            )
-        entry.update(status='REMAP_REQUIRED', units=[u['id'] for u in details])
-        entry['proposal']['status'] = 'CHALLENGED'
-        raise ExclusionCounterpartChallenge(details)
-    entry['status'] = ('CONFIRMED_ABSENT' if all(u['status'] != 'ALREADY_FIXED' for u in assessment['units'])
-                       else 'CONFIRMED_EXCLUSIONS')
-    entry['proposal']['status'] = 'CONFIRMED'
+    return raw, challenged
 
 
 def unresolved_exclusions(controller, assessment, reason):

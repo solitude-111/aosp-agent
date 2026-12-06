@@ -23,7 +23,7 @@ class CandidateDeliveryTest(unittest.TestCase):
                        'pinned_targets': {key: {'head': value} for key, value in self.pins.items()}}
 
     def archive(self, name, *, key='alpha', scope=('alpha',), number=1, replay=None,
-                coverage=None, counterexample=None, conflict=None, error=None, build=None,
+                coverage=None, counterexample=None, conflict=None, error=None, build=None, reason=None,
                 audited=True, interrupted=False, evidence_scope=None):
         round_path = self.root / f'r{number:02}' / 'run.json'
         round_path.parent.mkdir(exist_ok=True)
@@ -43,7 +43,7 @@ class CandidateDeliveryTest(unittest.TestCase):
         if coverage:
             self.store.evidence(candidate, 'coverage', dict(status=coverage, patch_sha256=sha,
                 mapping_plan_sha256=str(evidence_scope or number), semantic_counterexample=counterexample,
-                coverage_conflict=conflict, claims={'coverage': {'expected': ['h1', 'h2'],
+                coverage_conflict=conflict, reason=reason, claims={'coverage': {'expected': ['h1', 'h2'],
                     'accepted': ['h1'] if coverage == 'FAIL' else ['h1', 'h2']}}))
         verification = dict(status=build, patch_sha256=sha, sufficient_for_validated=build == 'PASS',
                             policy={'satisfied': build == 'PASS'}) if build else {}
@@ -68,6 +68,13 @@ class CandidateDeliveryTest(unittest.TestCase):
         self.assertEqual(hashlib.sha256(Path(exported['bundle_file']).read_bytes()).hexdigest(),
                          exported['bundle_sha256'])
         self.assertEqual(Path(exported['patches']['alpha']['file']).read_text(), 'older usable')
+
+    def test_candidate_summary_shortens_diagnostics_at_a_word_boundary(self):
+        diagnostic = 'word ' * 42 + 'uninterrupted diagnostic'
+        self.archive('candidate with long diagnosis', coverage='FAIL', replay='pass', reason=diagnostic)
+        summary = self.select()['confidence']['summary']
+        self.assertIn('word...）', summary)
+        self.assertNotIn('uninterr', summary)
 
     def test_scope_bound_receipts_and_interruption(self):
         self.archive('resume bytes', coverage='PASS', evidence_scope=2, interrupted=True)

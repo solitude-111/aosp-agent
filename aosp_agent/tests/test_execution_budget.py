@@ -138,21 +138,37 @@ with b.active():
             resumed.record_progress('LOCATION', [{'path': 'B.java', 'pin': 'a', 'lines': [2, 3]}])
             self.assertEqual(resumed.investigation_allowance(130, 'LOCATION'), 140)
 
-    def test_large_patch_extra_time_starts_at_impact_and_survives_resume(self):
+    def test_large_patch_extra_time_available_for_location_and_survives_resume(self):
         with tempfile.TemporaryDirectory() as directory:
             budget = ExecutionBudget(directory, 'input', limits={'investigation_seconds': 2700})
             budget.note_investigation_workload(1, 50000)
             budget.note_investigation_workload(21, 2000)
             self.assertEqual(budget.investigation_allowance(2700, 'IMPACT_ANALYSIS'), 2700)
             budget.note_investigation_workload(21, 46959)
-            self.assertEqual(budget.investigation_allowance(2670, 'LOCATION'), 2700)
             self.assertEqual(budget.investigation_allowance(2500, 'IMPACT_ANALYSIS'), 2700)
-            self.assertEqual(budget.investigation_allowance(2670, 'IMPACT_ANALYSIS'), 3600)
+            self.assertEqual(budget.investigation_allowance(1700, 'LOCATION'), 2700)
+            self.assertEqual(budget.investigation_allowance(2418, 'LOCATION'), 3600)
             resumed = ExecutionBudget(directory, 'input', existing=True)
             resumed.note_investigation_workload(21, 46959)
             self.assertEqual(resumed.investigation_allowance(3590, 'IMPACT_ANALYSIS'), 3600)
             self.assertEqual(resumed.snapshot()['investigation_workload']['granted_seconds'], 900)
+            self.assertEqual(resumed.snapshot()['investigation_workload']['phase'], 'LOCATION')
             self.assertEqual(resumed.limits['execution_seconds'], 14400)
+
+    def test_exclusion_extension_requires_a_completed_review_and_is_case_wide(self):
+        receipt = {'file': 'review-batch-1.json', 'sha256': 'digest', 'confirmed_units': ['first']}
+        with tempfile.TemporaryDirectory() as directory:
+            budget = ExecutionBudget(directory, 'input')
+            self.assertEqual(budget.exclusion_review_allowance(1800, elapsed=1200, next_call_seconds=900), 1800)
+            self.assertEqual(budget.exclusion_review_allowance(1800, elapsed=850, next_call_seconds=900,
+                                                               progress=receipt), 1800)
+            self.assertEqual(budget.exclusion_review_allowance(1800, elapsed=1200, next_call_seconds=900,
+                                                               progress=receipt), 2100)
+            resumed = ExecutionBudget(directory, 'input', existing=True)
+            self.assertEqual(resumed.exclusion_review_allowance(1800), 2100)
+            self.assertEqual(resumed.exclusion_review_allowance(1800, elapsed=2099, next_call_seconds=900,
+                                                               progress={**receipt, 'confirmed_units': ['second']}), 2100)
+            self.assertEqual(resumed.snapshot()['exclusion_review_extension']['progress'], receipt)
 
     def test_exclusion_review_inherits_its_own_elapsed_time_and_case_tool_limit(self):
         now = [1000]

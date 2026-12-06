@@ -926,6 +926,17 @@ class AospBackportAgent(CausalityChecks):
             evidence = [self._implemented_hunk_evidence(hunk, candidate_patch, scope=region)
                         for region in regions]
             if len(regions) > 1 and candidate_patch:
+                for region, row in zip(regions, evidence):
+                    if not (sites := row.get('adjacent_bound_sites')):
+                        continue
+                    verified = {tuple(site['bound_site'])
+                                for sibling, sibling_row in zip(regions, evidence)
+                                if sibling is not region and sibling['path'] == region['path']
+                                and sibling_row['ok']
+                                for site in sibling_row.get('site_evidence', ()) if site['ok']}
+                    if all(tuple(site) in verified for site in sites):
+                        row.update(ok=True, error=None, match='same-unit adjacent region verified the bound sites',
+                                   site_binding={'status': 'BOUND_BY_ADJACENT_REGION', 'sites': sites})
                 try:
                     from .hunk_scope import change_blocks
                     cand_hunks = split_hunks(candidate_patch)
@@ -1061,6 +1072,12 @@ class AospBackportAgent(CausalityChecks):
                                 uncovered = [block for block in outside if not permitted(block)]
                                 if in_scope and not uncovered:
                                     matched_scope = in_scope
+                                elif (outside and not uncovered and not member_insertion
+                                      and all(b['line_start'] <= scope['line_end'] + 1
+                                              and b['line_end'] >= scope['line_start'] - 1 for b in outside)):
+                                    # The caller can reconcile this only with a sibling's
+                                    # successful verification of each exact bound site.
+                                    result['adjacent_bound_sites'] = [[b['line_start'], b['line_end']] for b in outside]
                                 elif uncovered and self.mapping_plan is not None:
                                     if in_scope and target.endswith('.java'):
                                         from .mapped_coverage import mixed_java_block_evidence
@@ -1086,9 +1103,12 @@ class AospBackportAgent(CausalityChecks):
                             result['error'] = 'Java declaration coverage requires pinned structural evidence'
                             return result
                         region = scope or {'path': target, 'line_start': 1, 'line_end': len(baseline) + 1}
-                        evidence = [self._implemented_hunk_evidence(
-                            {**hunk, 'patch': block['patch']}, candidate_patch, scope=region,
-                            site=(block['line_start'], block['line_end'])) for block in binding['blocks']]
+                        evidence = []
+                        for block in binding['blocks']:
+                            bound_site = (block['line_start'], block['line_end'])
+                            checked = self._implemented_hunk_evidence(
+                                {**hunk, 'patch': block['patch']}, candidate_patch, scope=region, site=bound_site)
+                            evidence.append({**checked, 'bound_site': list(bound_site)})
                         result['site_evidence'] = evidence
                         if evidence and all(e['ok'] for e in evidence):
                             result.update(ok=True, match=f'candidate edits every bound donor change site in {target}')

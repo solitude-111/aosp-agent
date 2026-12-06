@@ -6,11 +6,14 @@ from dataclasses import replace
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from aosp_agent.assessment_repair import digest
 from aosp_agent.diff_engine import DiffBackportAgent
 from aosp_agent.engine import AssessmentError
-from aosp_agent.exclusion_review import ground_review, review_prompt
+from aosp_agent.exclusion_review import ExclusionReviewUnresolved, ground_review, review_exclusions, review_prompt
+from aosp_agent.retrieval import ExclusionReviewBudgetExceeded
+from aosp_agent.sdk_runtime import CodexRuntimeError
 from aosp_agent.mapped_run import from_case
 from engine_fixtures import BASELINE, FIXED, GitFixture, git
 import test_diff_workflow as workflow
@@ -218,6 +221,43 @@ class ExclusionReviewTest(unittest.TestCase):
             self.assertEqual(entry['status'], 'REMAP_REQUIRED')
             self.assertEqual(len(entry['corrections']), 1)
             self.assertEqual(json.loads((agent.run_dir / entry['file']).read_text()), valid)
+
+    def test_split_review_preserves_completed_proofs_and_distinguishes_timeouts(self):
+        for interruption, kind, error_type in (
+                (None, None, None),
+                (CodexRuntimeError('single call timed out', kind='TIMEOUT'),
+                 'EXCLUSION_REVIEW_CALL_TIMEOUT', ExclusionReviewUnresolved),
+                (ExclusionReviewBudgetExceeded('phase expired'),
+                 'EXCLUSION_REVIEW_TIME_EXHAUSTED', ExclusionReviewBudgetExceeded)):
+            with self.subTest(kind=kind), GitFixture() as fx:
+                agent = self.agent(fx, absent=True)
+                assessment = agent.ground(self.proposal(agent))
+                first = assessment['units'][0]
+                second = {**first, 'id': first['id'] + '-second'}
+                agent.units.append({**agent.units[0], 'id': second['id']})
+                assessment['units'] = [{**unit, 'targets': [{}] * 21} for unit in (first, second)]
+                response = self.review(agent, 'CONFIRMED_ABSENT')
+                other = {**response, 'units': [{**response['units'][0], 'id': second['id']}]}
+                _, _, options = self.wire(agent, [assessment], [])
+                with patch.object(agent, '_turn', side_effect=[response, interruption or other]) as turn:
+                    if error_type:
+                        with self.assertRaises(error_type):
+                            review_exclusions(agent, assessment, [], 1)
+                    else:
+                        review_exclusions(agent, assessment, [], 1)
+                self.assertEqual(len(options), 2)
+                self.assertTrue(all(call.kwargs['read_only'] for call in turn.call_args_list))
+                record = json.loads((agent.run_dir / 'run.json').read_text())['exclusion_reviews'][0]
+                self.assertEqual(record['batches'][0]['confirmed_units'], [first['id']])
+                self.assertTrue((agent.run_dir / record['batches'][0]['file']).is_file())
+                if kind:
+                    self.assertEqual(record['proposal']['status'], 'PENDING_REVIEW')
+                    self.assertEqual(record['interruption']['kind'], kind)
+                    self.assertEqual(record['batches'][1]['status'], 'INTERRUPTED')
+                else:
+                    combined = json.loads((agent.run_dir / record['file']).read_text())
+                    self.assertEqual([unit['id'] for unit in combined['units']], [first['id'], second['id']])
+                    self.assertEqual(record['proposal']['status'], 'CONFIRMED')
 
     def test_review_must_cover_every_excluded_unit(self):
         with GitFixture() as fx:

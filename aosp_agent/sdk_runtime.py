@@ -340,6 +340,10 @@ class CodexRuntime:
                 execution = ACTIVE_EXECUTION.get()
                 if execution is not None and execution.remaining_seconds() < self.turn_timeout:
                     raise
+                from .retrieval import ACTIVE_BUDGET
+                budget = ACTIVE_BUDGET.get()
+                if budget is not None and budget.exclusion_review and budget.remaining() < self.turn_timeout:
+                    raise
                 retries_left -= 1
                 self._log("turn_timeout_retry", remaining_retries=retries_left, turn_timeout=self.turn_timeout)
                 self._restart_after_timeout()
@@ -627,13 +631,19 @@ class CodexRuntime:
             self.close()
             raise
         except asyncio.TimeoutError as exc:
-            self._log("runtime_error", kind="TIMEOUT", message=f"Operation exceeded {timeout} seconds")
-            self.close()
-            if budget is not None:
-                try:
+            try:
+                if budget is not None:
                     budget.remaining()
-                except BudgetExceeded as exhausted:
-                    raise exhausted from exc
+                elif execution is not None:
+                    execution.remaining_seconds()
+            except BudgetExceeded as exhausted:
+                self._log("runtime_error", kind=getattr(exhausted, 'kind', 'BUDGET_EXHAUSTED'),
+                          message=str(exhausted))
+                raise exhausted from exc
+            else:
+                self._log("runtime_error", kind="TIMEOUT", message=f"Operation exceeded {timeout} seconds")
+            finally:
+                self.close()
             raise CodexRuntimeError(f"Codex operation exceeded {timeout} seconds", kind="TIMEOUT") from exc
         except CodexRuntimeError as exc:
             self._log("runtime_error", kind=exc.kind, message=str(exc), details=exc.details)

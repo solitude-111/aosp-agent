@@ -3,6 +3,7 @@ from collections import defaultdict
 from fractions import Fraction
 import hashlib
 import json
+from textwrap import shorten
 from pathlib import Path
 
 from .candidate_store import CandidateStore, digest
@@ -249,10 +250,13 @@ def select_candidate(record, store_root, run_dir):
         candidate_id = latest['row']['id'] if len(patches) == 1 else digest(
             {'members': {key: item['candidate_id'] for key, item in patches.items()},
              'targets': latest['row']['identity']['targets']})
+        reason = detail if isinstance(detail, str) else None
+        if reason and len(reason) > 220:
+            reason = shorten(reason, width=220, placeholder='...')
         confidence = candidate_confidence(checks, selection='primary' if is_primary else 'fallback',
             partial_scope=not full, candidate_id=candidate_id, attempt_id=latest['attempt']['id'],
             interrupted=any(entry['audit'].get('interrupted') for entry in vector.values()),
-            reason=detail[:220] if isinstance(detail, str) else None, coverage_conflict=conflict,
+            reason=reason, coverage_conflict=conflict,
             semantic_counterexample=counterexample)
         bundle = {'patches': patches, 'confidence': confidence, 'source_round_record': round_record,
                   'expected_edit_repositories': latest['audit']['expected_edit_repositories']}

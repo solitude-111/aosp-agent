@@ -59,6 +59,50 @@ class BoundCoverageRegressionTest(unittest.TestCase):
         self.assertEqual((gap['line_start'], gap['line_end']), (6, 8))
         self.assertEqual(gap['excerpt'], '\n'.join(before.splitlines()[5:8]))
 
+    def test_adjacent_scope_requires_a_sibling_with_exact_bound_site_evidence(self):
+        path = 'settings.py'
+        before = 'def settings():\n    prepare()\n    step()\n    before()\n    finish()\n'
+        after = before.replace('    before()\n    finish()', '    extra()\n    replacement()')
+        hunk, = split_hunks(diff(path, before, after))
+        changed = diff(path, before, after)
+        unrelated = diff(path, before, before.replace('finish()', 'other()'))
+        first = {'path': 'repo/' + path, 'symbol': 'settings', 'line_start': 2,
+                 'line_end': 3, 'action': 'edit'}
+        sibling = {**first, 'line_start': 4, 'line_end': 5}
+        for name, regions, candidate, expected in (
+                ('adjacent sibling', [first, sibling], changed, True),
+                ('overlapping sibling', [{**first, 'line_end': 4}, sibling], changed, True),
+                ('no sibling', [first], changed, False),
+                ('sibling evidence missing', [first, sibling], unrelated, False),
+                ('bound site separated by a gap', [{**first, 'line_end': 2}, sibling], changed, False)):
+            with self.subTest(name=name), TemporaryDirectory() as tmp:
+                agent = self.agent(Path(tmp), hunk, before, regions)
+                result = agent._implemented_hunk_evidence(hunk, candidate)
+                self.assertEqual(result['ok'], expected, result)
+                if expected:
+                    adjacent, direct = result['regions']
+                    self.assertEqual(adjacent['site_binding']['status'], 'BOUND_BY_ADJACENT_REGION')
+                    self.assertEqual(direct['site_evidence'][0]['bound_site'], [4, 5])
+
+    def test_adjacent_mapping_cannot_borrow_evidence_from_a_different_unit(self):
+        path = 'settings.py'
+        before = 'def settings():\n    prepare()\n    step()\n    before()\n    finish()\n'
+        after = before.replace('    before()', '    replacement()')
+        changed = diff(path, before, after)
+        hunk, = split_hunks(changed)
+        first = {'path': 'repo/' + path, 'symbol': 'settings', 'line_start': 2,
+                 'line_end': 3, 'action': 'edit'}
+        sibling = {**first, 'line_start': 4, 'line_end': 5}
+        with TemporaryDirectory() as tmp:
+            agent = self.agent(Path(tmp), hunk, before, [first])
+            data = agent.mapping_plan.data()
+            data['assessment']['units'].append({**data['assessment']['units'][0],
+                                                'id': 'different-unit', 'targets': [sibling]})
+            agent.mapping_plan = MappingPlan(json.dumps(data))
+            result = agent._implemented_hunk_evidence(hunk, changed)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['regions'][0]['site_binding']['status'], 'OUTSIDE_MAPPING')
+
     def test_outside_edit_reports_javadoc_wholly_before_the_mapped_method(self):
         before = '''class Policy {
     /**

@@ -4,8 +4,9 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from aosp_agent.retrieval import ACTIVE_BUDGET, ExclusionReviewBudgetExceeded
 from aosp_agent.sdk_runtime import CodexRuntime, CodexRuntimeError
 
 
@@ -234,6 +235,31 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(result.kind, "TIMEOUT")
         self.assertTrue(fake.thread.handle.interrupted)
         self.assertTrue(any(event["event"] == "turn_interrupt_requested" for event in events))
+
+    def test_timeout_reports_the_exclusion_stage_when_its_budget_expires(self):
+        async def timed_out():
+            raise asyncio.TimeoutError
+
+        for remaining, expected, kind in (
+                (10, CodexRuntimeError, 'TIMEOUT'),
+                (ExclusionReviewBudgetExceeded('review deadline reached'),
+                 ExclusionReviewBudgetExceeded, 'EXCLUSION_REVIEW_TIME_EXHAUSTED')):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+                runtime = CodexRuntime(Path(directory) / 'events.jsonl')
+                runtime._loop = asyncio.new_event_loop()
+                budget = Mock()
+                budget.remaining.side_effect = [10, remaining]
+                token = ACTIVE_BUDGET.set(budget)
+                try:
+                    with self.assertRaises(expected) as caught:
+                        runtime._call(timed_out(), timeout=5)
+                    self.assertEqual(caught.exception.kind, kind)
+                    self.assertTrue(runtime._closed)
+                    events = [json.loads(line) for line in runtime.events_path.read_text().splitlines()]
+                    self.assertEqual(next(event['kind'] for event in events if event['event'] == 'runtime_error'), kind)
+                finally:
+                    ACTIVE_BUDGET.reset(token)
+                    runtime.close()
 
     def test_invalid_structured_output_is_rejected(self):
         result, _, _ = self.run_fake("completed", schema={"type": "object", "required": ["missing"]})

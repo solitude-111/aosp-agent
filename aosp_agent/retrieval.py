@@ -259,14 +259,14 @@ def exclusion_review_budget(turn_timeout):
     ledger = budget.ledger
     seconds = min(2 * turn_timeout, 1800)
     with suspend_investigation_budget():
-        review = ReadBudget(seconds, ledger=ledger, exclusion_review=True)
+        review = ReadBudget(ledger.exclusion_review_allowance(seconds), ledger=ledger, exclusion_review=True)
         review.paused_seconds = -ledger.snapshot().get('exclusion_review_ms', 0) / 1000
         with review.active(), budget.phase('EXCLUSION_REVIEW'):
             try:
                 review.remaining()
-                yield
+                yield review
             finally:
-                ledger.set_exclusion_review_time(review.data()['elapsed_seconds'], seconds, active=False)
+                ledger.set_exclusion_review_time(review.data()['elapsed_seconds'], review.seconds, active=False)
                 with budget._lock:
                     budget.used += review.used
                     budget.bytes_used += review.bytes_used

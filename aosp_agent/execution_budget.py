@@ -247,12 +247,15 @@ class ExecutionBudget:
             extensions = state.setdefault('extensions', [])
             allowance = self._investigation_seconds(state)
             workload = state.get('investigation_workload')
-            if (phase == 'IMPACT_ANALYSIS' and allowance - elapsed <= 30
+            workload_grant = min(900, state['limits']['investigation_seconds'] / 3, remaining_case_time)
+            # LOCATION can start a long call with part of the original allowance left.
+            # Grant before the call inherits that smaller remainder as its timeout.
+            grant_threshold = workload_grant if phase == 'LOCATION' else 30
+            if (phase in ('IMPACT_ANALYSIS', 'LOCATION') and allowance - elapsed <= grant_threshold
                     and workload and not workload.get('granted_seconds')):
-                workload['granted_seconds'] = min(900, state['limits']['investigation_seconds'] / 3,
-                                                  remaining_case_time)
+                workload.update(granted_seconds=workload_grant, phase=phase)
                 self._save(state)
-                allowance += workload['granted_seconds']
+                allowance += workload_grant
             limits = state.get('stage_limits', {})
             count = sum(e['phase'] == phase for e in extensions)
             progress = state.get('progress', {'revision': 0})
@@ -517,6 +520,23 @@ class ExecutionBudget:
             allowance = self._investigation_seconds(state)
             current.update(heartbeat_at=time.time(), deadline_at=time.time() + max(0, allowance - seconds))
             self._save(state)
+
+    def exclusion_review_allowance(self, base_seconds, *, elapsed=0, next_call_seconds=0, progress=None):
+        with self._locked() as state:
+            extension = state.get('exclusion_review_extension')
+            if extension:
+                return base_seconds + extension['seconds']
+        if not progress or not progress['confirmed_units'] or base_seconds - elapsed >= next_call_seconds:
+            return base_seconds
+        remaining = self.remaining_seconds()
+        with self._locked() as state:
+            extension = state.get('exclusion_review_extension')
+            if extension is None:
+                seconds = min(300, base_seconds / 3, remaining)
+                extension = {'seconds': seconds, 'progress': progress}
+                state['exclusion_review_extension'] = extension
+                self._save(state)
+            return base_seconds + extension['seconds']
 
     def set_exclusion_review_time(self, seconds, allowance, *, active):
         with self._locked() as state:
