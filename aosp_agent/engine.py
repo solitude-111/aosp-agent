@@ -747,7 +747,10 @@ class AospBackportAgent(CausalityChecks):
             self.record.pop('repair_obligation_review', None)
         claims = [{"id": match.group(1), "status": match.group(2), "reason": match.group(3)}
                   for match in _HUNK_RESULT_RE.finditer(response or "")]
-        expected_ids = {hunk["id"] for hunk in self._current_hunks}
+        tests = getattr(self, 'record', {}).get('test_obligations', {}) if handoff else {}
+        deferred = {ident for ident, row in tests.items() if row['status'] != 'EDIT_SELECTED'}
+        claims = [claim for claim in claims if claim['id'] not in deferred]
+        expected_ids = {hunk["id"] for hunk in self._current_hunks} - deferred
         claimed_ids = [claim["id"] for claim in claims]
         missing = sorted(expected_ids - set(claimed_ids))
         duplicates = sorted({item for item in claimed_ids
@@ -755,6 +758,9 @@ class AospBackportAgent(CausalityChecks):
         unexpected = sorted(set(claimed_ids) - {hunk["id"] for hunk in self._current_hunks})
         coverage = {"expected": sorted(expected_ids), "claimed": sorted(set(claimed_ids)), "accepted": [],
                     "missing": missing, "duplicate": duplicates, "unexpected": unexpected}
+        if tests:
+            coverage['tests'] = {ident: {**row} for ident, row in tests.items()}
+            coverage['production'] = {'expected': sorted(expected_ids - tests.keys()), 'accepted': []}
         if not claims:
             return {"ok": False, "claims": [], "contradictions": [], "coverage": coverage,
                     "missing_declaration": True,
@@ -842,12 +848,25 @@ class AospBackportAgent(CausalityChecks):
                     target = row['mapping']
                     citation_failures += bool(row.get('review', {}).get('citation_error'))
                     message = f"{claim['id']}: {target['path']}:{target['line_start']}-{target['line_end']}"
-                    covered = [peer['mapping']['symbol'] for peer in evidence['regions']
+                    covered = [peer['mapping'] for peer in evidence['regions']
                                if peer['ok'] and not peer.get('untouched_ceiling') and 'mapping' in peer]
                     detail = row['error']
                     if handoff and target['path'].endswith('.java') and covered:
-                        row['covered_peer_symbols'] = covered
-                        detail += (' Keep covered regions (' + ', '.join(covered) + '). '
+                        symbols = [peer['symbol'] for peer in covered]
+                        row['covered_peer_symbols'] = symbols
+                        if (row.get('site_binding', {}).get('status') == 'OUTSIDE_MAPPING'
+                                or detail == 'no mapped target semantic evidence'
+                                or row.get('coverage_kind') == 'mixed_java_blocks'):
+                            def anchor(region):
+                                return {**{k: region[k] for k in ('line_start', 'line_end', 'symbol')},
+                                        'path': f"{self.mapping_repository}/{region['path']}"}
+
+                            local_gap = {'unit_id': claim['id'], **anchor(target),
+                                         'kind': 'MIXED_UNIT_SCOPE_GAP',
+                                         'covered_peer_regions': [anchor(peer) for peer in covered],
+                                         'error': 'Recheck this pinned region for an edit or a grounded absence.'}
+                            row.setdefault('reconsider_locations', []).insert(0, local_gap)
+                        detail += (' Keep covered regions (' + ', '.join(symbols) + '). '
                                    'Check the unresolved region separately against pinned target behavior. '
                                    'If its behavior is absent, propose target_absences for its grounded '
                                    'read anchor in the next scope plan; otherwise retain the needed edit.')
@@ -855,6 +874,12 @@ class AospBackportAgent(CausalityChecks):
             else:
                 contradictions.append(f"{claim['id']}: {evidence['error']}")
         coverage["accepted"] = sorted(expected_ids.intersection(claimed_ids) - rejected_ids)
+        if tests:
+            accepted_ids = set(coverage["accepted"])
+            coverage['production']['accepted'] = sorted(accepted_ids - tests.keys())
+            for ident, obligation in coverage['tests'].items():
+                if obligation['status'] == 'EDIT_SELECTED':
+                    obligation['status'] = 'COVERED' if ident in accepted_ids else 'UNCOVERED'
         ok = not contradictions
         return {"ok": ok, "claims": claims, "contradictions": contradictions,
                 "citation_errors_only": bool(citation_failures) and citation_failures == len(contradictions),
@@ -1190,6 +1215,7 @@ class AospBackportAgent(CausalityChecks):
                 continue
             gap = {'unit_id': unit_id, 'path': f'{self.mapping_repository}/{path}', 'symbol': scope['symbol'],
                    'line_start': start, 'line_end': end, 'excerpt': '\n'.join(baseline[start - 1:end]),
+                   'kind': 'PINNED_DONOR_SITE_SCOPE_GAP', 'previous_range': [low, high],
                    'error': f'Pinned donor block {first}-{last} falls outside the edit mapping {low}-{high}. '
                             'Recheck the exact declaration and map only the necessary edit.'}
             if gap not in gaps:
@@ -2152,6 +2178,12 @@ class AospBackportAgent(CausalityChecks):
                                 'its remaining selected edits.\n'
                                 + json.dumps({'whole_units': whole, 'mixed_units': mixed}))
             if handoff:
+                test_obligations = self.record.get('test_obligations', {})
+                if test_obligations:
+                    base_prompt += ('\nSeparate test obligations below. Emit HUNK-RESULT for EDIT_SELECTED test '
+                                    'units only. Leave UNCOVERED and SKIPPED_NO_COUNTERPART test units outside '
+                                    'the patch. Preserve the recorded test gap without inventing a target.\n'
+                                    + json.dumps(test_obligations, ensure_ascii=False))
                 base_prompt += handoff.coverage_feedback_prompt()
             if handoff and handoff.location_gaps:
                 base_prompt += ('\nWrite a draft for the pinned edit obligations only. Do not guess at these '
@@ -2311,6 +2343,7 @@ class AospBackportAgent(CausalityChecks):
                     result.get("final_response", ""),
                     self._last_audit["changed_files"], patch, review_mapped=True)
                 self.record["hunk_results"] = claims["claims"]
+                self.record['hunk_coverage'] = {**claims['coverage'], 'patch_sha256': self.record['patch_sha256']}
                 if claims["ok"]:
                     self.record.pop("hunk_contradictions", None)
                 else:
@@ -2511,7 +2544,7 @@ class AospBackportAgent(CausalityChecks):
         self.record.update(patch_file=None, patch_sha256=sha, patch_replay='not_run',
             final_verification={'status': 'NOT_RUN', 'commands': []},
             post_fix_review=stale_review, verification_memory={})
-        for stale in ('patch_replay_evidence', 'post_fix_impact', 'post_fix_patch_sha256'):
+        for stale in ('patch_replay_evidence', 'post_fix_impact', 'post_fix_patch_sha256', 'hunk_coverage'):
             self.record.pop(stale, None)
         self.record['candidate_history'] = for_agent(self).summary(agent_identity(self))
         return ident

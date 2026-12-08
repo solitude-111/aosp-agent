@@ -196,7 +196,14 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
         checked = {handoff.primary} if handoff else expected
         claims = {key: next((c for c in controller.children[key].record.get('hunk_results', [])
                             if c['id'] == unit['id']), None) for key in checked}
+        test_obligation = controller.record.get('test_obligations', {}).get(unit['id'])
+        for key in checked:
+            child_record = controller.children[key].record
+            test_coverage = child_record.get('hunk_coverage', {})
+            if test_coverage.get('patch_sha256') == child_record.get('patch_sha256'):
+                test_obligation = test_coverage.get('tests', {}).get(unit['id'], test_obligation)
         ledger.append({'id': unit['id'], 'mapping_status': unit['status'],
+                       **({'test_obligation': test_obligation} if test_obligation else {}),
                        'expected_repositories': sorted(expected), 'backend_claims': claims,
                        'assessment_evidence': unit['evidence']})
     controller.record['hunk_ledger'] = ledger

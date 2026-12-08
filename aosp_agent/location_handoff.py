@@ -3,6 +3,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import re
+from subprocess import CalledProcessError
 
 from .case import validate_relative_path
 from .diff_prompts import ASSESSMENT_SCHEMA, EVIDENCE, LINE, STRING, TARGET, array, compact_location, enum, obj
@@ -358,6 +359,19 @@ def _merge_seeded_units(controller, raw):
     return {**raw, 'primary_repository': primary, 'units': merged_units}
 
 
+def _anchor_key(target):
+    return tuple(target[field] for field in ('path', 'line_start', 'line_end', 'symbol'))
+
+
+def _mixed_scope_peers(blockers):
+    peers = {}
+    for row in blockers:
+        if row.get('kind') == 'MIXED_UNIT_SCOPE_GAP':
+            peers.setdefault(row['unit_id'], set()).update(_anchor_key(target)
+                                                          for target in row['covered_peer_regions'])
+    return peers
+
+
 def _retain_confirmed_edits(controller, raw):
     """Keep prior grounded candidate edit locations on unchanged pins across replans."""
     seed = controller.backend_impact_seed or {}
@@ -369,21 +383,23 @@ def _retain_confirmed_edits(controller, raw):
             or raw['repository_requests'] or raw['primary_repository'] != prior['primary_repository']):
         return raw, []
     old_units = {unit['id']: unit for unit in prior['units']}
+    peers = _mixed_scope_peers((controller.location_feedback or {}).get('coverage_blockers', []))
     units, retained = [], []
-
-    def key(target):
-        return tuple(target[field] for field in ('path', 'line_start', 'line_end', 'symbol'))
-
     for unit in raw['units']:
         previous = old_units.get(unit['id'])
-        if previous is None or any(target['action'] == 'edit' for target in unit['targets']):
+        if previous is None:
             units.append(unit)
             continue
+        protected = peers.get(unit['id'], set())
         edits = [target for target in previous['targets'] if target['action'] == 'edit']
+        if protected:
+            edits = [target for target in edits if _anchor_key(target) in protected]
+        elif any(target['action'] == 'edit' for target in unit['targets']):
+            edits = []
         if not edits:
             units.append(unit)
             continue
-        old_keys = {key(target) for target in edits}
+        old_keys = {_anchor_key(target) for target in edits}
         evidence = list(unit['evidence'])
         for citation in previous['evidence']:
             if (citation['origin'] == 'target' and citation not in evidence
@@ -392,9 +408,64 @@ def _retain_confirmed_edits(controller, raw):
                             for target in edits)):
                 evidence.append(citation)
         units.append({**unit, 'evidence': evidence,
-                      'targets': edits + [target for target in unit['targets'] if key(target) not in old_keys]})
+                      'targets': edits + [target for target in unit['targets'] if _anchor_key(target) not in old_keys]})
         retained.append(unit['id'])
     return {**raw, 'units': units}, retained
+
+
+def _locally_reground_donor_sites(controller, seed, feedback):
+    """Reuse same-pin same-declaration range corrections with exact citations."""
+    impact_seed = controller.backend_impact_seed or {}
+    pins = {repo.key: repo.head for repo in controller.repos}
+    if (impact_seed.get('targets') != pins or not impact_seed.get('assessment')
+            or feedback.get('scope_requests') or feedback.get('location_gaps')):
+        return None
+    blockers = feedback.get('coverage_blockers', [])
+    gaps = [row for row in blockers if row.get('kind') == 'PINNED_DONOR_SITE_SCOPE_GAP']
+    if not gaps:
+        return None
+    unit_ids = {row['unit_id'] for row in gaps}
+    if any(row.get('unit_id') not in unit_ids | {None} for row in blockers):
+        return None
+    raw = deepcopy(seed)
+    units = {row['id']: row for row in raw['units']}
+    expansions, files = {}, {}
+    try:
+        for gap in gaps:
+            ident, path, symbol = (gap[k] for k in ('unit_id', 'path', 'symbol'))
+            low, high = gap['previous_range']
+            start, end = gap['line_start'], gap['line_end']
+            indices = [i for i, target in enumerate(units[ident]['targets'])
+                       if target['action'] == 'edit' and _anchor_key(target) == (path, low, high, symbol)]
+            if (len(indices) != 1 or not max(1, low - 5) <= start <= low <= high <= end <= high + 5
+                    or end - start >= 120 or (start, end) == (low, high)):
+                return None
+            if path not in files:
+                repo, relative = controller._owner(path)
+                files[path] = repo.read(relative).splitlines()
+            lines = files[path]
+            if end > len(lines) or gap['excerpt'] != '\n'.join(lines[start - 1:end]):
+                return None
+            slot = ident, indices[0]
+            first, last = expansions.get(slot, (low, high))
+            expansions[slot] = min(first, start), max(last, end)
+            citation = {'origin': 'target', 'path': path, 'line_start': start, 'line_end': end,
+                        'excerpt': gap['excerpt'], 'claim': 'Exact pinned source at the bounded donor site.'}
+            if citation not in units[ident]['evidence']:
+                units[ident]['evidence'].append(citation)
+        for (ident, index), (start, end) in expansions.items():
+            if end - start >= 120:
+                return None
+            units[ident]['targets'][index].update(line_start=start, line_end=end)
+        grounded = ground_locations(controller, raw)
+        actual = {row['id']: row for row in grounded['units']}
+        if any(_anchor_key(actual[ident]['targets'][index]) != _anchor_key(units[ident]['targets'][index])
+               for ident, index in expansions):
+            return None
+    except (AssessmentError, RepositoryReadConstraintError, CalledProcessError, KeyError):
+        return None
+    controller.record['locally_regrounded_units'] = sorted(unit_ids)
+    return grounded
 
 
 def locate(controller, inventory, location, max_attempts):
@@ -416,6 +487,11 @@ def locate(controller, inventory, location, max_attempts):
         save_location(controller, grounded)
         controller.record['location_reused'] = True
         return grounded
+    if seed and feedback:
+        grounded = _locally_reground_donor_sites(controller, seed, feedback)
+        if grounded is not None:
+            save_location(controller, grounded)
+            return grounded
     prompt = ('''Locate target code on the pinned commits. Work read-only.
 Return every donor unit ID once unless a focused recheck below allows reusing prior rows.
 Map its counterpart, callers and dependencies to exact
@@ -702,9 +778,40 @@ def _promote_selected_reads(controller, location, response, primary):
     return promoted
 
 
-def _partition_location_gaps(controller, gaps, required):
-    """Separate non-blocking notes on non-required test/auxiliary units from real production scope gaps."""
+def _test_location_obligations(controller, child, required, edit_ids, absences):
+    """Identify independent test obligations from bounded, pinned donor definitions."""
+    from .artifact_roles import donor_test_definition
     from .engine import _is_test_or_fixture_path
+
+    donor = getattr(controller, 'donor', {})
+    if donor.get('status') != 'VERIFIED' or getattr(controller, 'source_sequence', None):
+        return {}
+    cache, obligations = {}, {}
+    for unit in controller.units:
+        ident = unit['id']
+        path = unit.get('new_path') or unit.get('old_path') or ''
+        if (ident in required or not unit.get('supported') or not path.endswith(('.java', '.kt'))
+                or not _is_test_or_fixture_path(path)):
+            continue
+        revisions = [(donor[side], unit[field]) for side, field in
+                     (('source_parent', 'old_path'), ('source_commit', 'new_path')) if unit.get(field)]
+        for revision, source_path in revisions:
+            key = revision, source_path
+            if key not in cache and len(cache) < 12:
+                text = child._read_donor_java(revision, source_path)
+                cache[key] = text is not None and donor_test_definition(source_path, text)
+        if not all(cache.get(key) for key in revisions):
+            continue
+        revision = revisions[-1][0]
+        status = ('EDIT_SELECTED' if ident in edit_ids else
+                  'SKIPPED_NO_COUNTERPART' if absences.get(ident, {}).get('whole_unit') else 'UNCOVERED')
+        obligations[ident] = {'path': path, 'source_revision': revision, 'status': status,
+                              'basis': 'pinned_test_definition'}
+    return obligations
+
+
+def _partition_location_gaps(controller, gaps, required, test_ids=()):
+    """Separate test and auxiliary notes without classifying tests from their names."""
     if not gaps:
         return [], []
     units_by_id = {u['id']: u for u in controller.units}
@@ -714,7 +821,7 @@ def _partition_location_gaps(controller, gaps, required):
         is_aux = (uid not in required and (
             not unit.get('supported', True)
             or donor_path.endswith('.aconfig')
-            or _is_test_or_fixture_path(donor_path)
+            or uid in test_ids
         ))
         name = Path(donor_path).name if donor_path else ''
         if is_aux:
@@ -1110,6 +1217,46 @@ absence. Keep an edit or report a location gap when the target still needs the p
                 self.controller.record['replan_required'] = 'IMPACT_RECHECK_REQUIRED'
         return self.unresolved(child, 'BACKEND_IMPACT_UNRESOLVED', gap=gap)
 
+    def _review_proposed_absences(self, child, assessment, proposals, impact, required, tests):
+        from .mapped_coverage import _review
+
+        verified = {}
+        production, optional = [], []
+        for proposal in proposals:
+            test = tests.get(proposal['unit_id'])
+            (optional if test and test['status'] == 'UNCOVERED' else production).append(proposal)
+
+        for rows, test_only in ((production, False), (optional[:4], True)):
+            if not rows:
+                continue
+            try:
+                requests = target_absence_requests(self.controller, assessment, rows,
+                                                   impact=impact, required=required)
+                reviewed = _review(child, requests, '')
+            except (AssessmentError, json.JSONDecodeError) as exc:
+                if not test_only:
+                    raise
+                for row in rows:
+                    tests[row['unit_id']]['reason'] = str(exc)[:500]
+                continue
+            for request in requests:
+                ident = request['id']
+                review = reviewed[ident]
+                if review['verdict'] == 'COVERED':
+                    verified[ident] = {**request, 'review': review}
+                    if test_only and request['whole_unit']:
+                        tests[ident].update(status='SKIPPED_NO_COUNTERPART', reason=review['reason'][:500])
+                elif test_only:
+                    tests[ident]['reason'] = review['reason'][:500]
+                else:
+                    missing = [t['target_index'] for t in request['other_read_dependencies']]
+                    detail = f' Grounded target_indices without excerpts: {missing}.' if missing else ''
+                    index = next(i for i, row in enumerate(proposals) if row['unit_id'] == ident)
+                    raise BackendEditSelectionError(
+                        f'{ident}: target behavior absence unresolved: {review["reason"]}{detail}',
+                        f'/target_absences/{index}')
+        return verified
+
     def accept(self, child, impact, response, *, impact_only):
         from .exclusion_review import (ExclusionCounterpartChallenge, ExclusionReviewCallTimeout,
                                        ExclusionReviewError, ExclusionReviewUnresolved, review_exclusions)
@@ -1197,23 +1344,15 @@ absence. Keep an edit or report a location gap when the target still needs the p
             primary = getattr(self, 'primary', self.location.get('primary_repository', ''))
             effective_location = _promote_selected_reads(controller, self.location, coalesced, primary)
             assessment, ids = select_edits(effective_location, coalesced)
+            peers = _mixed_scope_peers(getattr(self, 'coverage_feedback', ()))
+            for unit in assessment['units']:
+                if peers.get(unit['id'], set()) - {_anchor_key(t) for t in unit['targets'] if t['action'] == 'edit'}:
+                    raise BackendEditSelectionError('retain previously covered edit regions for ' + unit['id'],
+                                                    '/edits')
+            test_obligations = _test_location_obligations(controller, child, required, ids, {})
             proposals = response.get('target_absences', []) if ids else []
-            requests = target_absence_requests(controller, assessment, proposals,
-                                               impact=impact, required=required)
-            verified_absences = {}
-            if requests:
-                from .mapped_coverage import _review
-                reviewed = _review(child, requests, '')
-                for index, request in enumerate(requests):
-                    ident = request['id']
-                    review = reviewed[ident]
-                    if review['verdict'] != 'COVERED':
-                        missing = [t['target_index'] for t in request['other_read_dependencies']]
-                        detail = f' Grounded target_indices without excerpts: {missing}.' if missing else ''
-                        raise BackendEditSelectionError(
-                            f'{ident}: target behavior absence unresolved: {review["reason"]}{detail}',
-                            f'/target_absences/{index}')
-                    verified_absences[ident] = {**request, 'review': review}
+            verified_absences = self._review_proposed_absences(child, assessment, proposals, impact,
+                                                              required, test_obligations)
             omitted = {ident for ident, receipt in verified_absences.items() if receipt['whole_unit']}
             missing = required - ids - omitted
             if missing:
@@ -1285,7 +1424,11 @@ absence. Keep an edit or report a location gap when the target still needs the p
             child.record['no_target_edit_support'] = list(self.flag_support.values())
         for unit in assessment['units']:
             unit['invariant'] = impact['scope_contract']['donor_security_invariant']
-        blocking_gaps, auxiliary_gaps = _partition_location_gaps(controller, response['location_gaps'], required)
+        if test_obligations:
+            for record in (controller.record, child.record):
+                record['test_obligations'] = deepcopy(test_obligations)
+        blocking_gaps, auxiliary_gaps = _partition_location_gaps(controller, response['location_gaps'],
+                                                               required, test_obligations)
         if auxiliary_gaps:
             controller.record['auxiliary_location_notes'] = auxiliary_gaps
             child.record['auxiliary_location_notes'] = auxiliary_gaps
@@ -1344,6 +1487,8 @@ absence. Keep an edit or report a location gap when the target still needs the p
         child.mechanical_hunk_ids = set(seed['mechanical_hunk_ids'])
         for record in (child.record, controller.record):
             record['required_affected_units'] = list(seed['required_affected_units'])
+            if seed.get('test_obligations'):
+                record['test_obligations'] = deepcopy(seed['test_obligations'])
         child.record.update(assessment=impact, impact_decision='affected', model_execution='succeeded',
                             backend_impact_reused=True)
         child._json('impact.json', impact)
@@ -1367,6 +1512,7 @@ absence. Keep an edit or report a location gap when the target still needs the p
             'flag_support': deepcopy(self.flag_support), 'target_absences': deepcopy(self.target_absences),
             'mechanical_hunk_ids': sorted(child.mechanical_hunk_ids),
             'required_affected_units': list(child.record['required_affected_units']),
+            'test_obligations': deepcopy(child.record.get('test_obligations', {})),
             'previous_round': controller.run_dir.name}
 
     def _impact_receipt(self, child):

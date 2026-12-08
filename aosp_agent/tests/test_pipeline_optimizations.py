@@ -677,7 +677,7 @@ class PipelineOptimizationsTest(unittest.TestCase):
                 'f003-h001: wm.aconfig flag file does not exist',
                 'f001-h001: missing caller edit site in Tracker.java',
             ],
-            required={'f001-h001'},
+            required={'f001-h001'}, test_ids={'f002-h001'},
         )
         self.assertEqual(len(aux), 3)
         self.assertEqual(blocking, ['f001-h001: missing caller edit site in Tracker.java'])

@@ -114,6 +114,111 @@ class LocationHandoffTest(unittest.TestCase):
         self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
         return result, events, scopes
 
+    def test_test_obligations_require_pinned_role_and_keep_unknown_tests_uncovered(self):
+        from aosp_agent.engine import AospBackportAgent
+        from aosp_agent.location_handoff import (BackendEditSelectionError, BackendHandoff,
+                                                _partition_location_gaps, _test_location_obligations)
+
+        production, tests, ambiguous = 'f001-h001', 'f002-h001', 'f003-h001'
+        units = [{'id': ident, 'new_path': path, 'supported': True} for ident, path in (
+            (production, 'Service.java'), (tests, 'tests/ExampleTest.java'),
+            (ambiguous, 'tests/DispatchTest.java'))]
+        controller = SimpleNamespace(units=units, donor={'status': 'VERIFIED', 'source_commit': 'fix'})
+        child = SimpleNamespace(_read_donor_java=lambda rev, path: (
+            'class ExampleTest { @org.junit.Test public void scenario() {} }'
+            if path.endswith('ExampleTest.java') else 'class DispatchTest { public void forward() {} }'))
+        obligations = _test_location_obligations(controller, child, {production}, {production}, {})
+        self.assertEqual(set(obligations), {tests})
+        self.assertEqual(obligations[tests]['status'], 'UNCOVERED')
+        gaps = [tests + ': no grounded test anchor', ambiguous + ': missing implementation']
+        self.assertEqual(_partition_location_gaps(controller, gaps, {production}, obligations),
+                         ([gaps[1]], [gaps[0]]))
+        reviewed = _test_location_obligations(controller, child, {production}, {production},
+                                              {tests: {'whole_unit': True}})
+        self.assertEqual(reviewed[tests]['status'], 'SKIPPED_NO_COUNTERPART')
+
+        handoff = object.__new__(BackendHandoff)
+        handoff.controller = controller
+        reason = 'A production anchor does not establish whether an older test exists.'
+        for ident in (tests, production):
+            with patch('aosp_agent.location_handoff.target_absence_requests',
+                       return_value=[{'id': ident, 'whole_unit': True, 'other_read_dependencies': []}]), \
+                    patch('aosp_agent.mapped_coverage._review',
+                          return_value={ident: {'verdict': 'UNRESOLVED', 'reason': reason}}):
+                proposal = [{'unit_id': ident}]
+                if ident == tests:
+                    self.assertEqual(handoff._review_proposed_absences(
+                        child, {}, proposal, {}, {production}, obligations), {})
+                    self.assertEqual(obligations[tests]['reason'], reason)
+                    self.assertEqual(obligations[tests]['status'], 'UNCOVERED')
+                else:
+                    with self.assertRaises(BackendEditSelectionError):
+                        handoff._review_proposed_absences(child, {}, proposal, {}, {production}, obligations)
+
+        agent = object.__new__(AospBackportAgent)
+        agent.record = {'test_obligations': obligations, 'required_affected_units': [production]}
+        agent.location_handoff = SimpleNamespace(target_absences={})
+        agent.mapping_plan = None
+        agent._current_hunks = [{**row, 'path': row['new_path']} for row in units[:2]]
+        agent.case = SimpleNamespace(files=['Service.java'])
+        agent._donor_targets = lambda path: {path}
+        agent._implemented_hunk_evidence = lambda *args: {'required': True, 'ok': True}
+        ledger = agent._check_hunk_results(f'HUNK-RESULT {production} implemented updated implementation',
+                                          ['Service.java'])
+        self.assertTrue(ledger['ok'], ledger['feedback'])
+        self.assertEqual(ledger['coverage']['production']['accepted'], [production])
+        self.assertEqual(ledger['coverage']['tests'][tests]['status'], 'UNCOVERED')
+
+    def test_mixed_relocation_preserves_only_established_peer_in_the_rechecked_unit(self):
+        from aosp_agent.location_handoff import _retain_confirmed_edits
+
+        unit_id = 'f001-h001'
+        path = 'repo/Service.java'
+        def edit(symbol, line):
+            return {'path': path, 'symbol': symbol, 'line_start': line, 'line_end': line, 'action': 'edit'}
+
+        covered, unresolved, substitute = edit('covered', 4), edit('unresolved', 8), edit('olderPath', 12)
+        evidence = {'origin': 'target', 'path': path, 'line_start': 4, 'line_end': 4, 'excerpt': 'covered();'}
+        prior = {'primary_repository': 'repo', 'repository_requests': [], 'units': [
+            {'id': unit_id, 'targets': [covered, unresolved], 'evidence': [evidence]}]}
+        raw = {**prior, 'units': [{'id': unit_id, 'targets': [substitute], 'evidence': []}]}
+        blocker = {'unit_id': unit_id, 'kind': 'MIXED_UNIT_SCOPE_GAP', 'covered_peer_regions': [covered]}
+        controller = SimpleNamespace(location_seed=prior, location_feedback={'coverage_blockers': [blocker]},
+                                     backend_impact_seed={'targets': {'repo': 'pin'}},
+                                     repos=[SimpleNamespace(key='repo', head='pin')])
+        revised, retained = _retain_confirmed_edits(controller, raw)
+        self.assertEqual(retained, [unit_id])
+        self.assertEqual(revised['units'][0]['targets'], [covered, substitute])
+        self.assertEqual(revised['units'][0]['evidence'], [evidence])
+        self.assertEqual(raw['units'][0]['targets'], [substitute])
+
+    def test_reuses_only_same_pin_exact_donor_site_windows(self):
+        from aosp_agent.location_handoff import _locally_reground_donor_sites
+
+        ident, path = 'f001-h001', 'repo/Service.java'
+        original = 'one\ntwo\nthree\nfour\nfive\n'
+        target = {'path': path, 'symbol': 'call', 'line_start': 2, 'line_end': 4, 'action': 'edit'}
+        peer = {**target, 'symbol': 'peer', 'line_start': 5, 'line_end': 5}
+        seed = {'units': [{'id': ident, 'targets': [target, peer], 'evidence': []}]}
+        repo = SimpleNamespace(key='repo', head='pin', read=lambda path: original)
+        controller = SimpleNamespace(repos=[repo], _owner=lambda _: (repo, 'Service.java'),
+            backend_impact_seed={'targets': {'repo': 'pin'}, 'assessment': {'status': 'AFFECTED'}}, record={})
+        gap = {'kind': 'PINNED_DONOR_SITE_SCOPE_GAP', 'unit_id': ident, 'path': path, 'symbol': 'call',
+               'line_start': 1, 'line_end': 4, 'previous_range': [2, 4], 'excerpt': 'one\ntwo\nthree\nfour'}
+        with patch('aosp_agent.location_handoff.ground_locations', side_effect=lambda _, raw: raw) as ground:
+            result = _locally_reground_donor_sites(controller, seed, {'coverage_blockers': [gap]})
+            self.assertEqual(result['units'][0]['targets'], [{**target, 'line_start': 1}, peer])
+            self.assertEqual(seed['units'][0]['targets'], [target, peer])
+            self.assertEqual(controller.record['locally_regrounded_units'], [ident])
+            self.assertIsNone(_locally_reground_donor_sites(
+                controller, seed, {'coverage_blockers': [{**gap, 'excerpt': 'does not match'}]}))
+            repo.head = 'different-pin'
+            self.assertIsNone(_locally_reground_donor_sites(controller, seed, {'coverage_blockers': [gap]}))
+            self.assertEqual(ground.call_count, 1)
+            repo.head = 'pin'
+            ground.side_effect = subprocess.CalledProcessError(128, ['git', 'cat-file'])
+            self.assertIsNone(_locally_reground_donor_sites(controller, seed, {'coverage_blockers': [gap]}))
+
     def test_four_field_batch_hands_off_and_exports_after_backend_impact(self):
         with GitFixture() as fx:
             response = impact_reply(fx, 'AFFECTED', [{'unit_id': 'f001-h001', 'target_indices': [1]}])
