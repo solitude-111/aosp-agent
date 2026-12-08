@@ -2760,7 +2760,8 @@ class AospBackportAgent(CausalityChecks):
     def _artifact_baseline_text(self, path):
         """Exact bounded pinned reads for optional artifact-role evidence.
 
-        Missing tree entries are absence; a failed read is never cached as one.
+        Record oversized blobs as unavailable evidence without reading their contents.
+        A failed Git read is never cached as an absent tree entry.
         The per-controller cache is immutable target metadata, not candidate data.
         """
         validate_relative_path(path)
@@ -2774,12 +2775,24 @@ class AospBackportAgent(CausalityChecks):
                     if not listing.startswith(('100644 blob ', '100755 blob ')):
                         raise ValueError('artifact metadata is not a regular blob: ' + path)
                     ref = f'{self.case.target_commit}:{path}'
-                    if int(self._git('cat-file', '-s', ref).stdout) > 4 * 1024 * 1024:
-                        raise ValueError('artifact metadata exceeds 4 MiB: ' + path)
-                    cache[path] = self._git('show', '--no-ext-diff', '--no-textconv', ref).stdout
+                    size = int(self._git('cat-file', '-s', ref).stdout)
+                    if size > 4 * 1024 * 1024:
+                        self.record.setdefault('artifact_baseline_limits', {})[path] = {
+                            'status': 'EVIDENCE_TOO_LARGE', 'revision': self.case.target_commit,
+                            'bytes': size, 'limit_bytes': 4 * 1024 * 1024,
+                        }
+                        cache[path] = None
+                    else:
+                        cache[path] = self._git('show', '--no-ext-diff', '--no-textconv', ref).stdout
             except subprocess.SubprocessError as exc:
                 raise RuntimeError('artifact metadata read failed: ' + path) from exc
         return cache[path]
+
+    def _artifact_build_metadata(self, path):
+        text = self._artifact_baseline_text(path)
+        if path in self.record.get('artifact_baseline_limits', {}):
+            raise ValueError('build metadata is outside the bounded evidence window: ' + path)
+        return text
 
     def _new_file_integration_audit(self, audit: dict[str, Any],
                                     candidate_patch: str) -> dict[str, Any]:
@@ -2840,7 +2853,7 @@ class AospBackportAgent(CausalityChecks):
             if text is None:
                 role = {'role': 'unknown', 'production_repair_credit': False}
             else:
-                role = classify(path, text, baseline_read=self._artifact_baseline_text,
+                role = classify(path, text, baseline_read=self._artifact_build_metadata,
                                 changed_sources=changed_sources, executable=bool(candidate.stat().st_mode & 0o111))
             entry['classification'] = role
             if role['role'] == 'unknown':
@@ -2884,7 +2897,7 @@ class AospBackportAgent(CausalityChecks):
                                 'evidence': {'basis': 'baseline_test_definition'}}
                         else:
                             caller_roles[target_path] = classify(target_path, baseline_text,
-                                baseline_read=self._artifact_baseline_text, changed_sources={})
+                                baseline_read=self._artifact_build_metadata, changed_sources={})
                     if caller_roles[target_path]['role'] == 'supplementary_test':
                         result.setdefault('excluded_test_callers', {})[target_path] = caller_roles[target_path]
                         continue

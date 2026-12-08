@@ -104,13 +104,15 @@ def _paths_covered(paths):
                         or p['id'] != 'normal' and p['verdict'] == 'not_applicable') for p in paths))
 
 
-def reviewer_schema(regions_schema):
+def reviewer_schema(regions_schema, *, contract_only=False):
     """Use one read-only turn for coverage and compatibility review."""
     from copy import deepcopy
     from .diff_prompts import LINE, STRING, array, enum, obj
     from .prompts import POST_FIX_SCHEMA
 
     schema = deepcopy(regions_schema)
+    if contract_only:
+        schema['properties']['regions']['maxItems'] = 0
     path = obj({'id': enum(*REQUIRED_PATHS), 'verdict': enum('covered', 'unresolved', 'not_applicable', 'remap'),
                 'reason': STRING,
                 'evidence': array(obj({'window_id': STRING, 'line_start': LINE, 'line_end': LINE}))})

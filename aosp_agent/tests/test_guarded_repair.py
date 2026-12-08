@@ -5,9 +5,10 @@ from types import SimpleNamespace
 import unittest
 
 from aosp_agent.discovery import diff_units
-from aosp_agent.engine import AospBackportAgent
-from aosp_agent.guarded_repair import guard_obligations, review_covers_contract, review_source
+from aosp_agent.engine import AospBackportAgent, AssessmentError
+from aosp_agent.guarded_repair import guard_obligations, review_covers_contract, review_source, reviewer_schema
 from aosp_agent.mapping_plan import MappingPlan
+from aosp_agent.mapped_coverage import REVIEW_SCHEMA, _review_response
 from test_diff_workflow import QueueRuntime, diff
 
 
@@ -56,7 +57,8 @@ class GuardedRepairTest(unittest.TestCase):
         self.assertEqual([o['behavior']['excerpt'] for o in obligations], ['reconcile();', 'retainUntilSafe();'])
         self.assertEqual(guard_obligations(UPSTREAM, PARENT, PARENT), [])
 
-    def check(self, after, *, verdict, reason, cancellation='covered', evidence=None, corrupt=False):
+    def check(self, after, *, verdict, reason, cancellation='covered', evidence=None, corrupt=False,
+              wrong_regions=False):
         obligations = guard_obligations(UPSTREAM, PARENT, FIX)
         main = {'path': 'repo/' + PATH, 'symbol': 'update', 'line_start': 2, 'line_end': 4,
                 'action': 'edit', 'relationship': 'same_function'}
@@ -94,7 +96,12 @@ class GuardedRepairTest(unittest.TestCase):
             root = Path(tmp)
             (root / PATH).write_text(after)
             candidate = diff(PATH, BASELINE, after)
-            runtime = QueueRuntime([(result, None)])
+            replies = [(result, None)]
+            if wrong_regions:
+                wrong_row = {'id': obligations[0]['id'], 'verdict': 'COVERED',
+                             'reason': 'Misplaced guarded obligation.', 'candidate_lines': []}
+                replies.insert(0, ({**result, 'regions': [wrong_row]}, None))
+            runtime = QueueRuntime(replies)
             agent = object.__new__(AospBackportAgent)
             agent.record = {"impact_decision": "AFFECTED"}
             agent.case = SimpleNamespace(files=(PATH,))
@@ -114,8 +121,11 @@ class GuardedRepairTest(unittest.TestCase):
             agent._json = lambda name, value: None
             ledger = agent._check_hunk_results('HUNK-RESULT f001-h001 implemented relaxed guard',
                                                [PATH], candidate, review_mapped=True)
-            self.assertEqual(len(runtime.calls), 1)
-            self.assertTrue(runtime.calls[0]['read_only'])
+            self.assertEqual(len(runtime.calls), 2 if wrong_regions else 1)
+            self.assertTrue(all(call['read_only'] for call in runtime.calls))
+            if wrong_regions:
+                self.assertIn('regions must be exactly []', runtime.calls[0]['prompt'])
+                self.assertIn('requires regions: []; use obligations', runtime.calls[1]['prompt'])
             self.assertTrue(ledger['claims'][0]['target_evidence']['ok'])
             self.assertEqual(agent.record['impact_decision'], 'AFFECTED')
             receipt = agent.record['repair_obligation_review']
@@ -141,6 +151,34 @@ class GuardedRepairTest(unittest.TestCase):
         ledger, _ = self.check(COMPLETE, verdict='covered', reason='Retained until safe.', corrupt=True)
         self.assertFalse(ledger['ok'])
         self.assertIn('outside the supplied evidence window', ledger['feedback'])
+
+    def test_contract_only_repairs_guarded_id_in_regions_once(self):
+        ledger, receipt = self.check(COMPLETE, verdict='covered', reason='Retained until safe.',
+                                     wrong_regions=True)
+        self.assertTrue(ledger['ok'], ledger['feedback'])
+        self.assertEqual(receipt['status'], 'COVERED')
+
+    def test_mixed_review_checks_region_and_obligation_ids_independently(self):
+        region = 'f001-h001:region'
+        obligation = 'f001-h001:guard:1'
+        raw = {'regions': [{'id': region, 'verdict': 'UNRESOLVED',
+                            'reason': 'Pending evidence.', 'candidate_lines': []}],
+               'obligations': [{'id': obligation, 'paths': []}],
+               'impact': {'overall_risk': 'medium', 'reasoning': 'Pending evidence.',
+                          **{key: [] for key in ('affected_callers', 'behavior_changes', 'compatibility_risks',
+                                                 'performance_notes', 'test_recommendations')}}}
+        schema = reviewer_schema(REVIEW_SCHEMA)
+        def response():
+            return _review_response({'status': 'completed', 'output': raw}, schema, [region], [obligation])
+
+        self.assertEqual(response(), raw)
+        raw['obligations'][0]['id'] = region
+        with self.assertRaisesRegex(AssessmentError, 'obligations must contain'):
+            response()
+        raw['obligations'][0]['id'] = obligation
+        raw['regions'][0]['id'] = obligation
+        with self.assertRaisesRegex(AssessmentError, 'regions must contain'):
+            response()
 
     def test_remap_requires_grounded_baseline_dependency(self):
         evidence = [{'window_id': 'B1', 'line_start': 5, 'line_end': 5}]

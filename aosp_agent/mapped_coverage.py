@@ -924,14 +924,20 @@ def _review_payload(requests):
     return encoded
 
 
-def _review_response(result, schema, request_ids):
+def _review_response(result, schema, request_ids, obligation_ids=()):
     if result.get('status') != 'completed':
         raise RuntimeError('mapped coverage review turn did not complete')
     raw = result.get('output') or json.loads(result.get('final_response', '{}'))
+    if obligation_ids and not request_ids and isinstance(raw, dict) and raw.get('regions'):
+        raise AssessmentError('contract-only review requires regions: []; use obligations for guarded IDs')
     _shape(raw, schema)
     rows = raw['regions']
     if len(rows) != len(request_ids) or {row['id'] for row in rows} != set(request_ids):
-        raise AssessmentError('mapped coverage review must cover every requested region exactly once')
+        raise AssessmentError('regions must contain each requested region ID exactly once')
+    if obligation_ids:
+        obligations = raw['obligations']
+        if len(obligations) != len(obligation_ids) or {row['id'] for row in obligations} != set(obligation_ids):
+            raise AssessmentError('obligations must contain each requested guarded obligation ID exactly once')
     return raw
 
 
@@ -1134,9 +1140,17 @@ def _repair_review_citations(runtime, rows, requests):
 def _review(agent, requests, candidate_patch, contract=()):
     payload = _review_payload(requests)
     schema, extra = REVIEW_SCHEMA, ''
+    fields = ''
+    obligation_ids = [row['id'] for row in contract]
     if contract:
         from .guarded_repair import REVIEW_GUIDANCE, review_source, reviewer_schema
-        schema = reviewer_schema(REVIEW_SCHEMA)
+        schema = reviewer_schema(REVIEW_SCHEMA, contract_only=not requests)
+        regions = json.dumps([row['id'] for row in requests])
+        fields = (f'Return only these IDs in regions: {regions}. '
+                  f'Return only these IDs in obligations: {json.dumps(obligation_ids)}. '
+                  'Use each ID exactly once in its own field. Keep impact separate.')
+        if not requests:
+            fields += ' This is a contract-only review; regions must be exactly [].'
         source = review_source(agent, contract, candidate_patch)
         pin = agent.mapping_plan.data()['targets'][agent.mapping_repository]
         extra = (REVIEW_GUIDANCE + f'\nPinned target selector target:{agent.mapping_repository}, ref {pin}.'
@@ -1152,7 +1166,7 @@ def _review(agent, requests, candidate_patch, contract=()):
         if receipt:
             agent.record['repair_obligation_review'] = receipt
         return review
-    from .sdk_runtime import CodexRuntime
+    from .sdk_runtime import CodexRuntime, CodexRuntimeError, charge_report_correction
     factory = agent.runtime_factory or CodexRuntime
     scope = agent.model_scope(read_only=True)
     by_id = {request['id']: request for request in requests}
@@ -1167,11 +1181,30 @@ def _review(agent, requests, candidate_patch, contract=()):
                      model_provider=agent.model_provider, turn_timeout=agent.turn_timeout,
                      env=OFFLINE_GIT_ENV, read_scope=scope) as runtime:
             runtime.start(agent.worktree, 'Independently review candidate coverage. Strictly read only.')
-            prompt = _review_instructions(requests) + '\nController evidence:\n' + payload
+            instructions = (_review_instructions(requests) if requests else
+                            'Review the guarded obligations with the supplied pinned evidence. Work read-only.')
+            prompt = instructions + '\nController evidence:\n' + payload
             if contract:
-                prompt += '\n' + extra
-            result = runtime.run(prompt, read_only=True, output_schema=schema)
-            raw = _review_response(result, schema, by_id)
+                prompt += '\n' + fields + '\n' + extra
+            try:
+                result = runtime.run(prompt, read_only=True, output_schema=schema)
+            except CodexRuntimeError as exc:
+                if not contract or exc.kind != 'INVALID_OUTPUT':
+                    raise
+                raise AssessmentError('guarded review response did not satisfy the requested schema') from exc
+            try:
+                raw = _review_response(result, schema, by_id, obligation_ids)
+            except (AssessmentError, json.JSONDecodeError) as exc:
+                if not contract or result.get('corrected_after'):
+                    raise
+                charge_report_correction(phase='report_format', repository=agent.mapping_repository)
+                correction = ('Correct the response fields once. ' + str(exc)[:400] + '\n' + fields
+                              + '\nUse the same pinned evidence and return only a JSON object matching this schema:\n'
+                              + json.dumps(schema, separators=(',', ':')))
+                # This field-level correction is one turn. Validate it here
+                # without invoking the SDK's automatic schema re-ask again.
+                result = runtime.run(correction, read_only=True, output_schema=None)
+                raw = _review_response(result, schema, by_id, obligation_ids)
             rows = _repair_review_citations(runtime, raw['regions'], by_id)
     finally:
         audit = agent.audit_diff()

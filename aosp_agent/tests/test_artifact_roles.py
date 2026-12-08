@@ -203,6 +203,19 @@ class ArtifactRolesTest(unittest.TestCase):
                 self.assertEqual(audit['excluded_test_callers']['checks/Runner.java']['role'], 'supplementary_test')
                 self.assertEqual(audit['rejected'][0]['basis'], 'unintegrated_new_source')
 
+    def test_oversized_pinned_blob_is_a_bounded_evidence_gap(self):
+        with GitFixture() as fx:
+            agent = self.agent(fx)
+            size = 4 * 1024 * 1024 + 1
+            replies = [subprocess.CompletedProcess([], 0, '100644 blob example', ''),
+                       subprocess.CompletedProcess([], 0, str(size), '')]
+            with patch.object(agent, '_git', side_effect=replies) as git:
+                self.assertIsNone(agent._artifact_baseline_text('Android.bp'))
+                with self.assertRaisesRegex(ValueError, 'outside the bounded evidence window'):
+                    agent._artifact_build_metadata('Android.bp')
+            self.assertEqual(git.call_count, 2)
+            self.assertEqual(agent.record['artifact_baseline_limits']['Android.bp']['bytes'], size)
+
     def test_failed_baseline_read_is_not_cached_as_absence(self):
         with GitFixture() as fx:
             agent = self.agent(fx)
