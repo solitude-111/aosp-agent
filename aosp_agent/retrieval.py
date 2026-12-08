@@ -60,6 +60,10 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+class InvestigationTimeExceeded(BudgetExceeded):
+    kind = 'INVESTIGATION_TIME_EXHAUSTED'
+
+
 class ExclusionReviewBudgetExceeded(BudgetExceeded):
     kind = 'EXCLUSION_REVIEW_TIME_EXHAUSTED'
 
@@ -116,7 +120,7 @@ class ReadBudget:
         if left <= 0:
             if self.exclusion_review:
                 raise ExclusionReviewBudgetExceeded('independent exclusion review time budget exhausted')
-            raise BudgetExceeded('total investigation time budget exhausted')
+            raise InvestigationTimeExceeded('total investigation time budget exhausted')
         return left
 
     def command_timeout(self, timeout):

@@ -55,6 +55,60 @@ class ProjectFirstTest(unittest.TestCase):
             self.assertNotIn('completion_blocked_by', result)
             self.assertEqual(result['effective_stage_limits']['candidate_attempts'], 8)
 
+    def test_zero_write_budget_stops_migration_replan_but_not_read_only_recheck(self):
+        from aosp_agent.diff_engine import DiffBackportAgent
+
+        for consumes, reason, rounds in (
+                (2, 'MIGRATION_SCOPE_UNRESOLVED', 1),
+                (1, 'MIGRATION_SCOPE_UNRESOLVED', 2),
+                (2, 'IMPACT_RECHECK_REQUIRED', 2)):
+            with self.subTest(consumes=consumes, reason=reason), GitFixture() as fx:
+                agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=self.catalog(fx),
+                    repository_keys=['repo'], candidate_attempts=2, max_rounds=2)
+
+                def run_round(controller, **kwargs):
+                    if controller.run_dir.name == 'r01':
+                        for _ in range(consumes):
+                            agent.execution.charge('candidate_turns', phase='MIGRATION')
+                        controller.record.update(status='MIGRATION_INCOMPLETE', impact_decision='AFFECTED',
+                            impact_analysis={'status': 'CONFIRMED', 'decision': 'AFFECTED'},
+                            replan_required=reason)
+                    else:
+                        controller.record.update(status='PATCH_UNVERIFIED', impact_decision='AFFECTED')
+                    return controller.record
+
+                with patch.object(DiffBackportAgent, 'run', new=run_round):
+                    result = agent.run()
+                self.assertEqual(result['impact_decision'], 'AFFECTED')
+                self.assertEqual(len(result['rounds']), rounds)
+                self.assertEqual(result['execution_budget']['consumed']['investigation_rounds'], rounds)
+                if rounds == 1:
+                    self.assertEqual(result['budget_interruption']['candidate_turns'],
+                                     {'used': 2, 'limit': 2, 'remaining': 0})
+                    self.assertFalse((agent.run_dir / 'routing-plan-2.json').exists())
+
+    def test_investigation_clock_preserves_confirmed_facts_and_open_scope_gaps(self):
+        from aosp_agent.diff_engine import DiffBackportAgent
+        from aosp_agent.retrieval import InvestigationTimeExceeded
+
+        with GitFixture() as fx:
+            agent = ProjectFirstAgent(self.source(), fx.source_root, fx.run_root, catalog=self.catalog(fx),
+                                     repository_keys=['repo'])
+            gap = {'unit_id': 'f001-h001', 'error': 'Pinned consumer still needs examination.'}
+
+            def run_round(controller, **kwargs):
+                controller.record.update(stage='LOCATION', impact_analysis={
+                    'status': 'CONFIRMED', 'decision': 'AFFECTED', 'targets': {'repo': fx.target}},
+                    location_gaps=[gap])
+                raise InvestigationTimeExceeded('clock elapsed')
+
+            with patch.object(DiffBackportAgent, 'run', new=run_round):
+                result = agent.run()
+            self.assertEqual(result['impact_decision'], 'AFFECTED')
+            self.assertEqual(result['impact_analysis']['targets'], {'repo': fx.target})
+            self.assertEqual(result['location_gaps'], [gap])
+            self.assertEqual(result['budget_interruption']['reason'], 'INVESTIGATION_TIME_EXHAUSTED')
+
     def test_a_resumed_case_keeps_its_previously_resolved_candidate_budget(self):
         import hashlib
         with GitFixture() as fx:

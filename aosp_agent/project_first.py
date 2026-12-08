@@ -17,7 +17,8 @@ from .donor import verify_donor, verify_source_sequence
 from .git_policy import OFFLINE_GIT_ENV
 from .mapping_plan import _shape
 from .project_catalog import Project, ProjectCatalog, catalog_at_revision, catalog_from_checkout
-from .retrieval import ACTIVE_BUDGET, ACTIVE_MODEL_BUDGET, BudgetExceeded, ObjectCache, ReadBudget
+from .retrieval import (ACTIVE_BUDGET, ACTIVE_MODEL_BUDGET, BudgetExceeded,
+                        InvestigationTimeExceeded, ObjectCache, ReadBudget)
 from .lifecycle import run_lease, source_lease, LeaseBusy, RecoveryBlocked
 from .execution_budget import DEFAULT_LIMITS, ExecutionBudget, ACTIVE_EXECUTION, MODEL_CONTEXT
 
@@ -612,6 +613,28 @@ class ProjectFirstAgent:
                             <= MAX_REUSABLE_ASSESSMENT_BYTES):
                         assessment_seed = controller.replan_assessment
                         seed_pending_proof = result.get('completion_blocked_by') == 'CAUSAL_EVIDENCE_UNRESOLVED'
+                    write_replan = (migration_restart is not None or (
+                        (result.get('impact_decision') == 'AFFECTED'
+                         or self.record['impact_analysis'].get('decision') == 'AFFECTED')
+                        and not result.get('backend_conflicts') and not result.get('impact_challenge')
+                        and result.get('replan_required') != 'IMPACT_RECHECK_REQUIRED'
+                        and not (result.get('completion_blocked_by') or '').startswith(
+                            ('BACKEND_EXCLUSION_', 'EXCLUSION_REVIEW_'))
+                        and (result['status'] in ('MIGRATION_INCOMPLETE', 'VALIDATION_FAILED')
+                             or result.get('replan_required') in (
+                                 'MIGRATION_SCOPE_UNRESOLVED', 'LOCATION_SCOPE_UNRESOLVED',
+                                 'BACKEND_SCOPE_CORRECTION_REQUIRED'))))
+                    if number < self.max_rounds and not impact_only and not requests and write_replan:
+                        budget = self.execution.snapshot()
+                        limit = budget['limits']['candidate_turns']
+                        used = budget['consumed'].get('candidate_turns', 0)
+                        if used >= limit:
+                            result = {**result, 'budget_interruption': {
+                                'stage': 'REPLANNING', 'reason': 'CANDIDATE_TURNS_EXHAUSTED',
+                                'candidate_turns': {'used': used, 'limit': limit, 'remaining': 0}}}
+                            if result.get('impact_decision') == 'AFFECTED':
+                                self.record['impact_decision'] = 'AFFECTED'
+                            return self._finish(result)
                     if migration_restart:
                         location_feedback = None
                         location_seed = migration_restart['location']
@@ -653,9 +676,15 @@ class ProjectFirstAgent:
             self.record.update(status='INCONCLUSIVE', impact_decision='UNKNOWN', completion_blocked_by='ROUTING_UNRESOLVED',
                                error={'type': type(exc).__name__, 'message': str(exc)})
         except BudgetExceeded as exc:
+            reason = getattr(exc, 'kind', None) or str(exc)
             self.record.update(status='INCONCLUSIVE', completion_blocked_by='BUDGET_EXHAUSTED',
-                               budget_interruption={'stage': self.record['stage'], 'reason': str(exc)},
+                               budget_interruption={'stage': self.record['stage'], 'reason': reason},
                                error={'type': type(exc).__name__, 'message': str(exc)})
+            if isinstance(exc, InvestigationTimeExceeded) and controller is not None:
+                for key in ('causal_evidence', 'scope_evidence', 'location_gaps', 'coverage_blockers',
+                            'migration_scope_error', 'migration_scope_diagnostic', 'repair_obligation_review'):
+                    if key in controller.record:
+                        self.record[key] = controller.record[key]
         except KeyboardInterrupt as exc:
             self.record.update(status='CANCELLED', impact_decision='UNKNOWN',
                                completion_blocked_by='CANCELLED_BY_USER', error={'type': type(exc).__name__, 'message': str(exc)})
@@ -697,7 +726,7 @@ class ProjectFirstAgent:
                     'retrieval_summary', 'discovery_status', 'scope_evidence', 'coverage_blockers', 'repair_obligation_review',
                     'budget_interruption', 'exclusion_reviews', 'migration_scope_error', 'migration_scope_diagnostic',
                     'backend_scope_retry', 'location_gaps', 'scope_requests',
-                    'post_fix_review', 'post_fix_impact', 'candidate_bundle_sha256',
+                    'post_fix_review', 'post_fix_impact', 'candidate_bundle_sha256', 'test_obligations',
                     'build_environment', 'runtime_build_discovery', 'dependency_evidence_revalidation', 'pause_batch'):
             if key in result:
                 self.record[key] = result[key]
