@@ -110,6 +110,8 @@ class CandidateDeliveryTest(unittest.TestCase):
                            final_round_record=round_record, candidate_bundle_sha256='exact-bundle')
         for receipt, risk, check, level, tag in (
                 (completed, 'low', 'PASS', 'HIGH', None),
+                (completed, 'medium', 'NEEDS_REVIEW', 'MEDIUM', 'POST_FIX_MEDIUM_RISK'),
+                (dict(completed, patches={'alpha': 'old'}), 'medium', 'STALE', 'TENTATIVE', 'POST_FIX_STALE'),
                 (completed, 'high', 'NEEDS_REVIEW', 'TENTATIVE', 'POST_FIX_NEEDS_REVIEW'),
                 (dict(completed, bundle_sha256='older-bundle'), 'low', 'STALE', 'TENTATIVE', 'POST_FIX_STALE'),
                 ({'status': 'NOT_REQUESTED'}, 'low', 'NOT_REQUESTED', 'MEDIUM', 'POST_FIX_UNREVIEWED'),
@@ -124,6 +126,12 @@ class CandidateDeliveryTest(unittest.TestCase):
                     self.assertTrue(confidence['advisory_notice'])
                 else:
                     self.assertIsNone(confidence['advisory_notice'])
+        self.record.update(post_fix_review=completed, post_fix_impact={'alpha': review('medium')},
+                           verification={'alpha': {**verified, 'sufficient_for_validated': False}})
+        confidence = self.select()['confidence']
+        self.assertEqual(confidence['level'], 'TENTATIVE')
+        self.assertIn('POST_FIX_MEDIUM_RISK', confidence['tags'])
+        self.assertIn('须人工复核', confidence['advisory_notice'])
 
     def test_explicit_negative_evidence_is_distinct_from_missing_proof(self):
         bad, _, _, _ = self.archive('bad guard', coverage='FAIL', replay='pass',

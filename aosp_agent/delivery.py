@@ -142,6 +142,7 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         replay, coverage, build = (checks[key] for key in ('replay', 'coverage', 'build'))
         review = checks['post_fix_review']
         review_alert = review in ('NEEDS_REVIEW', 'STALE')
+        medium_risk = review == 'NEEDS_REVIEW' and checks.get('post_fix_risk') == 'medium'
         review_text = {'NEEDS_REVIEW': '补丁复核提示存在风险', 'STALE': '补丁复核回执已失效',
                        'INCOMPLETE': '补丁复核未完成', 'NOT_REQUESTED': '未运行补丁复核',
                        'PASS': '补丁复核通过'}[review]
@@ -155,7 +156,11 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             tags.append('COVERAGE_CONFLICT')
         failures = bool(tags)
         if review_alert:
-            tags.append('POST_FIX_' + review)
+            if medium_risk:
+                review_text = '补丁复核发现中等风险'
+                tags.append('POST_FIX_MEDIUM_RISK')
+            else:
+                tags.append('POST_FIX_' + review)
             notice = review_text + '，须人工复核'
         elif review != 'PASS':
             tags.append('POST_FIX_UNREVIEWED')
@@ -183,6 +188,9 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
                        '候选构建验证失败' if build == 'FAIL' else f'覆盖证据冲突（{coverage_conflict}）')
             review_note = f'，{review_text}' if review_alert else ''
             summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}{review_note}，仅供人工评审。'
+        elif (medium_risk and not partial_scope and replay == coverage == build == checks['semantic'] == 'PASS'):
+            level = 'MEDIUM'
+            summary = f'中置信，回放、语义覆盖与构建校验通过。{review_text}，须人工复核。'
         elif (not partial_scope and not review_alert and replay == coverage == 'PASS'
               and checks['semantic'] == 'PASS' and build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN')):
             level = 'HIGH' if build == review == 'PASS' else 'MEDIUM'
@@ -195,6 +203,9 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             detail = f'（{reason}）' if reason and coverage != 'PASS' else ''
             coverage_text = '语义覆盖校验已通过' if coverage == 'PASS' else '语义覆盖尚待补证'
             summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，{review_text}，仅供人工复核。'
+        if uncovered_tests := checks.get('uncovered_test_obligations'):
+            tags.append('TEST_OBLIGATIONS_UNCOVERED')
+            summary += f'另有 {uncovered_tests} 项测试义务待补证。'
     return {'level': level, 'tags': tags, 'summary': summary,
             'fallback_used': selection == 'fallback', 'selection': selection,
             'partial_scope': partial_scope, 'source_candidate_id': candidate_id,

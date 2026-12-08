@@ -116,10 +116,18 @@ def _checks(members, receipt, partial):
             build = 'NOT_RUN'
         else:
             build = 'INCOMPLETE'
-    review = _review(receipt)['status'] if receipt.get('post_fix_review') else 'NOT_REQUESTED'
-    if review == 'PASSED':
-        review = 'PASS'
-    checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review)
+    review = _review(receipt) if receipt.get('post_fix_review') else {'status': 'NOT_REQUESTED'}
+    review_status = 'PASS' if review['status'] == 'PASSED' else review['status']
+    checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review_status)
+    test_gaps = sum(
+        row['status'] == 'UNCOVERED'
+        for member in members
+        for row in (member.get('coverage', {}).get('claims', {}).get('coverage', {}).get('tests') or {}).values()
+    )
+    if test_gaps:
+        checks['uncovered_test_obligations'] = test_gaps
+    if review_status == 'NEEDS_REVIEW' and set(review['risks'].values()) in ({'medium'}, {'low', 'medium'}):
+        checks['post_fix_risk'] = 'medium'
     return checks, fraction, reason, conflict, counterexample
 
 
