@@ -548,7 +548,21 @@ class TargetAdvertisementTest(TestCase):
             with self.assertRaises(PreparationError) as caught: manager._advertise(self.origin, 'release', {})
             self.assertEqual(caught.exception.kind, 'PREPARATION_TIMEOUT')
             self.assertLess(manager.seconds_used, 5)
-            self.assertEqual(manager.ref_queries, 2)
+            self.assertEqual(manager.ref_queries, 3)  # Output limit, then two timed-out reads.
+
+    def test_ref_timeout_retry_is_configured_and_charges_each_attempt(self):
+        with GitFixture() as f:
+            raw, _ = setup(f)
+            raw['preparation'].update(allow_fetch=True, fetch_timeout=45, ref_query_timeout=120)
+            manager = PreparationManager(raw, overlays=MemoryMounts())
+            advertisement = subprocess.CompletedProcess([], 0, f'{f.target}\trefs/tags/release\n', '')
+            timeout = PreparationError('PREPARATION_TIMEOUT', 'fixture timeout')
+            with mock.patch.object(manager, '_git', side_effect=[timeout, advertisement]) as query:
+                pin, receipt = manager._advertise(self.origin, 'release', {})
+            self.assertEqual(pin, f.target)
+            self.assertEqual([call.kwargs['timeout'] for call in query.call_args_list], [45, 45])
+            self.assertEqual(manager.remote_ref_queries, 2)
+            self.assertEqual(manager.ref_advertisements[receipt]['attempts'], 2)
 
     def test_noncommit_advertised_object_is_rejected_before_checkout(self):
         with GitFixture() as f:

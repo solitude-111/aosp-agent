@@ -16,7 +16,7 @@ import signal
 import subprocess
 
 from .case import validate_relative_path
-from .discovery import local_git
+from .discovery import guard_git, local_git, source_guard_timeout
 from .git_policy import offline_git_env
 from .patches import split_hunks
 from .validation_process import stop_group
@@ -27,10 +27,10 @@ class BuildInterrupted(Exception):
 
 
 def state(repo):
-    return {'head': local_git(repo, 'rev-parse', 'HEAD').stdout.strip(),
-            'status': local_git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
-            'index': hashlib.sha256(local_git(repo, 'ls-files', '-s', '-z').stdout.encode()).hexdigest(),
-            'diff': hashlib.sha256(local_git(repo, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD').stdout.encode()).hexdigest()}
+    return {'head': guard_git(repo, 'rev-parse', 'HEAD').stdout.strip(),
+            'status': guard_git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
+            'index': hashlib.sha256(guard_git(repo, 'ls-files', '-s', '-z').stdout.encode()).hexdigest(),
+            'diff': hashlib.sha256(guard_git(repo, 'diff', '--binary', '--no-ext-diff', '--no-textconv', 'HEAD').stdout.encode()).hexdigest()}
 
 
 def fingerprint(path):
@@ -290,7 +290,9 @@ def main():
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ['--'] else args.command
     try:
-        return transaction(args.source_root, args.lock, command)
+        timeout = os.environ.get('AOSP_AGENT_SOURCE_GUARD_TIMEOUT')
+        with source_guard_timeout(int(timeout) if timeout is not None else None):
+            return transaction(args.source_root, args.lock, command)
     except Exception as exc:
         print('BUILD_CONTRACT_FAILED: ' + str(exc), flush=True)
         return 120

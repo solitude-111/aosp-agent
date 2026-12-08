@@ -87,7 +87,9 @@ class RuntimeBatch:
         _write(self.run_dir / 'batch-status.json', self.record, control=True)
 
     def run(self, *, _source_lease=None, **run_options):
-        with run_lease(self.run_dir):
+        from .discovery import source_guard_timeout
+        preparation = self.preparer.config.get('preparation', {}) if self.preparer else {}
+        with run_lease(self.run_dir), source_guard_timeout(preparation.get('source_guard_timeout')):
             self.record['run_options'] = run_options; self._save()
             try:
                 with source_lease(self.target_root, _source_lease) as lease:

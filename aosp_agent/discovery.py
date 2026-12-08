@@ -14,6 +14,8 @@ import re
 import subprocess
 import time
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,7 +29,23 @@ TOKEN = re.compile(r'[A-Za-z_$][\w$]*')
 SOURCE_SUFFIXES = {'.java', '.kt', '.c', '.cc', '.cpp', '.h', '.hpp', '.rs', '.py', '.aidl', '.xml', '.bp', '.mk'}
 
 
-def local_git(repo: Path, *args: str, check: bool = True, timeout: int = 45):
+DEFAULT_GIT_TIMEOUT = 45
+_DEFAULT_GUARD_TIMEOUT = object()
+SOURCE_GUARD_TIMEOUT = ContextVar('aosp_source_guard_timeout', default=None)
+
+
+@contextmanager
+def source_guard_timeout(seconds):
+    if seconds is not None and (type(seconds) is not int or seconds <= 0):
+        raise ValueError('source guard timeout must be a positive integer')
+    token = SOURCE_GUARD_TIMEOUT.set(seconds)
+    try:
+        yield
+    finally:
+        SOURCE_GUARD_TIMEOUT.reset(token)
+
+
+def local_git(repo: Path, *args: str, check: bool = True, timeout: int = DEFAULT_GIT_TIMEOUT):
     from .retrieval import ACTIVE_BUDGET, DISCOVERY_RESERVE, capture_git, record_read_activity
     budget = ACTIVE_BUDGET.get()
     if budget is not None:
@@ -63,15 +81,17 @@ READ_BUDGETS = {
 }
 
 
-def read_git(repo, *args, stage, check=True, timeout=None, progress=None):
-    """Retry only a timed-out read, never parse partial output or alter Git state.
+def read_git(repo, *args, stage, check=True, timeout=None, progress=None, retry_timeout=False):
+    """Retry a timed-out read only, after Git has been reaped.
 
-    An explicit timeout retains the caller's single-attempt contract. Later
-    source integrity audits use this mode; inventory uses the staged policy.
-    local_git reaps its process before returning/raising, so retries are serial.
+    Inventory uses the staged policy. An explicit timeout is single-attempt
+    unless the controller opts into a timeout retry.
     """
     from .retrieval import DiscoveryDeferred
-    budgets = READ_BUDGETS[stage] if timeout is None else (timeout,)
+    if timeout is None:
+        budgets = READ_BUDGETS[stage]
+    else:
+        budgets = (timeout, timeout) if retry_timeout else (timeout,)
     if any(not isinstance(t, (int, float)) or isinstance(t, bool) or not math.isfinite(t) or t <= 0 for t in budgets):
         raise ValueError('Git read timeouts must be positive numbers')
     attempts = []
@@ -106,6 +126,14 @@ def read_git(repo, *args, stage, check=True, timeout=None, progress=None):
             return result
 
 
+def guard_git(repo, *args, check=True, stage=None, progress=None):
+    """Apply the configured limit to a controller-owned source integrity read."""
+    timeout = SOURCE_GUARD_TIMEOUT.get()
+    return read_git(repo, *args, check=check, stage=stage or 'guard_' + args[0],
+                    timeout=timeout if timeout is not None else DEFAULT_GIT_TIMEOUT,
+                    progress=progress, retry_timeout=timeout is not None)
+
+
 class RepositoryReadConstraintError(ValueError):
     """The requested pinned path is outside the readable file policy."""
 
@@ -138,8 +166,10 @@ class Repository:
             raise RepositoryReadConstraintError(f'blob exceeds 32 MiB retrieval limit: {path}')
         return self.object_query('show', '--no-ext-diff', '--no-textconv', f'{self.head}:{path}', stage='blob_read').stdout
 
-    def state(self, *, timeout=45) -> dict:
+    def state(self, *, timeout=_DEFAULT_GUARD_TIMEOUT) -> dict:
         def read(stage, *args):
+            if timeout is _DEFAULT_GUARD_TIMEOUT or (timeout is None and SOURCE_GUARD_TIMEOUT.get() is not None):
+                return guard_git(self.root, *args, stage=stage, progress=self.read_events).stdout
             return read_git(self.root, *args, stage=stage, timeout=timeout, progress=self.read_events).stdout
         return {'head': read('guard_head', 'rev-parse', 'HEAD').strip(),
                 'status': read('guard_status', 'status', '--porcelain=v1', '-z', '--untracked-files=all'),

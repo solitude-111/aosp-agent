@@ -775,16 +775,24 @@ class PreparationManager:
     def _query_ref(self, origin, revision, names):
         if not self.policy['allow_fetch']:
             raise PreparationError('TARGET_REF_UNAVAILABLE', 'no reliable local target ref and upstream queries are disabled')
-        self._claim_ref_query('remote')
         patterns = [name for base in names for name in
                     ([base, base + '^{}'] if base.startswith('refs/tags/') else [base])]
         started = time.monotonic()
-        timeout, output_limit = min(30, self.policy['fetch_timeout']), 64 * 1024
-        try:
-            result = self._git(self.config['cache_root'], 'ls-remote', '--exit-code', '--', origin, *patterns,
-                               online=True, timeout=timeout, max_output=output_limit)
-        except QueryOutputLimit as exc:
-            raise PreparationError('TARGET_REF_OUTPUT_LIMIT', 'remote reference advertisement exceeded its metadata bound') from exc
+        timeout = min(self.policy.get('ref_query_timeout', 30), self.policy['fetch_timeout'])
+        output_limit = 64 * 1024
+        for attempt in (1, 2):
+            self._claim_ref_query('remote')
+            try:
+                result = self._git(self.config['cache_root'], 'ls-remote', '--exit-code', '--', origin, *patterns,
+                                   online=True, timeout=timeout, max_output=output_limit)
+            except QueryOutputLimit as exc:
+                raise PreparationError('TARGET_REF_OUTPUT_LIMIT',
+                                       'remote reference advertisement exceeded its metadata bound') from exc
+            except PreparationError as exc:
+                if exc.kind != 'PREPARATION_TIMEOUT' or attempt == 2:
+                    raise
+            else:
+                break
         if result.returncode == 2 and not result.stdout.strip():
             raise PreparationError('TARGET_REF_UNAVAILABLE', 'allowed upstream did not advertise the exact target reference')
         self._fetch_result(result)
@@ -806,7 +814,7 @@ class PreparationManager:
         receipt = {'origin': origin, 'requested_revision': revision, 'advertised_ref': name,
             'advertised_oid': advertised[name], 'peeled_oid': advertised.get(name + '^{}'), 'resolved_oid': pin,
             'object_type': 'UNVERIFIED', 'snapshot_complete': False, 'method': 'git_ls_remote_exact',
-            'query_number': self.ref_queries, 'timeout': timeout, 'output_limit': output_limit,
+            'query_number': self.ref_queries, 'attempts': attempt, 'timeout': timeout, 'output_limit': output_limit,
             'output_bytes': len(result.stdout.encode()) + len(result.stderr.encode()),
             'seconds': time.monotonic() - started, 'observed_at': time.time()}
         ident = digest({'origin': origin, 'revision': revision})

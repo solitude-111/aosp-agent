@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from aosp_agent import discovery
 from aosp_agent.diff_engine import DiffBackportAgent
+from aosp_agent.retrieval import ReadBudget
 from engine_fixtures import BASELINE, FIXED, GitFixture, git
 import test_diff_workflow as workflow
 
@@ -110,6 +111,19 @@ class ReadBudgetTest(unittest.TestCase):
                     repo.state()
                 self.assertEqual(read.call_count, 1)
                 self.assertEqual(read.call_args.kwargs['timeout'], 45)
+
+    def test_configured_source_guard_retries_only_under_remaining_budget(self):
+        with GitFixture() as fx:
+            repo = discovery.repositories(fx.repo)[0]
+            finished = subprocess.CompletedProcess([], 0, stdout='', stderr='')
+            with discovery.source_guard_timeout(90), ReadBudget(30).active() as budget:
+                with patch.object(budget, 'command_timeout', side_effect=[7, 3]) as cap, \
+                        patch('aosp_agent.retrieval.capture_git',
+                              side_effect=[subprocess.TimeoutExpired(['git'], 7), finished]) as git:
+                    self.assertIs(discovery.guard_git(repo.root, 'status'), finished)
+            self.assertEqual([call.args[0] for call in cap.call_args_list], [90, 90])
+            self.assertEqual([call.kwargs['timeout'] for call in git.call_args_list], [7, 3])
+        self.assertIsNone(discovery.SOURCE_GUARD_TIMEOUT.get())
 
     def test_blob_size_timeout_recovers_before_reading_content(self):
         with GitFixture() as fx:

@@ -354,8 +354,12 @@ def _modules(modules):
 
 def build_contract_environment(identity, config, run_dir, *, validation_id=None):
     """Construct fresh non-secret contract fields; never inherit stale patches."""
+    from .discovery import SOURCE_GUARD_TIMEOUT
     run_dir = Path(run_dir).resolve()
     env = dict(config['environment'])
+    timeout = SOURCE_GUARD_TIMEOUT.get()
+    if timeout is not None:
+        env['AOSP_AGENT_SOURCE_GUARD_TIMEOUT'] = str(timeout)
     env.update({'AOSP_AGENT_SOURCE_ROOT': identity['source_root'],
                 'AOSP_AGENT_OUT_DIR': str(Path(config['output_root']).resolve()),
                 'AOSP_AGENT_TMPDIR': str(Path(config['tmp_root']).resolve()),
@@ -372,7 +376,7 @@ def build_contract_environment(identity, config, run_dir, *, validation_id=None)
 
 @controller_audit('build_environment._source_snapshot')
 def _source_snapshot(identity, *, receipt_path=None):
-    from .discovery import local_git
+    from .discovery import guard_git
     root = Path(identity['source_root']).resolve(); result = {}
     declared = {Path(item['resolved_path']) for item in identity['files'].values()}
     complete, error = False, None
@@ -384,7 +388,7 @@ def _source_snapshot(identity, *, receipt_path=None):
             if not repo.is_relative_to(root):
                 raise RecoveryBlocked('build repository escapes the isolated source view')
             inspected.append(key)
-            paths = local_git(repo, 'rev-parse', '--show-toplevel', '--absolute-git-dir',
+            paths = guard_git(repo, 'rev-parse', '--show-toplevel', '--absolute-git-dir',
                               '--git-common-dir').stdout.splitlines()
             if len(paths) != 3:
                 raise RecoveryBlocked('build repository Git path binding is unavailable: ' + key)
@@ -393,21 +397,21 @@ def _source_snapshot(identity, *, receipt_path=None):
             git_bindings[key] = {'worktree': str(top), 'git_dir': str(git_dir), 'common_dir': str(common)}
             if top != repo or any(path == root or not path.is_relative_to(root) for path in (git_dir, common)):
                 raise RecoveryBlocked('build repository Git paths escape their controlled binding: ' + key)
-            flags = local_git(repo, 'ls-files', '-v', '-z').stdout.split('\0')
+            flags = guard_git(repo, 'ls-files', '-v', '-z').stdout.split('\0')
             if any(len(entry) < 3 or entry[1] != ' ' or entry[0].islower() or entry[0] == 'S'
                    for entry in flags if entry):
                 raise RecoveryBlocked('build source index has assume-unchanged/skip-worktree flags: ' + key)
             # --quiet performs full index/worktree comparisons without returning
             # the complete index on every audit; every command is still charged.
-            refs = local_git(repo, 'rev-parse', 'HEAD', 'HEAD^{tree}').stdout.splitlines()
+            refs = guard_git(repo, 'rev-parse', 'HEAD', 'HEAD^{tree}').stdout.splitlines()
             current = result[key] = {'head': refs[0], 'tree': refs[1],
                 'index_flags_verified': True,
-                'status': local_git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
-                'index_check_returncode': local_git(repo, 'diff', '--cached', '--quiet', '--no-ext-diff',
+                'status': guard_git(repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
+                'index_check_returncode': guard_git(repo, 'diff', '--cached', '--quiet', '--no-ext-diff',
                     '--no-textconv', 'HEAD', check=False).returncode,
-                'worktree_check_returncode': local_git(repo, 'diff', '--quiet', '--no-ext-diff',
+                'worktree_check_returncode': guard_git(repo, 'diff', '--quiet', '--no-ext-diff',
                     '--no-textconv', 'HEAD', check=False).returncode}
-            ignored = local_git(repo, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout
+            ignored = guard_git(repo, 'ls-files', '--others', '--ignored', '--exclude-standard', '-z').stdout
             current['ignored_files'] = sorted(p for p in ignored.split('\0') if p)
             undeclared = [p for p in current['ignored_files'] if (repo / p).resolve() not in declared]
             current['undeclared_ignored_files'] = undeclared

@@ -398,7 +398,7 @@ def recover_stopped_candidates(record_path):
     its SDK has no native command/edit tools; unknown writer policies block.
     """
     from .case import validate_relative_path
-    from .discovery import local_git
+    from .discovery import guard_git, local_git
     from .engine import _assert_patch_paths
     from .lifecycle import ACTIVE_SOURCE_LEASE
     from .resume import verify_stopped_sources
@@ -435,9 +435,9 @@ def recover_stopped_candidates(record_path):
         source_repo = Path(recovery['source_repo']).resolve()
         if not source_repo.is_relative_to(source_root):
             raise RecoveryBlocked('interrupted candidate source repository escapes its source lease')
-        source = {'head': local_git(source_repo, 'rev-parse', 'HEAD').stdout.strip(),
-                  'status': local_git(source_repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
-                  'diff_sha256': hashlib.sha256(local_git(source_repo, 'diff', '--binary', 'HEAD').stdout.encode()).hexdigest()}
+        source = {'head': guard_git(source_repo, 'rev-parse', 'HEAD').stdout.strip(),
+                  'status': guard_git(source_repo, 'status', '--porcelain=v1', '-z', '--untracked-files=all').stdout,
+                  'diff_sha256': hashlib.sha256(guard_git(source_repo, 'diff', '--binary', 'HEAD').stdout.encode()).hexdigest()}
         if source != recovery['source_state']:
             raise RecoveryBlocked('interrupted candidate original checkout changed')
         target = recovery['target_commit']
