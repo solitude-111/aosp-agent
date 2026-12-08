@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .build_environment import (BuildEnvironmentBlocked, build_contract_environment,
     environment_identity, run_baseline, select_validation_vector, classify_build_failure)
-from .build_graph import collect_ninja_coverage, ninja_log_checkpoint
+from .build_graph import collect_ninja_coverage, compiled_in_this_validation, ninja_log_checkpoint
 from .patches import split_hunks
 
 
@@ -24,6 +24,18 @@ def changed_paths(controller, repositories=None):
             for path in {hunk.get('new_path'), hunk.get('old_path')} - {None}:
                 result.append(key + '/' + path)
     return sorted(set(result))
+
+
+def _completes_partial(check, result, graph):
+    source = (check.get('partial_source'), check.get('partial_reason'))
+    allowed = (source == ('static', 'unresolved_consumers')
+               or source == ('graph', 'awaiting_compile_execution') and bool(check.get('discovered_from_graph')))
+    return (allowed and result.get('build_receipt_verified') is True
+            and bool(result.get('validation_id')) and bool(result.get('patch_sha256'))
+            and graph.get('purpose') == 'candidate_compile_evidence'
+            and all(graph.get(key) == result.get(key)
+                    for key in ('validation_id', 'patch_sha256', 'environment_id'))
+            and compiled_in_this_validation(graph))
 
 
 class ControlledBuild:
@@ -97,6 +109,8 @@ class ControlledBuild:
                     found.setdefault(owner, set()).add(action['module'])
         from copy import deepcopy
         result = deepcopy(checks)
+        graph_partial = {'coverage': 'partial', 'partial_source': 'graph',
+                         'partial_reason': 'awaiting_compile_execution'}
         for key, modules in sorted(found.items()):
             names = []
             for module in sorted(modules):
@@ -106,11 +120,13 @@ class ControlledBuild:
                     names.append(module)
                 else:
                     existing['covers'] = sorted(set(existing['covers']) | {key})
-                    existing.update(coverage='partial', discovered_from_graph=graph['record'])
+                    existing['discovered_from_graph'] = graph['record']
+                    if existing.get('coverage') != 'partial':
+                        existing.update(graph_partial)
             if names:
                 result.append({'stage': 'android_module_build',
                     'argv': [self.config['runner'], *names], 'artifacts': [], 'covers': [key],
-                    'coverage': 'partial', 'discovered_from_graph': graph['record']})
+                    **graph_partial, 'discovered_from_graph': graph['record']})
         return result
 
     def prepare_check(self, check):
@@ -147,13 +163,21 @@ class ControlledBuild:
             source_audits={name: str(self.directory / ('candidate-source-' + name + '-' + self.source_audit_id + '.json'))
                            for name in ('before', 'after')})
         coverage = check.get('coverage', 'complete')
+        if coverage == 'partial':
+            result.update(partial_source=check.get('partial_source', 'unknown'),
+                          partial_reason=check.get('partial_reason', 'unspecified_partial_coverage'))
         if result['returncode'] == 0:
             graph = collect_ninja_coverage(self.identity, self.config, self.graph_file(),
                 changed_paths(self.controller, check['covers']), self.directory,
                 build_receipt=result, before_log=checkpoint)
             result['source_action_evidence'] = graph
+            result['query_cap_reached'] = graph['query_cap_reached']
             if not graph.get('complete_for_requested_sources'):
+                if coverage != 'partial':
+                    result.update(partial_source='graph', partial_reason='requested_sources_uncovered')
                 coverage = 'partial'
+            elif coverage == 'partial' and _completes_partial(check, result, graph):
+                coverage = 'complete'
             result['coverage'] = coverage
             from .build_environment import file_identity
             graph_path = self.graph_file()

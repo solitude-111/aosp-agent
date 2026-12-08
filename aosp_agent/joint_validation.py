@@ -37,6 +37,8 @@ def prepare_joint(controller, deferred):
                      and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in check['argv'][1:]))
         existing = next((c for c in merged if mergeable and c['argv'][0] == check['argv'][0]
                          and c.get('coverage') == check.get('coverage')
+                         and c.get('partial_source') == check.get('partial_source')
+                         and c.get('partial_reason') == check.get('partial_reason')
                          and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in c['argv'][1:])), None)
         if existing:
             existing['argv'] = [existing['argv'][0], *sorted(set(existing['argv'][1:] + check['argv'][1:]))]
@@ -218,7 +220,9 @@ def _verify_joint(controller, build=None):
                         'elapsed_seconds': round(time.monotonic() - started, 3), 'artifacts': artifacts,
                         'build_receipt_verified': build_receipt_verified,
                         'validation_id': nonce, 'bundle_sha256': digest,
-                        **({'coverage': 'partial'} if check.get('coverage') == 'partial' else {})}
+                        **({key: check[key] for key in ('coverage', 'partial_source', 'partial_reason',
+                                                      'discovered_from_graph') if key in check}
+                           if check.get('coverage') == 'partial' else {})}
         if baseline is not None:
             # Stale receipts cannot establish restoration for a failed invocation.
             if evidence.get('validation_id') != nonce or evidence.get('bundle_sha256') != digest:

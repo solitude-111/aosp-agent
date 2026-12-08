@@ -91,6 +91,48 @@ if '--build-only' not in sys.argv:""")
             self.assertEqual(agent.record['status'], 'PATCH_UNVERIFIED')
             self.assertEqual(agent.record['delivery_status'], 'UNVERIFIED')
 
+    def test_partial_compile_credit_requires_allowed_origin_and_fresh_bound_actions(self):
+        def collect(identity, _config, _ninja, paths, _run_dir, *, build_receipt, **_options):
+            return {'purpose': 'candidate_compile_evidence', 'scope': 'fixture_product_variant',
+                    'limitations': ['fixture validation scope'], 'query_cap_reached': True,
+                    'complete_for_requested_sources': sufficient, 'uncovered': [] if sufficient else paths,
+                    'files': [{'path': path, 'actions': [{'compile_credit': executed}]} for path in paths],
+                    'environment_id': identity['environment_id'],
+                    'validation_id': build_receipt['validation_id'],
+                    'patch_sha256': build_receipt['patch_sha256'] if same_patch else 'other'}
+
+        fixture_origins = {
+            'static': {'partial_source': 'static', 'partial_reason': 'unresolved_consumers'},
+            'graph': {'partial_source': 'graph', 'partial_reason': 'awaiting_compile_execution',
+                      'discovered_from_graph': 'fixture-graph.json'},
+            'other': {'partial_source': 'static', 'partial_reason': 'declared_compatibility_limit'},
+        }
+        for origin, sufficient, executed, same_patch, rc, accepted in (
+                ('static', True, True, True, 0, True),
+                ('graph', True, True, True, 0, True),
+                ('other', True, True, True, 0, False),
+                ('static', False, True, True, 0, False),
+                ('static', True, False, True, 0, False),
+                ('static', True, True, False, 0, False),
+                ('static', True, True, True, 1, False)):
+            with self.subTest(origin=origin, sufficient=sufficient, executed=executed,
+                              same_patch=same_patch, rc=rc), GitFixture() as fx:
+                agent = self.controller(fx, candidate_code=rc, stderr='repo/counter.py:4:2: error: fixture')
+                agent.joint_plan['checks'][0].update(fixture_origins[origin])
+                with patch('aosp_agent.controlled_build.collect_ninja_coverage', side_effect=collect) as evidence:
+                    result = verify_joint(agent)
+                command = result['commands'][0]
+                self.assertEqual(result['sufficient_for_validated'], accepted)
+                self.assertEqual(command['coverage'], 'complete' if accepted else 'partial')
+                self.assertEqual(command['partial_source'], fixture_origins[origin]['partial_source'])
+                self.assertEqual(command['partial_reason'], fixture_origins[origin]['partial_reason'])
+                if rc:
+                    evidence.assert_not_called()
+                else:
+                    self.assertTrue(command['query_cap_reached'])
+                    self.assertEqual(result['policy']['evidence_scope'], ['fixture_product_variant'])
+                    self.assertEqual(result['policy']['evidence_limitations'], ['fixture validation scope'])
+
     def test_environment_failure_does_not_trigger_candidate_rewrite(self):
         for stderr, expected in [('No space left on device', 'HOST_RESOURCE_BLOCKED'),
                                  ('unrelated/other.cpp:4:2: error: invalid', 'BUILD_FAILURE_UNATTRIBUTED'),

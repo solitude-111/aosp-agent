@@ -74,15 +74,16 @@ def make_plan(repo, units, mappings, files, diff, *, explicit=None, auto=True, b
         # Each changed file has a known production consumer. Other module
         # edges can remain unresolved, but an unreadable build file can hide
         # duplicate definitions, so it prevents even a partial build plan.
-        partial = (build['status'] == 'UNRESOLVED' and build['modules']
-                   and not build['uncovered']
+        unresolved_consumers = build['unresolved_consumers'] if build['status'] == 'UNRESOLVED' else []
+        partial = (unresolved_consumers and build['modules'] and not build['uncovered']
                    and any(module['role'] == 'production' for module in build['modules'])
-                   and all('module' in issue for issue in build['unresolved_consumers']))
+                   and all('module' in issue for issue in unresolved_consumers))
         if build_runner and (build['status'] == 'RESOLVED' or partial):
             names = sorted({m['name'] for m in build['modules']})
             generated.append({'stage': 'android_module_build',
                               'argv': [str(build_runner), *names], 'artifacts': [],
-                              **({'coverage': 'partial'} if partial else {})})
+                              **({'coverage': 'partial', 'partial_source': 'static',
+                                  'partial_reason': 'unresolved_consumers'} if partial else {})})
     else:
         plan['build'] = {'status': 'DISABLED', 'modules': []}
     # A repository's explicit empty list disables auto checks for that repo;

@@ -41,6 +41,7 @@ class BuildGraphTest(unittest.TestCase):
             self.assertEqual(planned['uncovered'], [])
             self.assertEqual(planned['purpose'], 'scheduled_owner_discovery')
             self.assertFalse(planned['files'][0]['actions'][0]['compile_credit'])
+            self.assertEqual(planned['coverage'], 'partial')
             before = ninja_log_checkpoint(output / '.ninja_log')
             subprocess.run([config['ninja'], '-f', str(graph), str(artifact)], cwd=source,
                            check=True, capture_output=True)
@@ -74,11 +75,18 @@ class BuildGraphTest(unittest.TestCase):
             self.assertEqual(found['uncovered'], [])
             self.assertEqual(found['files'][0]['actions'][0]['module'], 'demo')
             self.assertTrue(found['files'][0]['actions'][0]['executed_in_this_validation'])
-            self.assertEqual(found['coverage'], 'partial')
+            self.assertEqual(found['coverage'], 'complete')
+            self.assertFalse(found['query_cap_reached'])
+            capped = collect_ninja_coverage(identity, config, graph, ['repo/main.c'], root / 'receipt',
+                build_receipt={**receipt, 'validation_id': 'fixture-capped'}, before_log=before, max_queries=2)
+            self.assertEqual(capped['coverage'], 'complete')
+            self.assertTrue(capped['query_cap_reached'])
+            self.assertTrue(any('query cap' in item for item in capped['limitations']))
             after = ninja_log_checkpoint(output / '.ninja_log')
             stale = collect_ninja_coverage(identity, config, graph, ['repo/main.c'], root / 'receipt',
                                            build_receipt={**receipt, 'validation_id': 'fixture2'}, before_log=after)
             self.assertEqual(stale['uncovered'], ['repo/main.c'])
+            self.assertEqual(stale['coverage'], 'partial')
             wrong = collect_ninja_coverage(identity, config, graph, ['repo/main.c'], root / 'receipt',
                 build_receipt={**receipt, 'environment_id': 'other'}, before_log=before)
             self.assertEqual(wrong['status'], 'GRAPH_UNAVAILABLE')

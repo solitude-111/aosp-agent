@@ -19,11 +19,14 @@ def validation_policy(commands, required_repositories, *, expected_checks):
                and c.get('build_receipt_verified') is True for key in c.get('covers', [])}
     all_checks_passed = (bool(commands) and len(commands) == expected_checks
                          and all(c.get('returncode') == 0 for c in commands))
+    evidence = [c.get('source_action_evidence') or {} for c in commands]
     return {'id': 'production_build_v1', 'required_stages': ['android_module_build'],
             'required_repositories': sorted(required), 'build_covered_repositories': sorted(covered & required),
             'missing_build_repositories': sorted(required - covered),
             'all_configured_checks_passed': all_checks_passed,
             'satisfied': bool(required) and all_checks_passed and required <= covered,
+            'evidence_scope': sorted({row['scope'] for row in evidence if row.get('scope')}),
+            'evidence_limitations': sorted({reason for row in evidence for reason in row.get('limitations', [])}),
             'scope': 'declared_production_build_and_configured_checks', 'runtime_security_proven': False}
 
 

@@ -140,6 +140,15 @@ def _source_in_command(command, source, root, output_root):
         ('clang', 'clang++', 'gcc', 'g++', 'cc', 'c++', 'javac', 'kotlinc', 'rustc'))
 
 
+def compiled_in_this_validation(graph):
+    """Each requested source must have only actions credited to this invocation."""
+    files = graph.get('files') or []
+    if graph.get('complete_for_requested_sources') is not True or graph.get('uncovered') or not files:
+        return False
+    return all(entry.get('actions') and all(action.get('compile_credit') is True for action in entry['actions'])
+               for entry in files)
+
+
 def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir, *,
                            build_receipt, before_log=None, require_executed=True,
                            max_queries=128, max_depth=4, runner=None, for_discovery=False):
@@ -155,7 +164,8 @@ def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir,
             or build_receipt.get('environment_id') != identity['environment_id']
             or build_receipt.get('returncode') != 0 or not build_receipt.get('validation_id')):
         return {'status': 'GRAPH_UNAVAILABLE', 'coverage': 'partial', 'files': [],
-                'uncovered': sorted(changed_paths), 'reason': 'No matching successful generated build graph receipt.'}
+                'uncovered': sorted(changed_paths), 'query_cap_reached': False,
+                'reason': 'No matching successful generated build graph receipt.'}
     paths = sorted(set(validate_relative_path(p) for p in changed_paths))
     executed, log_issue = _executed_outputs(output_root / '.ninja_log', before_log)
     calls, records, uncovered = 0, [], []
@@ -230,15 +240,20 @@ def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir,
         if not entry['actions']:
             uncovered.append(source)
         records.append(entry)
+    query_cap_reached = calls == max_queries
+    limitations = ['Does not establish all product variants, semantic correctness or overall complete validation.']
+    if query_cap_reached:
+        limitations.append('Graph query cap reached; evidence is limited to the actions observed.')
     result = {'status': 'SOURCE_ACTIONS_GROUNDED' if not uncovered else 'PARTIAL',
-              'coverage': 'partial', 'complete_for_requested_sources': not uncovered,
+              'complete_for_requested_sources': not uncovered,
               'environment_id': identity['environment_id'], 'validation_id': build_receipt['validation_id'],
               'patch_sha256': build_receipt.get('patch_sha256'), 'graph': file_identity(graph),
               'files': records, 'uncovered': uncovered, 'queries': calls,
+              'query_cap_reached': query_cap_reached,
               'log_issue': log_issue, 'scope': 'observed_actions_for_one_product_and_variant',
               'purpose': 'scheduled_owner_discovery' if for_discovery else 'candidate_compile_evidence',
-              'runtime_security_proven': False,
-              'limitations': ['Does not establish all product variants, semantic correctness or overall complete validation.']}
+              'runtime_security_proven': False, 'limitations': limitations}
+    result['coverage'] = 'complete' if compiled_in_this_validation(result) else 'partial'
     from .build_environment import _write
     destination = Path(run_dir) / ('build-graph-' + build_receipt['validation_id'] + '.json')
     _write(destination, result)

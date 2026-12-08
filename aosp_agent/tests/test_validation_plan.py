@@ -53,7 +53,10 @@ class ValidationPlanTest(unittest.TestCase):
         self.assertEqual(plan['build']['status'], 'UNRESOLVED')
         self.assertEqual(plan['build']['production_uncovered'], [])
         self.assertEqual([i['module'] for i in plan['build']['unresolved_consumers']], ['other'])
+        self.assertEqual(plan['checks'][0]['partial_source'], 'static')
+        self.assertEqual(plan['checks'][0]['partial_reason'], 'unresolved_consumers')
         check, = normalize_checks(plan['checks'])
+        self.assertNotIn('partial_source', check)  # Generic operator overrides cannot assert the provenance.
         self.assertEqual(check['argv'], ['/trusted/build', 'main'])
         self.assertEqual(check['coverage'], 'partial')
         policy = validation_policy([{**check, 'covers': ['repo'], 'returncode': 0,
