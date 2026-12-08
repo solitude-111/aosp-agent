@@ -5,7 +5,8 @@ from pathlib import Path
 
 from .build_environment import (BuildEnvironmentBlocked, build_contract_environment,
     environment_identity, run_baseline, select_validation_vector, classify_build_failure)
-from .build_graph import collect_ninja_coverage, compiled_in_this_validation, ninja_log_checkpoint
+from .build_graph import (build_path_kind, collect_ninja_coverage, compiled_in_this_validation,
+                          ninja_log_checkpoint)
 from .patches import split_hunks
 
 
@@ -76,18 +77,37 @@ class ControlledBuild:
             dependency['target_commit'] = self.identity['project_pins'][dependency['key']]
         return result
 
+    def build_plans(self, repositories=None):
+        for key, child in self.controller.children.items():
+            path = child.record.get('validation_plan')
+            if path and (repositories is None or key in repositories):
+                yield key, json.loads(Path(path).read_text()).get('build', {})
+
     def refine_checks(self, checks):
-        # Use actual graph relations only for paths static discovery left open.
-        missing = []
-        if self.controller.auto_validation:
-            for key, child in self.controller.children.items():
-                path = child.record.get('validation_plan')
-                if not path:
-                    continue
-                plan = json.loads(Path(path).read_text())
-                missing.extend(key + '/' + p for p in plan.get('build', {}).get('uncovered', []))
-        if not missing or not self.config.get('ninja'):
+        if not self.controller.auto_validation:
             return list(checks)
+        from copy import deepcopy
+        result = deepcopy(checks)
+        missing, descriptions, test_modules, static_modules = [], set(), set(), {}
+        for key, plan in self.build_plans():
+            missing.extend(key + '/' + p for p in plan.get('graph_lookup', plan.get('uncovered', [])))
+            modules = plan.get('modules', [])
+            test_modules.update(m['name'] for m in modules if m['role'] == 'test')
+            static_modules[key] = {m['name'] for m in modules if m['role'] == 'production'}
+            if 'build_description' in plan.get('path_kinds', {}).values():
+                descriptions.add(key)
+        if missing and self.config.get('ninja'):
+            self._discover_checks(result, missing, test_modules, static_modules)
+        covered = {key for check in result if check['stage'] == 'android_module_build' for key in check['covers']}
+        for key in sorted(descriptions - covered):
+            result.append({'stage': 'android_module_build', 'argv': [self.config['runner'], 'nothing'],
+                           'artifacts': [], 'covers': [key], 'coverage': 'partial',
+                           'partial_source': 'graph', 'partial_reason': 'build_description_audit'})
+        return result
+
+    def _discover_checks(self, result, missing, test_modules, static_modules):
+        planned_modules = set().union(*static_modules.values(),
+                                      *(check['argv'][1:] for check in result if check['stage'] == 'android_module_build'))
         baseline = self.baseline(['nothing'], purpose='graph')
         if baseline['returncode']:
             self.controller.record['build_environment']['graph_preparation_blocked'] = baseline['classification']
@@ -95,7 +115,8 @@ class ControlledBuild:
             raise BuildEnvironmentBlocked('unpatched build graph generation failed',
                 kind=classification['status'], pause_batch=classification['pause_batch'])
         graph = collect_ninja_coverage(self.identity, self.config, self.graph_file(), missing,
-            self.directory, build_receipt=baseline, require_executed=False, for_discovery=True)
+            self.directory, build_receipt=baseline, require_executed=False, for_discovery=True,
+            planned_modules=planned_modules, test_modules=test_modules)
         self.controller.record['runtime_build_discovery'] = graph
         if graph['status'] == 'GRAPH_UNAVAILABLE':
             raise BuildEnvironmentBlocked('the successful graph-generation command produced no matching graph',
@@ -107,13 +128,11 @@ class ControlledBuild:
             for action in row['actions']:
                 if owner:
                     found.setdefault(owner, set()).add(action['module'])
-        from copy import deepcopy
-        result = deepcopy(checks)
         graph_partial = {'coverage': 'partial', 'partial_source': 'graph',
                          'partial_reason': 'awaiting_compile_execution'}
         for key, modules in sorted(found.items()):
             names = []
-            for module in sorted(modules):
+            for module in sorted(modules | static_modules.get(key, set())):
                 existing = next((check for check in result if check['stage'] == 'android_module_build'
                     and check['argv'][0] == self.config['runner'] and module in check['argv'][1:]), None)
                 if existing is None:
@@ -127,7 +146,6 @@ class ControlledBuild:
                 result.append({'stage': 'android_module_build',
                     'argv': [self.config['runner'], *names], 'artifacts': [], 'covers': [key],
                     **graph_partial, 'discovered_from_graph': graph['record']})
-        return result
 
     def prepare_check(self, check):
         if Path(check['argv'][0]).resolve() != Path(self.config['runner']).resolve():
@@ -166,28 +184,40 @@ class ControlledBuild:
         if coverage == 'partial':
             result.update(partial_source=check.get('partial_source', 'unknown'),
                           partial_reason=check.get('partial_reason', 'unspecified_partial_coverage'))
+        paths = changed_paths(self.controller, check['covers'])
         if result['returncode'] == 0:
+            test_paths, test_modules = set(), set()
+            for key, plan in self.build_plans(check['covers']):
+                test_paths.update(key + '/' + path for path, kind in plan.get('path_kinds', {}).items()
+                                  if kind == 'test_source')
+                test_modules.update(m['name'] for m in plan.get('modules', []) if m['role'] == 'test')
             graph = collect_ninja_coverage(self.identity, self.config, self.graph_file(),
-                changed_paths(self.controller, check['covers']), self.directory,
-                build_receipt=result, before_log=checkpoint)
+                paths, self.directory, build_receipt=result, before_log=checkpoint, planned_modules=result['modules'],
+                test_paths=test_paths, test_modules=test_modules)
             result['source_action_evidence'] = graph
             result['query_cap_reached'] = graph['query_cap_reached']
-            if not graph.get('complete_for_requested_sources'):
+            if not compiled_in_this_validation(graph):
                 if coverage != 'partial':
                     result.update(partial_source='graph', partial_reason='requested_sources_uncovered')
                 coverage = 'partial'
             elif coverage == 'partial' and _completes_partial(check, result, graph):
                 coverage = 'complete'
-            result['coverage'] = coverage
-            from .build_environment import file_identity
             graph_path = self.graph_file()
-            after_graph = file_identity(graph_path) if graph_path.is_file() else None
+            from .build_environment import file_identity
+            after_graph = graph.get('graph') or (file_identity(graph_path) if graph_path.is_file() else None)
+            descriptions = [path for path in paths if build_path_kind(path) == 'build_description']
+            regenerated = bool(self.graph_before_candidate and after_graph and after_graph != self.graph_before_candidate)
             result['graph_regeneration'] = {'before': self.graph_before_candidate, 'after': after_graph,
-                'status': 'OBSERVED_CHANGED_GRAPH' if after_graph and after_graph != self.graph_before_candidate
-                          else 'NOT_ESTABLISHED',
+                'status': 'OBSERVED_CHANGED_GRAPH' if regenerated else 'NOT_ESTABLISHED',
+                'changed_build_descriptions': descriptions,
                 'limitation': 'Graph bytes alone do not establish full build-metadata or product coverage.'}
+            if descriptions and not regenerated and coverage != 'partial':
+                coverage = 'partial'
+                result.setdefault('partial_source', 'graph')
+                result.setdefault('partial_reason', 'build_description_graph_change_unestablished')
+            result['coverage'] = coverage
         result['classification'] = classify_build_failure(result, phase='candidate', baseline=baseline,
-            changed_paths=changed_paths(self.controller, check['covers']), coverage=coverage)
+            changed_paths=paths, coverage=coverage)
         result['validation_manifest_scope'] = 'derived' if self.identity['differences'] else 'original'
         result['original_manifest_validated'] = (not self.identity['differences']
             and result['returncode'] == 0 and coverage != 'partial')

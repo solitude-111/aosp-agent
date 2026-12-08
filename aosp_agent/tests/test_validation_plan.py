@@ -86,6 +86,17 @@ class ValidationPlanTest(unittest.TestCase):
                 else:
                     self.assertEqual(checks, [])
 
+    def test_build_plan_separates_test_header_and_build_description_paths(self):
+        repo = Blobs({'Android.bp': 'java_library {name: "production", srcs: ["A.java"]}\n'
+                                   'java_test {name: "suite", srcs: ["Test.java"]}'})
+        plan = make_plan(repo, [], {}, ['A.java', 'Test.java', 'guard.h', 'Android.bp'], '',
+                         build_runner='/trusted/build')
+        self.assertEqual(plan['build']['path_kinds'], {'A.java': 'production_source',
+            'Test.java': 'test_source', 'guard.h': 'header', 'Android.bp': 'build_description'})
+        self.assertEqual(plan['build']['graph_lookup'], ['guard.h'])
+        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'production', 'suite'])
+        self.assertNotIn('coverage', plan['checks'][0])
+
     def test_unresolved_possible_consumer_cannot_be_hidden_by_resolved_one(self):
         repo = Blobs({'Android.bp': 'java_library {name: "simple", srcs: ["A.java"]}\n'
                       'java_library {name: "conditional", target: {android: {srcs: ["A.java"]}}}\n'})

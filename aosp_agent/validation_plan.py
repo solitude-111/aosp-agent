@@ -7,6 +7,7 @@ import hashlib
 import re
 
 from .build_discovery import discover_build
+from .build_graph import build_path_kind
 from .case import Case
 from .discovery import tokens
 from .patches import text_hunks
@@ -63,7 +64,15 @@ def make_plan(repo, units, mappings, files, diff, *, explicit=None, auto=True, b
         # Explicit build checks own their plan; an absent runner must not turn
         # a source-only investigation into a project-wide Android.bp scan.
         if build_requested and build_runner and files and 'android_module_build' not in replaced:
-            plan['build'] = discover_build(repo, files)
+            sources = [path for path in files if build_path_kind(path) == 'production_source']
+            build = discover_build(repo, sources)
+            test_only = set(build['test_only_paths'])
+            build['path_kinds'] = {path: build_path_kind(path, test_only) for path in files}
+            scheduled_sources = {path for m in build['modules'] if m['role'] == 'production' for path in m['sources']}
+            build['graph_lookup'] = sorted(path for path, kind in build['path_kinds'].items()
+                                           if kind == 'header' or kind == 'production_source'
+                                           and path not in scheduled_sources)
+            plan['build'] = build
         else:
             plan['build'] = {'status': 'DEFERRED', 'modules': [],
                              'reason': ('BUILD_NOT_REQUESTED' if not build_requested else
@@ -74,11 +83,15 @@ def make_plan(repo, units, mappings, files, diff, *, explicit=None, auto=True, b
         # Each changed file has a known production consumer. Other module
         # edges can remain unresolved, but an unreadable build file can hide
         # duplicate definitions, so it prevents even a partial build plan.
-        unresolved_consumers = build['unresolved_consumers'] if build['status'] == 'UNRESOLVED' else []
-        partial = (unresolved_consumers and build['modules'] and not build['uncovered']
+        required_sources = {path for path, kind in build.get('path_kinds', {}).items()
+                            if kind == 'production_source'}
+        unresolved_consumers = build.get('unresolved_consumers', [])
+        static_complete = (bool(required_sources) and not unresolved_consumers
+                           and not required_sources.intersection(build.get('production_uncovered', [])))
+        partial = (required_sources and unresolved_consumers and not build['uncovered']
                    and any(module['role'] == 'production' for module in build['modules'])
                    and all('module' in issue for issue in unresolved_consumers))
-        if build_runner and (build['status'] == 'RESOLVED' or partial):
+        if build_runner and (static_complete or partial):
             names = sorted({m['name'] for m in build['modules']})
             generated.append({'stage': 'android_module_build',
                               'argv': [str(build_runner), *names], 'artifacts': [],

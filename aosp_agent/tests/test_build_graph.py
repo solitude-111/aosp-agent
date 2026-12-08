@@ -111,6 +111,78 @@ class BuildGraphTest(unittest.TestCase):
                 build_receipt={'environment_id': 'e'*64, 'validation_id': 'fixture', 'returncode': 0})
             self.assertEqual(found['uncovered'], ['repo/main.c'])
 
+    def test_wide_source_fanout_does_not_starve_next_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory); output = root / 'out'; output.mkdir()
+            graph = output / 'build.ninja'; graph.touch()
+            wide = [str(output / f'.intermediates/repo/wide/android_common/{i:03d}.o') for i in range(160)]
+            small = str(output / '.intermediates/repo/small/android_common/one.o')
+            calls = []
+
+            def runner(argv, cwd, env, *, output_limit, timeout):
+                operation, target = argv[4], argv[-1]
+                calls.append((operation, target))
+                if operation == 'query':
+                    edges = wide if target == 'repo/A.c' else [small]
+                    return '  outputs:\n' + '\n'.join('    ' + item for item in edges), '', 0
+                source = 'repo/B.c' if target == small else 'repo/A.c'
+                return f'clang -c {source} -o {target}', '', 0
+
+            coverage = collect_ninja_coverage({'environment_id': 'fixture', 'source_root': str(root)},
+                {'ninja': 'ninja', 'output_root': str(output), 'environment': {}, 'graph_timeout': 5},
+                graph, ['repo/A.c', 'repo/B.c'], root / 'receipt', for_discovery=True, max_queries=4,
+                build_receipt={'environment_id': 'fixture', 'validation_id': 'fair', 'returncode': 0},
+                runner=runner)
+            self.assertEqual(calls[:2], [('query', 'repo/A.c'), ('query', 'repo/B.c')])
+            self.assertEqual(coverage['queries'], 4)
+            self.assertTrue(coverage['query_cap_reached'])
+            self.assertEqual(coverage['uncovered'], [])
+
+    def test_header_requires_exact_current_dependency_of_an_executed_compile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve(); output = root / 'out'
+            (root / 'repo').mkdir()
+            (root / 'repo/main.c').write_text('#include "guard.h"\nint f(void) { return VALUE; }\n')
+            (root / 'repo/guard.h').write_text('#define VALUE 7\n')
+            artifact = output / 'soong/.intermediates/repo/demo/android_x86_64/obj/main.o'
+            artifact.parent.mkdir(parents=True)
+            graph = output / 'build.ninja'
+            graph.write_text(f'builddir = {output}\nrule cc\n  command = {shutil.which("clang")} '
+                             f'-MMD -MF $out.d -c $in -o $out\n  depfile = $out.d\n  deps = gcc\n'
+                             f'build {artifact}: cc repo/main.c\n')
+            config = {'ninja': shutil.which('ninja'), 'output_root': str(output),
+                      'environment': {'PATH': os.defpath}, 'graph_timeout': 10}
+            identity = {'environment_id': 'fixture', 'source_root': str(root)}
+            before = ninja_log_checkpoint(output / '.ninja_log')
+            subprocess.run([config['ninja'], '-f', str(graph), str(artifact)], cwd=root,
+                           check=True, capture_output=True)
+            receipt = {'environment_id': 'fixture', 'validation_id': 'header', 'returncode': 0}
+            paths = ['repo/guard.h', 'repo/tests/BasicTest.java', 'repo/Android.bp']
+            kwargs = dict(test_paths={'repo/tests/BasicTest.java'})
+            found = collect_ninja_coverage(identity, config, graph, paths, root / 'receipt',
+                                           build_receipt=receipt, before_log=before, **kwargs)
+            retained = {row['kind']: row for row in found['files']}
+            self.assertEqual(found['coverage'], 'complete')
+            self.assertEqual(found['test_coverage']['uncovered'], ['repo/tests/BasicTest.java'])
+            self.assertEqual(retained['build_description']['actions'], [])
+            self.assertEqual(retained['header']['actions'][0]['header_dependency']['dep_entry'], 'repo/guard.h')
+            self.assertTrue(retained['header']['actions'][0]['compile_credit'])
+            plan = collect_ninja_coverage(identity, config, graph, ['repo/guard.h'], root / 'receipt',
+                build_receipt={**receipt, 'validation_id': 'planned'}, for_discovery=True)
+            self.assertEqual(plan['uncovered'], [])
+            self.assertFalse(plan['files'][0]['actions'][0]['compile_credit'])
+            for path, checkpoint, modules in (
+                ('repo/sub/guard.h', before, ()),
+                ('repo/guard.h', ninja_log_checkpoint(output / '.ninja_log'), ()),
+                ('repo/guard.h', before, ('demo',)),
+            ):
+                with self.subTest(path=path, fresh=checkpoint == before, test_module=modules):
+                    result = collect_ninja_coverage(identity, config, graph, [path], root / 'receipt',
+                        build_receipt={**receipt, 'validation_id': 'header-missing'}, before_log=checkpoint,
+                        test_modules=modules)
+                    self.assertEqual(result['uncovered'], [path])
+                    self.assertEqual(result['coverage'], 'partial')
+
 
 if __name__ == '__main__':
     unittest.main()

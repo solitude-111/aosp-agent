@@ -25,6 +25,9 @@ def validation_policy(commands, required_repositories, *, expected_checks):
             'missing_build_repositories': sorted(required - covered),
             'all_configured_checks_passed': all_checks_passed,
             'satisfied': bool(required) and all_checks_passed and required <= covered,
+            'test_coverage': [row['test_coverage'] for row in evidence if 'test_coverage' in row],
+            'build_description_audits': [c['graph_regeneration'] for c in commands
+                                         if (c.get('graph_regeneration') or {}).get('changed_build_descriptions')],
             'evidence_scope': sorted({row['scope'] for row in evidence if row.get('scope')}),
             'evidence_limitations': sorted({reason for row in evidence for reason in row.get('limitations', [])}),
             'scope': 'declared_production_build_and_configured_checks', 'runtime_security_proven': False}

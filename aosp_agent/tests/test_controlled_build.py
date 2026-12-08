@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from aosp_agent.build_environment import validate_build_config, canonical_hash, BuildEnvironmentBlocked
-from aosp_agent.controlled_build import controlled_build_session
+from aosp_agent.controlled_build import ControlledBuild, controlled_build_session
 from aosp_agent.joint_validation import verify_joint, finish_joint
 from aosp_agent.delivery import update_delivery
 from aosp_agent.project_first import ProjectFirstAgent
@@ -90,6 +90,29 @@ if '--build-only' not in sys.argv:""")
             self.assertEqual(agent.record['android_module_build'], 'PARTIAL')
             self.assertEqual(agent.record['status'], 'PATCH_UNVERIFIED')
             self.assertEqual(agent.record['delivery_status'], 'UNVERIFIED')
+
+    def test_graph_owner_extends_static_modules_and_descriptions_stay_separate(self):
+        build = object.__new__(ControlledBuild)
+        build.controller = SimpleNamespace(auto_validation=True,
+            children={'repo': None, 'meta': None}, record={})
+        build.config = {'ninja': '/fixture/ninja', 'runner': '/fixture/build'}
+        build.build_plans = lambda: iter([
+            ('repo', {'graph_lookup': ['guard.h'], 'path_kinds': {'guard.h': 'header'},
+                      'modules': [{'name': 'static', 'role': 'production'}]}),
+            ('meta', {'graph_lookup': [], 'path_kinds': {'Android.bp': 'build_description'}, 'modules': []}),
+        ])
+        build.identity, build.directory = {}, Path('/fixture')
+        build.graph_file = lambda: build.directory / 'build.ninja'
+        build.baseline = lambda *_args, **_kwargs: {'returncode': 0}
+        graph = {'status': 'SOURCE_ACTIONS_GROUNDED', 'record': 'graph-receipt.json',
+                 'files': [{'path': 'repo/guard.h', 'actions': [{'module': 'graph-owner'}]}]}
+        with patch('aosp_agent.controlled_build.collect_ninja_coverage', return_value=graph) as collect:
+            compile_check, metadata_check = build.refine_checks([])
+        self.assertEqual(collect.call_args.kwargs['planned_modules'], {'static'})
+        self.assertEqual(compile_check['argv'], ['/fixture/build', 'graph-owner', 'static'])
+        self.assertEqual(compile_check['discovered_from_graph'], 'graph-receipt.json')
+        self.assertEqual(metadata_check['argv'], ['/fixture/build', 'nothing'])
+        self.assertEqual(metadata_check['partial_reason'], 'build_description_audit')
 
     def test_partial_compile_credit_requires_allowed_origin_and_fresh_bound_actions(self):
         def collect(identity, _config, _ninja, paths, _run_dir, *, build_receipt, **_options):

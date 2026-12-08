@@ -36,7 +36,8 @@ def discover_build(repo, paths, limit=2000):
     metadata = load_metadata(repo, limit)
     if metadata['limit_exceeded']:
         return {'status': 'UNRESOLVED', 'modules': [], 'uncovered': sorted(paths),
-                'issues': [{'reason': 'build file scan limit exceeded'}]}
+                'issues': [{'reason': 'build file scan limit exceeded'}], 'production_uncovered': sorted(paths),
+                'unresolved_consumers': [{'reason': 'build file scan limit exceeded'}], 'test_only_paths': []}
     modules, issues = metadata['modules'], list(metadata['issues'])
     metadata_inputs = metadata['metadata_inputs']
     by_name = {}
@@ -148,7 +149,11 @@ def discover_build(repo, paths, limit=2000):
     unresolved = [dict(issue) for issue in issues if 'kind' not in issue
                   or issue['kind'] in BUILDABLE | {'filegroup'} or issue['kind'].endswith('_defaults')
                   or issue.get('source_bearing')]
-    def report_issue(module, exc):
+    uncertain_production = set(paths) if unresolved else set()
+
+    def report_issue(module, exc, affected):
+        if module['kind'] not in TEST_MODULES:
+            uncertain_production.update(affected)
         issue = {'path': module['path'], 'module': module['name'], 'reason': str(exc)}
         if issue not in issues:
             issues.append(issue)
@@ -158,18 +163,20 @@ def discover_build(repo, paths, limit=2000):
     for module in modules:
         if module['kind'] == 'filegroup' or module['kind'].endswith('_defaults'):
             continue
+        possible = paths
         try:
-            if not any(could_consume(module, path) for path in paths):
+            possible = [path for path in paths if could_consume(module, path)]
+            if not possible:
                 continue
             if module['kind'] not in BUILDABLE or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', module['name']):
                 raise ValueError('unsupported consumer kind or module name: ' + module['kind'])
             matched, conditional_paths = [], set()
-            for path in paths:
+            for path in possible:
                 try:
                     if owns(module, path, set()):
                         matched.append(path)
                 except ValueError as exc:
-                    report_issue(module, exc)
+                    report_issue(module, exc, [path])
                     # A partial build can ask Soong to evaluate this variant.
                     # Keep its literal edge outside confirmed production coverage.
                     if str(exc).startswith('conditional source configuration:'):
@@ -178,7 +185,7 @@ def discover_build(repo, paths, limit=2000):
                                 matched.append(path)
                                 conditional_paths.add(path)
                         except ValueError as source_error:
-                            report_issue(module, source_error)
+                            report_issue(module, source_error, [path])
             if matched:
                 targets.append({'name': module['name'], 'build_file': module['path'],
                                 'kind': module['kind'], 'sources': sorted(matched),
@@ -188,10 +195,12 @@ def discover_build(repo, paths, limit=2000):
                 if module['kind'] not in TEST_MODULES:
                     production_covered.update(set(matched) - conditional_paths)
         except ValueError as exc:
-            report_issue(module, exc)
+            report_issue(module, exc, possible)
+    test_only = {path for module in targets if module['role'] == 'test' for path in module['sources']}
+    test_only -= production_covered | uncertain_production
     return {'status': 'RESOLVED' if paths and production_covered == set(paths) and not unresolved else 'UNRESOLVED',
             'modules': targets, 'uncovered': sorted(set(paths) - covered), 'issues': issues,
-            'production_uncovered': sorted(set(paths) - production_covered),
+            'production_uncovered': sorted(set(paths) - production_covered), 'test_only_paths': sorted(test_only),
             'unresolved_consumers': unresolved,
             'retrieval_scope': 'project_build_files',
             'scope': 'static_source_ownership_not_product_reachability',
