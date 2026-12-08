@@ -18,7 +18,7 @@ PREPARATION_DEFAULTS = {'local_command_timeout': 60, 'fetch_timeout': 300, 'max_
     'max_fetch_file_bytes': 4 * 1024**3, 'max_cache_bytes': 32 * 1024**3,
     'min_free_bytes': 2 * 1024**3, 'max_seconds': 7200, 'allow_fetch': True}
 # Optional overrides keep saved configurations without them byte-for-byte stable.
-PREPARATION_TIMEOUT_OVERRIDES = {'source_guard_timeout', 'ref_query_timeout'}
+PREPARATION_OPTIONAL_FIELDS = {'source_guard_timeout', 'ref_query_timeout', 'ref_cache_file'}
 REQUIRED_PATHS = {'source_root', 'donor_root', 'cache_root', 'isolation_root', 'run_root'}
 TOP_KEYS = REQUIRED_PATHS | {'version', 'manifest_origin', 'manifest_name', 'allowed_upstreams',
     'donor_map', 'agent', 'preparation', 'build', 'credential_reference', 'batch_limits', 'retry_policy'}
@@ -77,12 +77,14 @@ def validate_config(raw):
             raise ValueError(key + ' must be positive')
     preparation = config.get('preparation', {})
     if (not isinstance(preparation, dict)
-            or set(preparation) - (PREPARATION_DEFAULTS.keys() | PREPARATION_TIMEOUT_OVERRIDES)):
+            or set(preparation) - (PREPARATION_DEFAULTS.keys() | PREPARATION_OPTIONAL_FIELDS)):
         raise ValueError('unknown preparation setting')
     config['preparation'] = {**PREPARATION_DEFAULTS, **preparation}
     for key, value in config['preparation'].items():
         if key == 'allow_fetch':
             if type(value) is not bool: raise ValueError('allow_fetch must be boolean')
+        elif key == 'ref_cache_file':
+            config['preparation'][key] = validate_relative_path(value)
         elif type(value) is not int or value <= 0:
             raise ValueError(key + ' must be a positive integer')
     donors = config.get('donor_map', {})

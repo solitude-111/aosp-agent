@@ -393,6 +393,7 @@ class PreparationManager:
         self.policy = self.config['preparation']
         self.frozen, self.fetches, self.seconds_used = {}, 0, 0.0
         self.ref_queries, self.ref_advertisements = 0, {}
+        self._ref_cache = None
         self.local_ref_queries, self.remote_ref_queries = 0, 0
         self.active = None
         self.accounting_path = None
@@ -636,9 +637,9 @@ class PreparationManager:
     def _advertise(self, origin, revision, memo, original=None):
         """Pin one observed name without acquiring any project objects.
 
-        Prefer an origin-matched checkout's local snapshot, then remote metadata.
-        IDs are not proof of object type or snapshot completeness. Only one
-        freeze owns this memo; new batches observe the references again.
+        Prefer a matching checkout, then explicitly configured fixed-tag metadata
+        and finally remote metadata. No advertisement proves object completeness.
+        The reference memo and configured index snapshot are scoped to this freeze.
         """
         origin = self._allowed(origin)
         if (not isinstance(revision, str) or len(revision) > 1024
@@ -659,7 +660,8 @@ class PreparationManager:
             return memo[key]
         try:
             local = self._local_ref(original, origin, revision, names) if original is not None else None
-            memo[key] = local if local is not None else self._query_ref(origin, revision, names)
+            cached = self._cached_tag(origin, revision) if local is None else None
+            memo[key] = local or cached or self._query_ref(origin, revision, names)
         except PreparationError as exc:
             memo[key] = exc
             raise
@@ -770,6 +772,63 @@ class PreparationManager:
             'origin_basis': 'matching_local_remote_url', 'freshness': 'local_snapshot_observed_at_freeze',
             'query_number': self.ref_queries, 'timeout_per_command': timeout, 'output_limit_per_command': output_limit,
             'output_bytes': output_bytes, 'seconds': time.monotonic() - started, 'observed_at': time.time()}
+        return pin, ident
+
+    def _read_ref_cache(self, relative):
+        limit = 1024 * 1024
+        root = Path(self.config['cache_root'])
+        path = root / relative
+        try:
+            if path.resolve() != path or not path.is_file():
+                return {}, None
+            with path.open('rb') as stream:
+                data = stream.read(limit + 1)
+            if len(data) > limit:
+                return {}, None
+            rows = json.loads(data)
+            if not isinstance(rows, list):
+                return {}, None
+            by_ref = {}
+            for row in rows:
+                identity = self._origin_identity(row['origin'])
+                ref = row['ref']
+                oid, peeled, pin = (row[key] for key in ('advertised_oid', 'peeled_oid', 'resolved_oid'))
+                if (not re.fullmatch(r'refs/tags/[A-Za-z0-9][A-Za-z0-9._/-]*', ref)
+                        or not SHA.fullmatch(oid) or (peeled is not None and not SHA.fullmatch(peeled))
+                        or pin != (peeled or oid)):
+                    return {}, None
+                key = identity, ref
+                value = oid, peeled, pin
+                if key in by_ref and by_ref[key] != value:
+                    return {}, None
+                by_ref[key] = value
+            return by_ref, hashlib.sha256(data).hexdigest()
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError):
+            return {}, None
+
+    def _cached_tag(self, origin, revision):
+        relative = self.policy.get('ref_cache_file')
+        # Short names may also be advertised as branches. A tag-only index
+        # cannot establish that the equivalent branch name is absent.
+        if not relative or not revision.startswith('refs/tags/'):
+            return None
+        if self._ref_cache is None:
+            self._ref_cache = self._read_ref_cache(relative)
+        by_ref, index_sha = self._ref_cache
+        value = by_ref.get((self._origin_identity(origin), revision))
+        if value is None:
+            return None
+        self._claim_ref_query('local')
+        oid, peeled, pin = value
+        ident = digest({'origin': origin, 'revision': revision})
+        self.ref_advertisements[ident] = {
+            'origin': origin, 'requested_revision': revision, 'advertised_ref': revision,
+            'advertised_oid': oid, 'peeled_oid': peeled, 'resolved_oid': pin,
+            'object_type': 'UNVERIFIED', 'snapshot_complete': False, 'method': 'prewarmed_fixed_tag_index',
+            'index_path': relative, 'index_sha256': index_sha, 'query_number': self.ref_queries,
+            'origin_basis': 'matching_index_origin_identity', 'freshness': 'prewarmed_index_at_freeze',
+            'observed_at': time.time(),
+        }
         return pin, ident
 
     def _query_ref(self, origin, revision, names):
@@ -963,6 +1022,7 @@ class PreparationManager:
                               input_sha256=input_digest if per_row else None)
         progress = accounting / 'preparation-freeze-progress.json'
         self.frozen, self.freeze_errors, self.freeze_row_errors, self.ref_advertisements = {}, {}, {}, {}
+        self._ref_cache = None
         saved_path = path if path.exists() else progress
         if saved_path.exists():
             saved = json.loads(saved_path.read_text())

@@ -344,6 +344,39 @@ class TargetAdvertisementTest(TestCase):
             self.assertEqual(manager.remote_ref_queries, 1)
             self.assertEqual(manager.fetches, 0)
 
+    def test_prewarmed_exact_tag_uses_metadata_without_git_or_object_credit(self):
+        with GitFixture() as f:
+            raw, _ = setup(f)
+            raw['preparation']['ref_cache_file'] = 'fixed-tags.json'
+            cache = Path(raw['cache_root'])
+            cache.mkdir()
+            index = cache / 'fixed-tags.json'
+            tag = 'refs/tags/release'
+            record = {'origin': self.origin + '.git', 'ref': tag, 'advertised_oid': f.donor,
+                      'peeled_oid': f.target, 'resolved_oid': f.target}
+            index.write_text(json.dumps([record]))
+            manager = PreparationManager(raw, overlays=MemoryMounts())
+            with mock.patch.object(manager, '_git', side_effect=AssertionError('cache hit called Git')):
+                pin, receipt = manager._advertise(self.origin, tag, {})
+            evidence = manager.ref_advertisements[receipt]
+            self.assertEqual(pin, f.target)
+            self.assertEqual(evidence['method'], 'prewarmed_fixed_tag_index')
+            self.assertFalse(evidence['snapshot_complete'])
+            self.assertEqual(evidence['object_type'], 'UNVERIFIED')
+            self.assertEqual((manager.local_ref_queries, manager.remote_ref_queries, manager.fetches), (1, 0, 0))
+            for rows, origin, revision in (
+                ([record], self.origin, 'release'),
+                ([record], self.origin + '-other', tag),
+                ([{**record, 'resolved_oid': f.donor}], self.origin, tag),
+                ([record, {**record, 'advertised_oid': f.target}], self.origin, tag),
+            ):
+                with self.subTest(rows=rows, origin=origin, revision=revision):
+                    index.write_text(json.dumps(rows))
+                    candidate = PreparationManager(raw, overlays=MemoryMounts())
+                    with self.assertRaisesRegex(PreparationError, 'upstream queries are disabled'):
+                        candidate._advertise(origin, revision, {})
+                    self.assertEqual(candidate.ref_queries, 0)
+
     def test_local_source_without_matching_remote_does_not_supply_the_pin(self):
         for kind in ('missing_remote', 'different_origin'):
             with self.subTest(kind=kind), GitFixture() as f:
