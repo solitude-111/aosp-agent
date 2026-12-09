@@ -760,11 +760,11 @@ def _lexically_matched(row):
             or any(_lexically_matched(site) for site in row.get('site_evidence', [])))
 
 
-def _require_inline_review(agent, claims):
+def _require_inline_review(agent, claims, *, excluded_units):
     donors = {hunk['id']: hunk for hunk in agent._current_hunks}
     for claim in claims:
         evidence = claim.get('target_evidence') or {}
-        if claim['id'] not in donors:
+        if claim['id'] in excluded_units or claim['id'] not in donors:
             continue
         path = donors[claim['id']].get('path', '')
         if Path(path).suffix not in INLINE_LANGUAGES:
@@ -790,12 +790,14 @@ def _rollout_absent(agent, flag, pin):
     cache = agent.__dict__.setdefault('_inline_rollout_absence', {})
     key = (pin, flag)
     if key not in cache:
-        from .discovery import read_git
         import subprocess
+
+        from .discovery import read_git
+        from .retrieval import DiscoveryDeferred
         try:
             result = read_git(agent.repo, 'grep', '-q', '-F', '-w', '-e', flag.rsplit('::', 1)[-1], pin, '--',
                               stage='identifier_search', check=False, timeout=15)
-        except (OSError, subprocess.SubprocessError, RuntimeError):
+        except (OSError, subprocess.SubprocessError, DiscoveryDeferred):
             return False
         cache[key] = result.returncode == 1  # A failed or truncated search is not absence.
     return cache[key]
@@ -1477,8 +1479,7 @@ def review_regions(agent, claims, candidate_patch):
     if not candidate_patch or not agent.mapping_plan:
         return
     contract = agent.mapping_plan.data().get('repair_contract', [])
-    if not contract:
-        _require_inline_review(agent, claims)
+    _require_inline_review(agent, claims, excluded_units={row['unit_id'] for row in contract})
     pending = [claim for claim in claims if claim.get('target_evidence', {}).get('ok') is False]
     if not pending and not contract:
         return

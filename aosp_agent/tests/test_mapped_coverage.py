@@ -589,6 +589,107 @@ class InlineDonorObligationsTest(unittest.TestCase):
                     self.assertEqual(detail['donor_obligation_gaps'][0]['verdict'],
                                      'UNRESOLVED' if guard_present else 'MISSING')
 
+    def test_guarded_contract_cannot_skip_unrelated_inline_obligations(self):
+        from unittest.mock import patch as mock_patch
+
+        guarded_path, inline_path = 'Guarded.java', 'inline.cc'
+        guarded_before = 'class Guarded {\n  void run() {\n    invoke();\n  }\n}\n'
+        guarded_after = guarded_before.replace('    invoke();', '    check();\n    invoke();')
+        inline_before = 'void update() {\n  keep_normal_flow();\n}\n'
+        inline_after = inline_before.replace('  keep_normal_flow();', '  update_state();\n  keep_normal_flow();')
+        inline_donor = inline_after.replace('  update_state();', '  if (must_skip()) return;\n  update_state();')
+        guarded_patch = diff(guarded_path, guarded_before, guarded_after)
+        donor_hunks = split_hunks(guarded_patch + diff(inline_path, inline_before, inline_donor))
+        guarded, inline = donor_hunks
+        contract = [{'id': 'guarded-path', 'unit_id': guarded['id']}]
+        units = [
+            {'id': hunk['id'], 'status': 'AFFECTED', 'invariant': 'Check before updating.',
+             'targets': [{'path': 'repo/' + hunk['path'], 'symbol': symbol, 'line_start': first,
+                          'line_end': last, 'action': 'edit', 'relationship': 'same_function',
+                          'reason': 'Pinned operation.'}]}
+            for hunk, symbol, first, last in ((guarded, 'run', 2, 4), (inline, 'update', 1, 3))
+        ]
+        candidate = guarded_patch + diff(inline_path, inline_before, inline_after)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / guarded_path).write_text(guarded_after)
+            (root / inline_path).write_text(inline_after)
+            agent = object.__new__(AospBackportAgent)
+            agent.case = SimpleNamespace(files=(guarded_path, inline_path))
+            agent.record = {}
+            agent._current_hunks = donor_hunks
+            agent.worktree = agent.run_dir = root
+            agent.mapping_repository = 'repo'
+            agent.mapping_plan = MappingPlan.create(
+                {'units': units, 'writable_paths': ['repo/' + guarded_path, 'repo/' + inline_path]},
+                [SimpleNamespace(key='repo', head='a' * 40)], donor_hunks, {}, repair_contract=contract)
+            baselines = {guarded_path: guarded_before, inline_path: inline_before}
+            agent._artifact_baseline_text = baselines.__getitem__
+            agent._target_baseline_lines = lambda path: baselines[path].splitlines()
+
+            def reviewer(review_agent, requests, reviewed_patch, effective_contract):
+                self.assertEqual(reviewed_patch, candidate)
+                self.assertEqual(effective_contract, contract)
+                review_agent.record['repair_obligation_review'] = {'status': 'COVERED'}
+                self.assertEqual(len(requests), 1)
+                request, = requests
+                self.assertEqual(request['id'], inline['id'] + ':1')
+                self.assertEqual(request['kind'], 'inline_donor_obligations')
+                condition, effect = request['donor_obligations']
+                self.assertEqual((condition['kind'], effect['kind']), ('condition', 'effect'))
+                return {request['id']: {'id': request['id'], 'verdict': 'UNRESOLVED',
+                    'reason': 'The candidate updates without checking the condition.', 'candidate_lines': [2],
+                    'donor_obligations': [
+                        {'id': condition['id'], 'verdict': 'MISSING', 'reason': 'No guard.',
+                         'candidate_lines': [], 'baseline_lines': []},
+                        {'id': effect['id'], 'verdict': 'COVERED', 'reason': 'The update is present.',
+                         'candidate_lines': [2], 'baseline_lines': []}]}}
+
+            response = '\n'.join(f'HUNK-RESULT {hunk["id"]} implemented Checked edit' for hunk in donor_hunks)
+            with mock_patch('aosp_agent.mapped_coverage._review', side_effect=reviewer) as review:
+                ledger = agent._check_hunk_results(response, [guarded_path, inline_path], candidate, review_mapped=True)
+            review.assert_called_once()
+            self.assertFalse(ledger['ok'])
+            self.assertEqual(ledger['coverage']['accepted'], [guarded['id']])
+            detail = ledger['claims'][1]['target_evidence']['regions'][0]
+            self.assertEqual(detail['donor_obligation_gaps'][0]['verdict'], 'MISSING')
+
+    def test_rollout_absence_is_read_from_a_pinned_git_tree(self):
+        import subprocess
+        from aosp_agent.mapped_coverage import _rollout_absent
+
+        with TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args):
+                return subprocess.run(['git', *args], cwd=repo, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+
+            git('init', '-q')
+            source = repo / 'state.cc'
+            source.write_text('constexpr bool existing_rollout = true;\n')
+            git('add', source.name)
+            git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'fixture')
+            pin = git('rev-parse', 'HEAD')
+            source.write_text('constexpr bool newer_rollout = true;\n')
+            agent = SimpleNamespace(repo=repo)
+            self.assertFalse(_rollout_absent(agent, 'flags::existing_rollout', pin))
+            self.assertTrue(_rollout_absent(agent, 'flags::newer_rollout', pin))
+            self.assertFalse(_rollout_absent(agent, 'flags::newer_rollout', 'not-a-pin'))
+            self.assertFalse(_rollout_absent(agent, 'flags::newer_rollout', '0' * 40))
+
+    def test_rollout_lookup_propagates_hard_budget_exhaustion(self):
+        from unittest.mock import patch as mock_patch
+        from aosp_agent.mapped_coverage import _rollout_absent
+        from aosp_agent.retrieval import DiscoveryDeferred, InvestigationTimeExceeded
+
+        agent = SimpleNamespace(repo=Path('/fixture/repo'))
+        with mock_patch('aosp_agent.discovery.read_git', side_effect=InvestigationTimeExceeded('time limit')):
+            with self.assertRaisesRegex(InvestigationTimeExceeded, 'time limit'):
+                _rollout_absent(agent, 'flags::newer_rollout', 'a' * 40)
+        with mock_patch('aosp_agent.discovery.read_git', side_effect=DiscoveryDeferred('soft read limit')):
+            self.assertFalse(_rollout_absent(agent, 'flags::newer_rollout', 'a' * 40))
+
 
 class MappedCoverageTest(unittest.TestCase):
     def check(self, before, after, review, *, symbol='sink', bounds=None, relationship='same_function'):
