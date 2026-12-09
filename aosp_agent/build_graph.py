@@ -386,7 +386,7 @@ def compiled_in_this_validation(graph):
 def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir, *,
                            build_receipt, before_log=None, require_executed=True,
                            max_queries=128, max_depth=4, runner=None, for_discovery=False,
-                           planned_modules=(), test_modules=(), test_paths=()):
+                           planned_modules=(), test_modules=(), test_paths=(), preferred_owners=None):
     """Trace each required path through the same generated graph under one bound.
 
     The per-path queues take turns consuming queries. Candidate credit requires
@@ -415,11 +415,13 @@ def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir,
     hint_by_path = {path: set().union(*(hints.get(str(parent), set()) for parent in Path(path).parents))
                     for path in paths}
     planned_modules, test_modules = set(planned_modules), set(test_modules)
+    preferred_owners = preferred_owners or {}
 
     def priority(output, source):
         module = (_module(output) or {}).get('module')
         rendered = output if os.path.isabs(output) else os.path.normpath(os.path.join(root, output))
-        return (output not in executed and rendered not in executed, module not in planned_modules,
+        return (output not in executed and rendered not in executed,
+                module not in preferred_owners.get(source, ()), module not in planned_modules,
                 module not in hint_by_path[source], module is None, output)
 
     def tool(operation, value):

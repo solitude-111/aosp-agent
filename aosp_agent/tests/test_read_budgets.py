@@ -178,3 +178,12 @@ class ReadBudgetTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     discovery.read_git(Path('.'), 'ls-tree', 'HEAD', stage='read_tree', timeout=value)
                 read.assert_not_called()
+
+
+class PreparedSourceGuardTimeoutTest(unittest.TestCase):
+    def test_explicit_setting_overrides_only_the_managed_default(self):
+        from aosp_agent.server_config import effective_source_guard_timeout
+        self.assertIsNone(effective_source_guard_timeout({}))
+        self.assertEqual(effective_source_guard_timeout({'build': {'enabled': True}}), 300)
+        self.assertEqual(effective_source_guard_timeout(
+            {'build': {'enabled': True}, 'preparation': {'source_guard_timeout': 90}}), 90)

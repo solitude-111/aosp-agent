@@ -325,8 +325,8 @@ def resume_batch(record_path, *, runtime_factory=None, preparer=None):
             if preparer.serialized_config() != spec['preparation_config']:
                 raise RecoveryBlocked('batch preparation configuration changed across resumption')
             from .discovery import source_guard_timeout
-            leases.enter_context(source_guard_timeout(
-                spec['preparation_config'].get('preparation', {}).get('source_guard_timeout')))
+            from .server_config import effective_source_guard_timeout
+            leases.enter_context(source_guard_timeout(effective_source_guard_timeout(spec['preparation_config'])))
         lease = leases.enter_context(source_lease(spec['target_root']))
         data = (root / 'input.jsonl').read_bytes()
         if hashlib.sha256(data).hexdigest() != record['input_sha256']:

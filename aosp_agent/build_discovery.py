@@ -20,6 +20,10 @@ CONDITIONAL = {'arch', 'target', 'product_variables', 'soong_config_variables'}
 SOURCE_PROPERTIES = {'srcs', 'exclude_srcs', 'defaults', 'enabled', 'manifest'}
 
 
+class MissingDefaults(ValueError):
+    """A defaults name may resolve in the generated cross-project graph."""
+
+
 def conditional_sources(properties):
     """Ignore compile/link flags only when no branch changes source membership."""
     return not isinstance(properties, dict) or bool(SOURCE_PROPERTIES.intersection(properties) or any(
@@ -51,6 +55,8 @@ def discover_build(repo, paths, limit=2000):
         return items
     def default_sources(name, seen, allow_conditions):
         candidates = by_name.get(name, [])
+        if not candidates:
+            raise MissingDefaults('unresolved defaults: ' + name)
         if name in seen or len(candidates) != 1:
             raise ValueError('cyclic or unresolved defaults: ' + name)
         props = candidates[0]['properties']
@@ -63,7 +69,7 @@ def discover_build(repo, paths, limit=2000):
             sources.extend(default_sources(inherited, seen | {name}, allow_conditions))
         return sources
 
-    def owns(module, path, seen, *, allow_conditions=False):
+    def owns(module, path, seen, *, allow_conditions=False, declared_only=False):
         name, p = module['name'], module['properties']
         if name in seen or len(by_name[name]) != 1:
             raise ValueError('cyclic or ambiguous module: ' + name)
@@ -72,8 +78,9 @@ def discover_build(repo, paths, limit=2000):
         if p.get('enabled', True) is not True:
             return False
         inherited_sources = []
-        for default in literals(p, 'defaults'):
-            inherited_sources.extend(default_sources(default, seen | {name}, allow_conditions))
+        if not declared_only:
+            for default in literals(p, 'defaults'):
+                inherited_sources.extend(default_sources(default, seen | {name}, allow_conditions))
         directory = str(PurePosixPath(module['path']).parent)
         relative = path if directory == '.' else path.removeprefix(directory + '/')
         inside = directory == '.' or relative != path
@@ -84,7 +91,8 @@ def discover_build(repo, paths, limit=2000):
             groups = by_name.get(source[1:], [])
             if len(groups) != 1 or groups[0]['kind'] != 'filegroup':
                 raise ValueError('unresolved filegroup: ' + source)
-            return owns(groups[0], path, seen | {name}, allow_conditions=allow_conditions)
+            return owns(groups[0], path, seen | {name}, allow_conditions=allow_conditions,
+                        declared_only=declared_only)
 
         if any(matches(source) for source in literals(p, 'exclude_srcs')):
             return False
@@ -145,6 +153,7 @@ def discover_build(repo, paths, limit=2000):
         return False
 
     targets, covered, production_covered = [], set(), set()
+    defaults_hints = {}
     # Opaque source-bearing modules/read failures may hide a consumer. Do not
     # turn a successful test or a second simple consumer into complete coverage.
     unresolved = [dict(issue) for issue in issues if 'kind' not in issue
@@ -186,6 +195,14 @@ def discover_build(repo, paths, limit=2000):
                         matched.append(path)
                 except ValueError as exc:
                     report_issue(module, exc, [path])
+                    if isinstance(exc, MissingDefaults) and module['kind'] not in TEST_MODULES:
+                        # Keep direct literal sources as scheduling hints until
+                        # Soong resolves the real variant and inherited sources.
+                        try:
+                            if owns(module, path, set(), declared_only=True):
+                                defaults_hints.setdefault(module['name'], set()).add(path)
+                        except ValueError:
+                            pass
                     # A partial build can ask Soong to evaluate this variant.
                     # Keep its literal edge outside confirmed production coverage.
                     if str(exc).startswith('conditional source configuration:'):
@@ -211,6 +228,7 @@ def discover_build(repo, paths, limit=2000):
             'modules': targets, 'uncovered': sorted(set(paths) - covered), 'issues': issues,
             'production_uncovered': sorted(set(paths) - production_covered), 'test_only_paths': sorted(test_only),
             'unresolved_consumers': unresolved,
+            'defaults_discovery_hints': {name: sorted(paths) for name, paths in sorted(defaults_hints.items())},
             'retrieval_scope': 'project_build_files',
             'scope': 'static_source_ownership_not_product_reachability',
             'metadata_inputs': metadata_inputs,

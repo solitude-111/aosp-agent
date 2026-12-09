@@ -24,6 +24,14 @@ TOP_KEYS = REQUIRED_PATHS | {'version', 'manifest_origin', 'manifest_name', 'all
     'donor_map', 'agent', 'preparation', 'build', 'credential_reference', 'batch_limits', 'retry_policy'}
 
 
+def effective_source_guard_timeout(config):
+    """Give prepared build batches a cold-tree allowance without changing persisted config."""
+    value = config.get('preparation', {}).get('source_guard_timeout')
+    if value is not None:
+        return value
+    return 300 if config.get('build', {}).get('enabled') else None
+
+
 def safe_origin(value):
     if not isinstance(value, str):
         raise ValueError('upstream must be an HTTPS URL')

@@ -111,6 +111,15 @@ class ValidationPlanTest(unittest.TestCase):
         self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'production', 'suite'])
         self.assertNotIn('coverage', plan['checks'][0])
 
+    def test_cross_project_defaults_keep_direct_sources_as_graph_hints(self):
+        repo = Blobs({'Android.bp': 'android_app {name: "app", defaults: ["external_defaults"], '
+                                   'srcs: ["src/*.java"]}'})
+        build = make_plan(repo, [], {}, ['src/A.java', 'other/B.java'], '', build_runner='/trusted/build')
+        self.assertEqual(build['checks'], [])
+        self.assertEqual(build['build']['defaults_discovery_hints'], {'app': ['src/A.java']})
+        self.assertEqual(build['build']['graph_lookup'], ['other/B.java', 'src/A.java'])
+        self.assertEqual(build['build']['production_uncovered'], ['other/B.java', 'src/A.java'])
+
     def test_unresolved_possible_consumer_cannot_be_hidden_by_resolved_one(self):
         repo = Blobs({'Android.bp': 'java_library {name: "simple", srcs: ["A.java"]}\n'
                       'java_library {name: "conditional", target: {android: {srcs: ["A.java"]}}}\n'})

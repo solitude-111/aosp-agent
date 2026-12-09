@@ -88,9 +88,11 @@ class RuntimeBatch:
 
     def run(self, *, _source_lease=None, **run_options):
         from .discovery import source_guard_timeout
-        preparation = self.preparer.config.get('preparation', {}) if self.preparer else {}
-        with run_lease(self.run_dir), source_guard_timeout(preparation.get('source_guard_timeout')):
-            self.record['run_options'] = run_options; self._save()
+        from .server_config import effective_source_guard_timeout
+        timeout = effective_source_guard_timeout(self.preparer.config if self.preparer else {})
+        with run_lease(self.run_dir), source_guard_timeout(timeout):
+            self.record.update(run_options=run_options, source_guard_timeout=timeout)
+            self._save()
             try:
                 with source_lease(self.target_root, _source_lease) as lease:
                     self.batch_budget.check()

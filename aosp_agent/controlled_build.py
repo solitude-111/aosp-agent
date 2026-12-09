@@ -90,15 +90,19 @@ class ControlledBuild:
         from copy import deepcopy
         result = deepcopy(checks)
         missing, descriptions, test_modules, static_modules = [], set(), set(), {}
+        defaults_hints = {}
         for key, plan in self.build_plans():
             missing.extend(key + '/' + p for p in plan.get('graph_lookup', plan.get('uncovered', [])))
             modules = plan.get('modules', [])
             test_modules.update(m['name'] for m in modules if m['role'] == 'test')
             static_modules[key] = {m['name'] for m in modules if m['role'] == 'production'}
+            for name, paths in plan.get('defaults_discovery_hints', {}).items():
+                for path in paths:
+                    defaults_hints.setdefault(key + '/' + path, set()).add(name)
             if 'build_description' in plan.get('path_kinds', {}).values():
                 descriptions.add(key)
         if missing and self.config.get('ninja'):
-            self._discover_checks(result, missing, test_modules, static_modules)
+            self._discover_checks(result, missing, test_modules, static_modules, defaults_hints)
         covered = {key for check in result if check['stage'] == 'android_module_build' for key in check['covers']}
         for key in sorted(descriptions - covered):
             result.append({'stage': 'android_module_build', 'argv': [self.config['runner'], 'nothing'],
@@ -106,7 +110,7 @@ class ControlledBuild:
                            'partial_source': 'graph', 'partial_reason': 'build_description_audit'})
         return result
 
-    def _discover_checks(self, result, missing, test_modules, static_modules):
+    def _discover_checks(self, result, missing, test_modules, static_modules, defaults_hints):
         planned_modules = set().union(*static_modules.values(),
                                       *(check['argv'][1:] for check in result if check['stage'] == 'android_module_build'))
         baseline = self.baseline(['nothing'], purpose='graph')
@@ -117,7 +121,7 @@ class ControlledBuild:
                 kind=classification['status'], pause_batch=classification['pause_batch'])
         graph = collect_ninja_coverage(self.identity, self.config, self.graph_file(), missing,
             self.directory, build_receipt=baseline, require_executed=False, for_discovery=True,
-            planned_modules=planned_modules, test_modules=test_modules)
+            planned_modules=planned_modules, test_modules=test_modules, preferred_owners=defaults_hints)
         self.controller.record['runtime_build_discovery'] = graph
         if graph['status'] == 'GRAPH_UNAVAILABLE':
             raise BuildEnvironmentBlocked('the successful graph-generation command produced no matching graph',
