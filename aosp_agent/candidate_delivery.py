@@ -119,6 +119,11 @@ def _checks(members, receipt, partial):
     review = _review(receipt) if receipt.get('post_fix_review') else {'status': 'NOT_REQUESTED'}
     review_status = 'PASS' if review['status'] == 'PASSED' else review['status']
     checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review_status)
+    module_policy = joint.get('policy', {}) if bound_joint else {}
+    if (joint.get('status') == 'PASS' and module_policy.get('module_build') == 'PASS'
+            and module_policy.get('all_configured_checks_passed') is True
+            and module_policy.get('file_coverage') in ('PARTIAL', 'UNTRACED', 'COMPLETE')):
+        checks.update(module_build='PASS', file_coverage=module_policy['file_coverage'])
     test_gaps = sum(
         row['status'] == 'UNCOVERED'
         for member in members

@@ -4,9 +4,10 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from aosp_agent.candidate_delivery import select_candidate
+from aosp_agent.candidate_delivery import _checks, select_candidate
 from aosp_agent.candidate_store import CandidateStore
-from aosp_agent.delivery import candidate_summary
+from aosp_agent.delivery import candidate_confidence, candidate_summary
+from aosp_agent.verification_evidence import module_execution_evidence, validation_policy
 from test_delivery import review
 
 
@@ -53,6 +54,39 @@ class CandidateDeliveryTest(unittest.TestCase):
 
     def select(self):
         return select_candidate(self.record, self.store.root, self.root)
+
+    def test_bound_module_success_is_distinct_from_strict_candidate_coverage(self):
+        command = {'stage': 'android_module_build', 'returncode': 0, 'covers': ['alpha'],
+                   'argv': ['build', 'demo'], 'modules': ['demo'], 'source_restoration': 'PASS',
+                   'source_audits': {'before': 'before', 'after': 'after'}, 'build_receipt_verified': True,
+                   'environment_id': 'env', 'validation_id': 'fresh', 'patch_sha256': 'bundle',
+                   'bundle_sha256': 'bundle', 'coverage': 'partial',
+                   'source_action_evidence': {'status': 'GRAPH_UNAVAILABLE'}}
+        expected = {'alpha': {'demo'}}
+        execution = module_execution_evidence(command, expected)
+        policy = validation_policy([{**command, 'module_execution': execution}], ['alpha'], expected_checks=1)
+        self.assertEqual((policy['module_build'], policy['file_coverage']), ('PASS', 'UNTRACED'))
+        self.assertFalse(policy['satisfied'])
+        member = {'row': {'identity': {'repository': 'alpha'}, 'patch_sha256': 'candidate'},
+                  'verification': {}, 'coverage': {'status': 'PASS'}, 'replay': {'status': 'pass'}}
+        joint = {'status': 'PASS', 'policy': policy, 'candidate_bundle_sha256': 'candidate-bundle'}
+        receipt = {'joint_verification': joint, 'candidate_bundle_sha256': 'candidate-bundle'}
+        checks, *_ = _checks([member], receipt, False)
+        confidence = candidate_confidence(checks, selection='primary')
+        self.assertEqual(checks['build'], 'INCOMPLETE')
+        self.assertEqual(confidence['level'], 'MEDIUM')
+        self.assertIn('BUILD_FILE_COVERAGE_UNTRACED', confidence['tags'])
+        self.assertIn('模块编译通过', confidence['summary'])
+        checks, *_ = _checks([member], {**receipt, 'candidate_bundle_sha256': 'another'}, False)
+        self.assertNotIn('module_build', checks)
+        for override in ({'returncode': 1}, {'source_restoration': 'FAIL'},
+                         {'patch_sha256': 'another'}, {'build_receipt_verified': False},
+                         {'modules': ['nothing'], 'argv': ['build', 'nothing']},
+                         {'modules': ['other'], 'argv': ['build', 'other']},
+                         {'source_action_evidence': {'status': 'PARTIAL', 'files': [
+                             {'kind': 'production_source', 'no_graph_consumers': True}]}}):
+            with self.subTest(override=override):
+                self.assertEqual(module_execution_evidence({**command, **override}, expected), {})
 
     def test_cross_round_fallback_keeps_original_status_and_patch_map(self):
         older, _, _, _ = self.archive('older usable', coverage='FAIL', replay='pass')

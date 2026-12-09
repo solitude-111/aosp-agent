@@ -480,6 +480,9 @@ def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir,
                 outputs = sorted(set(_query_outputs(text)), key=lambda value: priority(value, source))
                 if len(outputs) > limit:
                     note(entry, 'Graph adjacency exceeded the per-path search window.')
+                if (depth == 0 and not is_header and not outputs and error is None
+                        and any(line.strip() == 'outputs:' for line in text.splitlines())):
+                    entry['no_graph_consumers'] = True
                 next_op = 'deps' if is_header else 'commands'
                 frontier.extend((next_op, output, compiler_input, depth, generators, None)
                                 for output in outputs[:limit])

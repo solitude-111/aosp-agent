@@ -5,6 +5,34 @@ from pathlib import Path
 import shutil
 
 
+def module_execution_evidence(command, expected):
+    """Return execution evidence for the repositories tied to the invoked modules."""
+    graph = command.get('source_action_evidence') or {}
+    modules = command.get('modules') or []
+    if (command.get('stage') != 'android_module_build' or command.get('returncode') != 0
+            or command.get('build_receipt_verified') is not True
+            or command.get('source_restoration') != 'PASS' or not command.get('source_audits')
+            or not all(command.get(key) for key in ('environment_id', 'validation_id', 'patch_sha256'))
+            or command['patch_sha256'] != command.get('bundle_sha256')
+            or not modules or 'nothing' in modules or modules != command.get('argv', [])[1:]):
+        return {}
+    if any(row.get('no_graph_consumers') and row.get('kind') == 'production_source'
+           for row in graph.get('files', [])):
+        return {}
+    if graph.get('status') != 'GRAPH_UNAVAILABLE' and any(
+            graph.get(key) != command[key] for key in ('environment_id', 'validation_id', 'patch_sha256')):
+        return {}
+    covered = sorted(key for key in command.get('covers', []) if set(modules) & expected.get(key, set()))
+    if not covered:
+        return {}
+    traced = any(action.get('compile_credit') is True
+                 for row in graph.get('files', []) if row.get('kind') in ('production_source', 'header')
+                 for action in row.get('actions', []))
+    return {'module_build': 'PASS', 'repositories': covered,
+            'file_coverage': ('COMPLETE' if command.get('coverage') == 'complete'
+                              else 'PARTIAL' if traced else 'UNTRACED')}
+
+
 def validation_policy(commands, required_repositories, *, expected_checks):
     """Require fresh declared production builds, not arbitrary command success.
 
@@ -20,10 +48,18 @@ def validation_policy(commands, required_repositories, *, expected_checks):
     all_checks_passed = (bool(commands) and len(commands) == expected_checks
                          and all(c.get('returncode') == 0 for c in commands))
     evidence = [c.get('source_action_evidence') or {} for c in commands]
+    executions = [c['module_execution'] for c in commands if c.get('module_execution')]
+    module_covered = {key for execution in executions for key in execution['repositories']}
+    execution_checks = {}
+    if required and required <= module_covered and all_checks_passed:
+        file_status = ('COMPLETE' if required <= covered else
+                       'PARTIAL' if any(e['file_coverage'] != 'UNTRACED' for e in executions) else 'UNTRACED')
+        execution_checks = {'module_build': 'PASS', 'file_coverage': file_status}
     return {'id': 'production_build_v1', 'required_stages': ['android_module_build'],
             'required_repositories': sorted(required), 'build_covered_repositories': sorted(covered & required),
             'missing_build_repositories': sorted(required - covered),
             'all_configured_checks_passed': all_checks_passed,
+            **execution_checks,
             'satisfied': bool(required) and all_checks_passed and required <= covered,
             'test_coverage': [row['test_coverage'] for row in evidence if 'test_coverage' in row],
             'build_description_audits': [c['graph_regeneration'] for c in commands

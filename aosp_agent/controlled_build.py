@@ -8,6 +8,7 @@ from .build_environment import (BuildEnvironmentBlocked, build_contract_environm
 from .build_graph import (build_path_kind, collect_ninja_coverage, compiled_in_this_validation,
                           ninja_log_checkpoint)
 from .patches import split_hunks
+from .verification_evidence import module_execution_evidence
 
 
 def managed_build(controller):
@@ -216,6 +217,22 @@ class ControlledBuild:
                 result.setdefault('partial_source', 'graph')
                 result.setdefault('partial_reason', 'build_description_graph_change_unestablished')
             result['coverage'] = coverage
+            expected = {}
+            discovery = self.controller.record.get('runtime_build_discovery') or {}
+            discovery_bound = (bool(check.get('discovered_from_graph'))
+                               and check['discovered_from_graph'] == discovery.get('record'))
+            for key in check['covers']:
+                modules = {m['name'] for repo, plan in self.build_plans([key])
+                           for m in plan.get('modules', []) if m['role'] == 'production'
+                           and any(key + '/' + path in paths for path in m['sources'])}
+                observations = graph.get('files', []) + (discovery.get('files', []) if discovery_bound else [])
+                modules.update(action['module'] for row in observations
+                               if row.get('kind') in ('production_source', 'header')
+                               and row['path'].startswith(key + '/')
+                               for action in row.get('actions', []))
+                expected[key] = modules
+            if execution := module_execution_evidence(result, expected):
+                result['module_execution'] = execution
         result['classification'] = classify_build_failure(result, phase='candidate', baseline=baseline,
             changed_paths=paths, coverage=coverage)
         result['validation_manifest_scope'] = 'derived' if self.identity['differences'] else 'original'

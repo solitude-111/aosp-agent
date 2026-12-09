@@ -43,7 +43,14 @@ def _build(record):
     sufficient = (bound and replay_ok and evidence.get('status') == 'PASS'
                   and evidence.get('sufficient_for_validated') is True
                   and evidence.get('policy', {}).get('satisfied') is True)
-    return {'status': ('PASS' if sufficient else 'FAIL' if evidence.get('status') == 'FAIL'
+    module_policy = joint.get('policy', {}) if patches else evidence.get('policy', {})
+    module_bound = (bool(record.get('candidate_bundle_sha256'))
+                    and joint.get('candidate_bundle_sha256') == record['candidate_bundle_sha256']
+                    and joint.get('status') == 'PASS') if patches else bound
+    module_checks = {}
+    if module_bound and module_policy.get('module_build') == 'PASS':
+        module_checks = {'module_build': 'PASS', 'file_coverage': module_policy['file_coverage']}
+    return {**module_checks, 'status': ('PASS' if sufficient else 'FAIL' if evidence.get('status') == 'FAIL'
                        else 'NOT_REQUESTED' if evidence.get('status') == 'NOT_REQUESTED' else 'INCOMPLETE'),
             'evidence_status': evidence.get('status', 'NOT_RUN'), 'candidate_bound': bound,
             'replay_ok': replay_ok,
@@ -172,6 +179,10 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             tags.append('PARTIAL_SCOPE')
         if build not in ('PASS', 'FAIL'):
             tags.append('BUILD_UNVERIFIED')
+        module_only = (build == 'INCOMPLETE' and checks.get('module_build') == 'PASS'
+                       and checks.get('file_coverage') in ('PARTIAL', 'UNTRACED'))
+        if module_only:
+            tags.append('BUILD_FILE_COVERAGE_UNTRACED')
         if replay == 'NOT_RUN':
             tags.append('REPLAY_NOT_RUN')
         if checks['semantic'] in ('UNPROVEN', 'NOT_RUN'):
@@ -180,6 +191,8 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         replay_text = {'PASS': '补丁可干净回放', 'FAIL': '回放失败', 'NOT_RUN': '回放未运行'}[replay]
         build_text = {'PASS': '构建验证通过', 'FAIL': '构建验证失败', 'INCOMPLETE': '构建验证不完整',
                       'NOT_CONFIGURED': '未配置构建验证', 'NOT_RUN': '构建验证未运行'}[build]
+        if module_only:
+            build_text = '模块编译通过，部分变更源文件尚无编译动作证据'
         scope = '仅返回部分预期编辑仓，' if partial_scope else ''
         if failures:
             level = 'LOW'
@@ -192,7 +205,7 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             level = 'MEDIUM'
             summary = f'中置信，回放、语义覆盖与构建校验通过。{review_text}，须人工复核。'
         elif (not partial_scope and not review_alert and replay == coverage == 'PASS'
-              and checks['semantic'] == 'PASS' and build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN')):
+              and checks['semantic'] == 'PASS' and (module_only or build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN'))):
             level = 'HIGH' if build == review == 'PASS' else 'MEDIUM'
             label = '高置信' if level == 'HIGH' else '中置信'
             summary = f'{label}，回放与语义覆盖校验通过，{build_text}，{review_text}。'
