@@ -526,6 +526,70 @@ class CppEquivalentCoverageTest(unittest.TestCase):
             self.assertEqual(proof['verification_role'], 'test')
 
 
+class InlineDonorObligationsTest(unittest.TestCase):
+    def test_exact_effect_does_not_hide_a_missing_guard_or_an_unproven_adaptation(self):
+        from unittest.mock import patch as mock_patch
+        path = 'inline.cc'
+        before = 'void update() {\n  keep_normal_flow();\n}\n'
+        donor_after = before.replace('  keep_normal_flow();', '  if (IS_FLAG_ENABLED(new_rollout)) {\n'
+            '    if (must_skip()) return;\n    update_state();\n  }\n  keep_normal_flow();')
+        donor = split_hunks(diff(path, before, donor_after))[0]
+        region = {'path': 'repo/' + path, 'symbol': 'update', 'line_start': 1, 'line_end': 3,
+                  'action': 'edit', 'relationship': 'same_function', 'reason': 'Pinned operation.'}
+        unit = {'id': donor['id'], 'status': 'AFFECTED', 'invariant': 'Update only when permitted.',
+                'targets': [region]}
+        for guard_present, flag_absent, expected in ((False, True, False), (True, False, False), (True, True, True)):
+            with self.subTest(guard_present=guard_present, flag_absent=flag_absent), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                candidate_source = before.replace('  keep_normal_flow();',
+                    ('  if (must_skip()) return;\n' if guard_present else '') + '  update_state();\n  keep_normal_flow();')
+                (root / path).write_text(candidate_source)
+                candidate = diff(path, before, candidate_source)
+                agent = object.__new__(AospBackportAgent)
+                agent.case = SimpleNamespace(files=(path,))
+                agent.record = {}
+                agent._current_hunks = [donor]
+                agent.worktree = agent.run_dir = root
+                agent.mapping_plan = MappingPlan.create({'units': [unit], 'writable_paths': ['repo/' + path]},
+                    [SimpleNamespace(key='repo', head='a' * 40)], [donor], {})
+                agent.mapping_repository = 'repo'
+                agent._target_baseline_lines = lambda p: before.splitlines()
+                agent._artifact_baseline_text = lambda p: before
+                agent.audit_diff = lambda: {}
+                agent._render_patch = lambda audit: candidate
+                calls = []
+
+                def reviewer(_agent, requests, _candidate, _contract):
+                    request, = requests
+                    calls.append(request)
+                    state_line = candidate_source.splitlines().index('  update_state();') + 1
+                    results = []
+                    for item in request['donor_obligations']:
+                        verdict, lines, baseline = 'COVERED', [state_line], []
+                        if item['kind'] == 'rollout_guard':
+                            verdict, baseline = 'TARGET_ADAPTED', [2]
+                        elif item['kind'] == 'condition':
+                            verdict, lines = ('COVERED', [2]) if guard_present else ('MISSING', [])
+                        results.append({'id': item['id'], 'verdict': verdict, 'reason': item['source'],
+                                        'candidate_lines': lines, 'baseline_lines': baseline})
+                    return {request['id']: {'id': request['id'], 'verdict': 'COVERED', 'reason': 'Checked source.',
+                                           'candidate_lines': [state_line], 'donor_obligations': results}}
+
+                with mock_patch('aosp_agent.mapped_coverage._review', side_effect=reviewer), mock_patch(
+                        'aosp_agent.mapped_coverage._rollout_absent', return_value=flag_absent):
+                    ledger = agent._check_hunk_results(f'HUNK-RESULT {donor["id"]} implemented Exact effect',
+                                                       [path], candidate, review_mapped=True)
+                request, = calls
+                self.assertEqual(request['kind'], 'inline_donor_obligations')
+                self.assertEqual([row['kind'] for row in request['donor_obligations']],
+                                 ['rollout_guard', 'condition', 'effect'])
+                self.assertEqual(ledger['ok'], expected, ledger['feedback'])
+                if not expected:
+                    detail = ledger['claims'][0]['target_evidence']['regions'][0]
+                    self.assertEqual(detail['donor_obligation_gaps'][0]['verdict'],
+                                     'UNRESOLVED' if guard_present else 'MISSING')
+
+
 class MappedCoverageTest(unittest.TestCase):
     def check(self, before, after, review, *, symbol='sink', bounds=None, relationship='same_function'):
         with TemporaryDirectory() as tmp:

@@ -131,6 +131,13 @@ def _checks(members, receipt, partial):
     )
     if test_gaps:
         checks['uncovered_test_obligations'] = test_gaps
+    donor_gaps = [gap for member in members for claim in member.get('coverage', {}).get('claims', {}).get('claims', [])
+                  if (evidence := claim.get('target_evidence'))
+                  for row in (evidence, *evidence.get('regions', []))
+                  for gap in row.get('donor_obligation_gaps', [])]
+    if donor_gaps:
+        checks['missing_donor_obligations'] = sum(gap['verdict'] == 'MISSING' for gap in donor_gaps)
+        checks['unproven_donor_obligations'] = sum(gap['verdict'] == 'UNRESOLVED' for gap in donor_gaps)
     if review_status == 'NEEDS_REVIEW' and set(review['risks'].values()) in ({'medium'}, {'low', 'medium'}):
         checks['post_fix_risk'] = 'medium'
     return checks, fraction, reason, conflict, counterexample

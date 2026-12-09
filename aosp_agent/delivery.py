@@ -216,6 +216,12 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             detail = f'（{reason}）' if reason and coverage != 'PASS' else ''
             coverage_text = '语义覆盖校验已通过' if coverage == 'PASS' else '语义覆盖尚待补证'
             summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，{review_text}，仅供人工复核。'
+        if missing_donor := checks.get('missing_donor_obligations'):
+            tags.append('DONOR_OBLIGATION_MISSING')
+            summary += f'{missing_donor} 项供体改动义务未落实。'
+        if unproven_donor := checks.get('unproven_donor_obligations'):
+            tags.append('DONOR_OBLIGATION_UNPROVEN')
+            summary += f'{unproven_donor} 项供体改动义务待补证。'
         if uncovered_tests := checks.get('uncovered_test_obligations'):
             tags.append('TEST_OBLIGATIONS_UNCOVERED')
             summary += f'另有 {uncovered_tests} 项测试义务待补证。'

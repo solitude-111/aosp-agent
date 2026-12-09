@@ -25,6 +25,10 @@ REVIEW_SCHEMA['properties']['regions']['items']['properties']['state_evidence'] 
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['needed_target_citations'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['removed_baseline_lines'] = array(LINE)
 REVIEW_SCHEMA['properties']['regions']['items']['properties']['absence_citations'] = array(LINE)
+REVIEW_SCHEMA['properties']['regions']['items']['properties']['donor_obligations'] = array(obj({
+    'id': STRING, 'verdict': enum('COVERED', 'MISSING', 'UNRESOLVED', 'TARGET_ADAPTED', 'OTHER_REGION'), 'reason': STRING,
+    'candidate_lines': array(LINE), 'baseline_lines': array(LINE),
+}))
 MAX_CONTEXT = 64 * 1024
 STATEMENTS = {'if_statement', 'return_statement', 'throw_statement',
               'expression_statement', 'local_variable_declaration'}
@@ -705,6 +709,164 @@ def _cpp_read_dependency_changes(agent, unit_id, path, hunks, targets, edits):
     return blockers
 
 
+INLINE_LANGUAGES = {'.c', '.cc', '.cpp', '.cxx', '.h', '.hh', '.hpp', '.hxx', '.java', '.kt', '.rs'}
+ROLLOUT = re.compile(r'^if\s*\(\s*IS_FLAG_ENABLED\s*\(\s*([\w:]+)\s*\)\s*\)\s*\{?$')
+LEXICAL_MATCHES = ('exact normalized line', 'token evidence', 'novel tokens', 'no novel tokens',
+                   'changed target hunk')
+
+
+def _substantive_lines(patch):
+    for first, last, rows in change_blocks(patch):
+        meaningful = []
+        for row in rows:
+            text = re.sub(r'/\*.*?\*/|//.*', '', row['text']).strip()
+            if text.strip('{};') and not text.startswith(('*', '/*', '#include', 'import ', 'package ')):
+                meaningful.append({**row, 'text': text})
+        if meaningful:
+            yield first, last, meaningful
+
+
+def _donor_obligations(patch):
+    obligations = []
+    for _, _, rows in _substantive_lines(patch):
+        added = [row for row in rows if row['marker'] == '+']
+        removed = [row['text'] for row in rows if row['marker'] == '-']
+        for row in added or rows:
+            text = row['text']
+            flag = ROLLOUT.fullmatch(text)
+            if flag:
+                kind = 'rollout_guard'
+            elif re.match(r'(?:if|else\s+if|switch|when|while|for)\s*\(', text):
+                kind = 'condition'
+            elif re.search(r'\b(?:return|throw|break|continue|goto)\b', text):
+                kind = 'exit'
+            elif re.search(r'(?:[+\-]?=(?!=)|\+\+|--|\{\s*\})', text):
+                kind = 'state'
+            else:
+                kind = 'effect'
+            obligations.append({
+                'id': f'o{len(obligations) + 1}', 'kind': kind,
+                'change': 'added' if added else 'removed',
+                'donor_line': row['new_line'] if added else row['old_line'],
+                'source': text,
+                **({'old_context': removed} if added and removed else {}),
+                **({'rollout_flag': flag[1]} if flag else {}),
+            })
+    return obligations
+
+
+def _lexically_matched(row):
+    return ((row.get('match') or '').startswith(LEXICAL_MATCHES)
+            or any(_lexically_matched(site) for site in row.get('site_evidence', [])))
+
+
+def _require_inline_review(agent, claims):
+    donors = {hunk['id']: hunk for hunk in agent._current_hunks}
+    for claim in claims:
+        evidence = claim.get('target_evidence') or {}
+        if claim['id'] not in donors:
+            continue
+        path = donors[claim['id']].get('path', '')
+        if Path(path).suffix not in INLINE_LANGUAGES:
+            continue
+        obligations = _donor_obligations(donors[claim['id']]['patch'])
+        if not obligations:
+            continue
+        mappings = [target for target in agent.mapping_plan.targets(agent.mapping_repository, unit_id=claim['id'])
+                    if target['action'] == 'edit' and target['status'] == 'AFFECTED']
+        inline = [row for mapping, row in zip(mappings, evidence.get('regions', []))
+                  if row.get('ok') and _lexically_matched(row)
+                  and not row.get('control_flow_obligations') and not row.get('untouched_ceiling')
+                  and mapping.get('region_kind') not in ('imports', 'type_header', 'member_insertion', 'field')]
+        for row in inline:
+            row.update(ok=False, inline_donor_obligations=obligations, inline_review_peers=len(inline),
+                       error='candidate matches donor text but its substantive obligations require review')
+            evidence.update(ok=False, error=row['error'])
+
+
+def _rollout_absent(agent, flag, pin):
+    if not re.fullmatch('[0-9a-f]{40,64}', pin):
+        return False
+    cache = agent.__dict__.setdefault('_inline_rollout_absence', {})
+    key = (pin, flag)
+    if key not in cache:
+        from .discovery import read_git
+        import subprocess
+        try:
+            result = read_git(agent.repo, 'grep', '-q', '-F', '-w', '-e', flag.rsplit('::', 1)[-1], pin, '--',
+                              stage='identifier_search', check=False, timeout=15)
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            return False
+        cache[key] = result.returncode == 1  # A failed or truncated search is not absence.
+    return cache[key]
+
+
+def _inline_review_request(agent, region, hunks, obligations):
+    path = region['path']
+    baseline = agent._artifact_baseline_text(path)
+    candidate = agent.worktree / path
+    if (baseline is None or candidate.is_symlink() or not candidate.is_file()
+            or candidate.stat().st_size > 4 * 1024 * 1024):
+        return None
+    low, high = region['line_start'], region['line_end']
+    edits = [line for hunk in hunks if hunk['path'] == path
+             for first, last, lines in _substantive_lines(hunk['patch'])
+             if low <= first <= last <= high for line in lines]
+    added = sorted({line['new_line'] for line in edits if line['marker'] == '+'})
+    removed = sorted({line['old_line'] for line in edits if line['marker'] == '-'})
+    if not (added or removed):
+        return None
+    baseline_lines = baseline.splitlines()
+    candidate_lines = candidate.read_text().splitlines()
+    # Diff line numbers are on different sides. Include exact candidate hunk
+    # context, including the post-deletion continuation when only code was removed.
+    windows = [h for unit in hunks if unit['path'] == path for h in text_hunks(unit['patch'])
+               if h['old_start'] <= high and h['old_start'] + h['old_count'] >= low]
+    if not windows:
+        return None
+    first = max(1, min(h['new_start'] for h in windows))
+    last = min(len(candidate_lines), max(h['new_start'] + h['new_count'] - 1 for h in windows))
+    if high - low > 350 or last - first > 350 or last < first:
+        return None
+    pin = agent.mapping_plan.data()['targets'][agent.mapping_repository]
+    adaptations = [o['id'] for o in obligations if o.get('rollout_flag') and
+                   _rollout_absent(agent, o['rollout_flag'], pin)]
+    return {'kind': 'inline_donor_obligations', 'pin': pin,
+            'baseline': {'first_line': low, 'last_line': high,
+                         'excerpt': '\n'.join(baseline_lines[low - 1:high])},
+            'candidate': {'first_line': first, 'last_line': last,
+                          'excerpt': '\n'.join(candidate_lines[first - 1:last])},
+            'candidate_lines': added, 'removed_baseline_lines': removed,
+            'donor_obligations': obligations, 'possible_rollout_adaptations': adaptations}
+
+
+def _inline_obligation_issues(row, request):
+    expected = {item['id'] for item in request['donor_obligations']}
+    supplied = row.get('donor_obligations') or []
+    if len(supplied) != len(expected) or {item['id'] for item in supplied} != expected:
+        return [{'id': ident, 'verdict': 'UNRESOLVED', 'reason': 'missing independent obligation verdict'}
+                for ident in sorted(expected)]
+    gaps = []
+    for item in supplied:
+        candidate, baseline = set(item['candidate_lines']), set(item['baseline_lines'])
+        limits = request['candidate']
+        baseline_limits = request['baseline']
+        grounded = (all(limits['first_line'] <= n <= limits['last_line'] for n in candidate)
+                    and all(baseline_limits['first_line'] <= n <= baseline_limits['last_line'] for n in baseline))
+        if item['verdict'] in ('MISSING', 'UNRESOLVED'):
+            gaps.append(item)
+        elif item['verdict'] == 'OTHER_REGION':
+            if request.get('inline_review_peers', 0) < 2 or not item['reason'].strip():
+                gaps.append({**item, 'verdict': 'UNRESOLVED', 'reason': 'no other inline region can cover this obligation'})
+        elif item['verdict'] == 'TARGET_ADAPTED':
+            if (item['id'] not in request['possible_rollout_adaptations'] or not grounded
+                    or not baseline or not candidate or not item['reason'].strip()):
+                gaps.append({**item, 'verdict': 'UNRESOLVED', 'reason': 'rollout adaptation has no pinned proof'})
+        elif not grounded or not (candidate or baseline & set(request['removed_baseline_lines'])) or not item['reason'].strip():
+            gaps.append({**item, 'verdict': 'UNRESOLVED', 'reason': 'obligation has no cited source evidence'})
+    return gaps
+
+
 def _queue_review(requests, row, request):
     if len(requests) >= 16 or (
             len(json.dumps(request, ensure_ascii=False).encode()) > MAX_CONTEXT
@@ -736,6 +898,15 @@ def collect_regions(agent, claims, candidate_patch):
         mappings = [row for row in edits if row['unit_id'] == claim['id']]
         for index, (region, row) in enumerate(zip(mappings, evidence.get('regions', [])), 1):
             row['mapping'] = region
+            if obligations := row.get('inline_donor_obligations'):
+                detail = _inline_review_request(agent, region, hunks, obligations)
+                if detail:
+                    _queue_review(requests, row, {'id': f"{claim['id']}:{index}", 'mapping': region,
+                        'invariant': units[claim['id']]['invariant'], 'donor_patch': donors[claim['id']]['patch'],
+                        'inline_review_peers': row['inline_review_peers'], **detail})
+                else:
+                    row['error'] = 'donor obligations require bounded pinned source and an exact candidate edit'
+                continue
             if row['ok'] or 'site_binding' in row or 'site_evidence' in row:
                 continue  # Keep exact donor-site contradictions authoritative.
             if mixed := row.get('mixed_java_blocks'):
@@ -942,6 +1113,20 @@ def _review_response(result, schema, request_ids, obligation_ids=()):
 
 
 _REVIEW_BY_KIND = {
+    'inline_donor_obligations': """For inline_donor_obligations, return one donor_obligations
+entry for every supplied obligation ID. Evaluate each change in the mapped operation, including
+its predicate, ordering, actual state/receiver, observable effect and exit paths. Verify behavior
+against the pinned old and candidate source. Quoting a changed line or matching donor text is
+insufficient. For COVERED cite source lines proving the behavior. Use baseline_lines for a
+proven removal. Mark a demonstrably missing change MISSING and uncertain behavior UNRESOLVED.
+Only IDs listed in possible_rollout_adaptations may be TARGET_ADAPTED. The flag is absent in the
+pinned target project. Cite old and candidate lines showing that the target route implements
+the guarding behavior without the rollout switch. All other guard and effect obligations remain
+required. If several inline regions are listed for the same hunk, use OTHER_REGION only
+when this obligation belongs wholly to a different mapped region, and explain why. The controller
+requires at least one evidenced verdict for each ID across the regions. If any obligation is
+MISSING or UNRESOLVED the region verdict must be UNRESOLVED.
+For an otherwise COVERED region cite at least one listed candidate_line or removed_baseline_line.""",
     'target_behavior_absence': """Verify the omission against the donor change, pinned read dependencies and
 the selected edit regions. For a whole unit, determine whether any target behavior still needs the
 donor protection. For a required fault unit, reconcile any omission with the grounded case target
@@ -1038,6 +1223,8 @@ def _candidate_citation_policy(request):
                 for n in proof['required_candidate_lines']}, True
     if kind == 'direct_edit':
         return set(request['added_executable_lines']), False
+    if kind == 'inline_donor_obligations':
+        return set(request['candidate_lines']), False
     if kind == 'mixed_java_blocks':
         return set(request['candidate_lines']), True
     if kind == 'import_edit':
@@ -1058,7 +1245,7 @@ def _review_citation_issues(rows, requests):
         kind = request['kind']
         allowed, exact = _candidate_citation_policy(request)
         cited = set(row['candidate_lines'])
-        removed = set(row.get('removed_baseline_lines') or []) if kind == 'cpp_equivalent_direct_edit' else set()
+        removed = set(row.get('removed_baseline_lines') or []) if kind in ('cpp_equivalent_direct_edit', 'inline_donor_obligations') else set()
         allowed_removals = set(request.get('removed_baseline_lines', []))
         missing_evidence = kind in ('conditional_java_effect', 'mixed_java_blocks') and (not allowed or not row['reason'].strip())
         valid = not (cited - allowed or removed - allowed_removals)
@@ -1072,6 +1259,8 @@ def _review_citation_issues(rows, requests):
             invalid_absence = set(indices) - allowed_absence
             missing_evidence = not (indices and row['reason'].strip() and allowed_absence)
             valid = valid and not invalid_absence
+        if kind == 'inline_donor_obligations':
+            missing_evidence = bool(_inline_obligation_issues(row, request))
         if kind == 'field_lifecycle':
             from .java_field_coverage import ROLES, receiver_key
             uses = request['state_uses']
@@ -1133,7 +1322,10 @@ def _repair_review_citations(runtime, rows, requests):
             reason = ('mapped coverage review cites ungrounded candidate lines for ' if citation_error else
                       'mapped coverage review lacks required semantic evidence for ')
         replacements.setdefault(ident, {'id': ident, 'verdict': 'UNRESOLVED', 'candidate_lines': [],
-            'citation_error': citation_error, 'citation_diagnostic': issue, 'reason': reason + ident})
+            'citation_error': citation_error, 'citation_diagnostic': issue, 'reason': reason + ident,
+            **({'donor_obligations': next((row.get('donor_obligations', []) for row in rows
+                                            if row['id'] == ident), [])}
+               if requests[ident]['kind'] == 'inline_donor_obligations' else {})})
     return [replacements.get(row['id'], row) for row in rows]
 
 
@@ -1171,7 +1363,7 @@ def _review(agent, requests, candidate_patch, contract=()):
     scope = agent.model_scope(read_only=True)
     by_id = {request['id']: request for request in requests}
     cpp_regions = sum(r['kind'] == 'cpp_equivalent_direct_edit' for r in requests)
-    pinned_review = any(r['kind'] in ('conditional_java_effect', 'target_behavior_absence')
+    pinned_review = any(r['kind'] in ('conditional_java_effect', 'target_behavior_absence', 'inline_donor_obligations')
                              for r in requests)
     if (contract or cpp_regions or pinned_review) and scope is not None:
         from dataclasses import replace
@@ -1282,10 +1474,12 @@ def _reconsider_locations(agent, unit_id, request, result):
 
 
 def review_regions(agent, claims, candidate_patch):
-    pending = [claim for claim in claims if claim.get('target_evidence', {}).get('ok') is False]
     if not candidate_patch or not agent.mapping_plan:
         return
     contract = agent.mapping_plan.data().get('repair_contract', [])
+    if not contract:
+        _require_inline_review(agent, claims)
+    pending = [claim for claim in claims if claim.get('target_evidence', {}).get('ok') is False]
     if not pending and not contract:
         return
     requests = collect_regions(agent, pending, candidate_patch) if pending else []
@@ -1309,6 +1503,13 @@ def review_regions(agent, claims, candidate_patch):
             if result is None:
                 row['error'] = 'mapped coverage review exceeds its bounded source window'
             else:
+                request = by_id[row['coverage_request']]
+                if request['kind'] == 'inline_donor_obligations':
+                    gaps = _inline_obligation_issues(result, request)
+                    if gaps:
+                        row['donor_obligation_gaps'] = gaps
+                        result = {**result, 'verdict': 'UNRESOLVED', 'reason': '; '.join(
+                            f"donor obligation {gap['id']} {gap['verdict']}: {gap['reason']}" for gap in gaps)}
                 row['review'] = result
                 row.update(ok=result['verdict'] == 'COVERED',
                            error=None if result['verdict'] == 'COVERED' else result['reason'])
@@ -1336,4 +1537,14 @@ def review_regions(agent, claims, candidate_patch):
                 if r.get('untouched_ceiling'):
                     r.update(ok=True, error=None, match='untouched candidate ceiling region')
         if all(r['ok'] for r in regions):
-            evidence.update(ok=True, error=None, match='evidence in every grounded mapping region')
+            inline = [r for r in regions if r.get('inline_donor_obligations')]
+            covered = {obligation['id'] for r in inline for obligation in r['review']['donor_obligations']
+                       if obligation['verdict'] in ('COVERED', 'TARGET_ADAPTED')}
+            expected = {obligation['id'] for r in inline for obligation in r['inline_donor_obligations']}
+            if expected - covered:
+                gaps = [{'id': ident, 'verdict': 'UNRESOLVED', 'reason': 'no mapped region established this obligation'}
+                        for ident in sorted(expected - covered)]
+                evidence.update(donor_obligation_gaps=gaps, error='unproven donor obligations in mapped regions: '
+                                + ', '.join(gap['id'] for gap in gaps))
+            else:
+                evidence.update(ok=True, error=None, match='evidence in every grounded mapping region')
