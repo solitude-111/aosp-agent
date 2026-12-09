@@ -86,6 +86,20 @@ class ValidationPlanTest(unittest.TestCase):
                 else:
                     self.assertEqual(checks, [])
 
+    def test_unrelated_opaque_metadata_preserves_known_test_source_roles(self):
+        files = {
+            'native/Android.bp': 'cc_test {name: "native_test", srcs: ["Test.cpp"]}',
+            'java/Android.bp': 'android_robolectric_test {name: "java_test", srcs: ["Test.java"]}',
+            'other/Android.bp': 'unrecognized = missing_variable',
+            'native/Test.cpp': '',
+            'java/Test.java': '',
+        }
+        repo = Blobs(files)
+        changed = ['native/Test.cpp', 'java/Test.java']
+        self.assertEqual(discover_build(repo, changed)['test_only_paths'], sorted(changed))
+        repo = Blobs({**files, 'Android.bp': 'unrecognized = missing_variable'})
+        self.assertEqual(discover_build(repo, changed)['test_only_paths'], [])
+
     def test_build_plan_separates_test_header_and_build_description_paths(self):
         repo = Blobs({'Android.bp': 'java_library {name: "production", srcs: ["A.java"]}\n'
                                    'java_test {name: "suite", srcs: ["Test.java"]}'})

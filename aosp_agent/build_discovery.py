@@ -12,9 +12,10 @@ from .blueprint_glob import glob_matches
 from .build_metadata import load_metadata
 
 BUILDABLE = {'java_library', 'java_library_static', 'java_library_host', 'java_test', 'java_test_host',
-             'android_library', 'android_app', 'android_test', 'cc_library', 'cc_library_static',
+             'android_library', 'android_app', 'android_test', 'android_robolectric_test',
+             'cc_library', 'cc_library_static',
              'cc_library_shared', 'cc_binary', 'cc_test', 'rust_library', 'rust_binary'}
-TEST_MODULES = {'java_test', 'java_test_host', 'android_test', 'cc_test'}
+TEST_MODULES = {'java_test', 'java_test_host', 'android_test', 'android_robolectric_test', 'cc_test'}
 CONDITIONAL = {'arch', 'target', 'product_variables', 'soong_config_variables'}
 SOURCE_PROPERTIES = {'srcs', 'exclude_srcs', 'defaults', 'enabled', 'manifest'}
 
@@ -149,7 +150,15 @@ def discover_build(repo, paths, limit=2000):
     unresolved = [dict(issue) for issue in issues if 'kind' not in issue
                   or issue['kind'] in BUILDABLE | {'filegroup'} or issue['kind'].endswith('_defaults')
                   or issue.get('source_bearing')]
-    uncertain_production = set(paths) if unresolved else set()
+    uncertain_production = set()
+    for issue in unresolved:
+        # Paths underneath opaque metadata can have local consumers. Parsed
+        # modules elsewhere are still checked by could_consume, including
+        # references to unknown defaults or filegroups.
+        directory = PurePosixPath(issue['path']).parent if issue.get('path') else None
+        if issue.get('kind') not in TEST_MODULES:
+            uncertain_production.update(path for path in paths
+                                        if directory is None or directory in PurePosixPath(path).parents)
 
     def report_issue(module, exc, affected):
         if module['kind'] not in TEST_MODULES:

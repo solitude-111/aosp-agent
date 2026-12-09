@@ -93,29 +93,98 @@ def build_path_kind(path, test_paths=()):
     return 'test_source' if path in test_paths else 'production_source'
 
 
-def _commands_using(command, programs):
+def _command_segments(command):
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|()')
         lexer.whitespace_split = True
         segments, current = [], []
         for token in lexer:
             if token in ('&&', '||', ';', '|', '(', ')'):
-                segments.append(current); current = []
+                if current:
+                    segments.append(current)
+                    current = []
             else:
                 current.append(token)
-        segments.append(current)
+        if current:
+            segments.append(current)
+        return segments
     except ValueError:
         return []
-    selected = []
-    for segment in segments:
+
+
+def _commands_using(command, programs):
+    for segment in _command_segments(command):
         offset = 0
         while offset < len(segment) and re.match(r'[A-Za-z_][A-Za-z0-9_]*=', segment[offset]):
             offset += 1
-        # Do not treat compiler names in echo arguments or a different shell
-        # command as proof this source was supplied to the compiler.
+        # Only arguments of the selected executable can name its source.
         if offset < len(segment) and Path(segment[offset]).name in programs:
-            selected.append(segment[offset:])
-    return selected
+            yield segment[offset:]
+
+
+def _ninja_explicit_inputs(text):
+    lines = text.splitlines()
+    if len(lines) < 2 or not lines[1].startswith('  input: '):
+        return []
+    inputs = []
+    for line in lines[2:]:
+        if not line.startswith('    ') or line.strip().startswith('|'):
+            break
+        inputs.append(line.strip())
+    return inputs
+
+
+def _soong_java_response(command, output, root):
+    """Identify the retained input list of a known Soong Java-family action."""
+    rsp = Path(str(output) + '.rsp')
+
+    def path_is(value, expected):
+        return _artifact_path(root, value) == expected
+
+    def flag_values(tokens, flag):
+        return [value for option, value in zip(tokens, tokens[1:]) if option == flag]
+
+    segments = _command_segments(command)
+    for index, tokens in enumerate(segments):
+        program = Path(tokens[0]).name
+        if (program == 'then' and len(tokens) >= 4 and index >= 2 and index + 1 < len(segments)
+                and Path(tokens[1]).name == 'soong_javac_wrapper' and Path(tokens[2]).name == 'javac'
+                and segments[index + 1] == ['fi']):
+            # Soong's conditional wrapper has two exact input lists. The
+            # srcjar list is recreated by zipsync and removed after compilation.
+            response_args = [arg[1:] for arg in tokens[3:] if arg.startswith('@')]
+            guards = segments[index - 2:index]
+            if len(response_args) != 2 or any(len(guard) != size for guard, size in zip(guards, (5, 4))):
+                continue
+            transient = _artifact_path(root, response_args[1])
+            if (guards[0][:3] != ['if', '[', '-s'] or guards[1][:2] != ['[', '-s']
+                    or guards[0][-1] != ']' or guards[1][-1] != ']'
+                    or not path_is(guards[0][3], transient) or not path_is(guards[1][2], rsp)
+                    or not path_is(response_args[0], rsp) or transient.name != 'list'
+                    or not transient.is_relative_to(output.parent)
+                    or not any(len(action) == 3 and action[:2] == ['rm', '-rf']
+                               and path_is(action[2], transient.parent) for action in segments[index + 2:])):
+                continue
+            return rsp, True
+        if program == 'java':
+            jars = flag_values(tokens, '-jar')
+            outputs = flag_values(tokens, '--output')
+            lists = flag_values(tokens, '--sources')
+            if (len(jars) == len(outputs) == len(lists) == 1 and Path(jars[0]).name == 'turbine.jar'
+                    and path_is(outputs[0], Path(str(output) + '.tmp'))
+                    and lists[0].startswith('@') and path_is(lists[0][1:], rsp)):
+                return rsp, False
+        if program == 'gen-kotlin-build-file.py' and index + 1 < len(segments):
+            lists = flag_values(tokens, '--srcs')
+            build_files = flag_values(tokens, '--out')
+            compiler = segments[index + 1]
+            if (len(lists) == 2 and path_is(lists[0], rsp) and len(build_files) == 1
+                    and Path(compiler[0]).name == 'kotlinc'
+                    and any(arg.startswith('-Xbuild-file=') and
+                            path_is(arg.split('=', 1)[1], _artifact_path(root, build_files[0]))
+                            for arg in compiler[1:])):
+                return rsp, True
+    return None
 
 
 def _action_input(command, source, root, output_root, programs):
@@ -434,6 +503,24 @@ def collect_ninja_coverage(identity, config, ninja_file, changed_paths, run_dir,
                     explanation = 'The exact header dependency was not bound to an eligible native compile action.'
                 else:
                     matches, responses, explanation = _source_in_command(command, compiler_input, root, output_root)
+                    response, compiles_bodies = (_soong_java_response(command, artifact, root) or (None, False)
+                                                 if module and eligible else (None, False))
+                    if response and for_discovery:
+                        # The RSP is materialized by a build, not by m nothing.
+                        # Ask the same graph for the output's explicit inputs.
+                        if calls < max_queries or ('query', node) in cache:
+                            edges, issue = tool('query', node)
+                            matches = bool(edges and issue is None and any(
+                                _artifact_path(root, path) == _artifact_path(root, compiler_input)
+                                for path in _ninja_explicit_inputs(edges)))
+                            note(entry, issue)
+                        else:
+                            matches = False
+                        responses = []
+                        explanation = 'No exact explicit input was found for this scheduled Soong action.'
+                    elif compiles_bodies:
+                        matches, responses, explanation = _input_tokens(
+                            ['@' + str(response)], compiler_input, root, output_root)
                 if (matches and module and eligible
                         and (entry['kind'] == 'test_source' or module['module'] not in test_modules)):
                     entry['actions'].append({**module,

@@ -52,6 +52,59 @@ class BuildGraphTest(unittest.TestCase):
             self.assertTrue(action['generators'][0]['executed_in_this_validation'])
             self.assertEqual(action['module'], 'demo')
 
+    def test_soong_java_discovery_and_file_credit_have_distinct_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            output = root / 'out'
+            artifact = output / 'soong/.intermediates/repo/demo/android_common/javac/demo.jar'
+            artifact.parent.mkdir(parents=True)
+            artifact.touch()
+            graph = output / 'build.ninja'
+            graph.touch()
+            rsp = Path(str(artifact) + '.rsp')
+            transient = artifact.parent / 'srcjars/list'
+            javac = (f'(if [ -s {transient} ] || [ -s {rsp} ] ; then '
+                     f'soong_javac_wrapper javac @{rsp} @{transient} ; fi ) && rm -rf {transient.parent}')
+            kotlin_build = artifact.parent / 'kotlinc-build.xml'
+            kotlinc = (f'gen-kotlin-build-file.py --srcs {rsp} --srcs {transient} --out {kotlin_build} '
+                       f'&& kotlinc -Xbuild-file={kotlin_build}')
+            turbine = f'java -jar turbine.jar --output {artifact}.tmp --sources @{rsp}'
+            identity = {'environment_id': 'env', 'source_root': str(root)}
+            config = {'ninja': 'ninja', 'output_root': str(output), 'environment': {}, 'graph_timeout': 10}
+            receipt = {'environment_id': 'env', 'returncode': 0, 'validation_id': 'current'}
+            log = output / '.ninja_log'
+            log.write_text('# ninja log v5\n')
+            before = ninja_log_checkpoint(log)
+            with log.open('a') as stream:
+                stream.write(f'0\t1\t1\t{artifact}\t1234\n')
+
+            def collect(command, *, discovery=False):
+                def run(args, *unused, **options):
+                    if 'commands' in args:
+                        return command, '', 0
+                    if args[-1] == str(artifact):
+                        return f'{artifact}:\n  input: java\n    repo/A.java\n    | repo/B.java\n  outputs:\n', '', 0
+                    return f'{args[-1]}:\n  outputs:\n    {artifact}\n', '', 0
+
+                return collect_ninja_coverage(identity, config, graph, ['repo/A.java', 'repo/B.java'], root / 'results',
+                    build_receipt=receipt, before_log=before, for_discovery=discovery, max_depth=0, runner=run)
+
+            for command in (javac, kotlinc, turbine):
+                with self.subTest(command=command):
+                    planned = collect(command, discovery=True)
+                    self.assertEqual(planned['uncovered'], ['repo/B.java'])
+                    self.assertFalse(planned['files'][0]['actions'][0]['compile_credit'])
+                    self.assertEqual(collect(command)['uncovered'], ['repo/A.java', 'repo/B.java'])
+            rsp.write_text('repo/A.java')
+            for command in (javac, kotlinc):
+                evidence = collect(command)
+                self.assertEqual(evidence['uncovered'], ['repo/B.java'])
+                self.assertTrue(evidence['files'][0]['actions'][0]['compile_credit'])
+                self.assertEqual(evidence['files'][0]['actions'][0]['response_files'][0]['path'], str(rsp))
+            self.assertEqual(collect(turbine)['uncovered'], ['repo/A.java', 'repo/B.java'])
+            self.assertEqual(collect(f'echo soong_javac_wrapper javac @{rsp}')['uncovered'],
+                             ['repo/A.java', 'repo/B.java'])
+
     def test_actual_action_is_required_and_old_artifacts_do_not_verify_a_new_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve(); source = root / 'source'; output = root / 'out'
