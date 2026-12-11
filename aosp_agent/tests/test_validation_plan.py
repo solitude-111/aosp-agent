@@ -17,74 +17,33 @@ class Blobs:
 
 
 class ValidationPlanTest(unittest.TestCase):
-    def test_default_sources_and_link_conditions_preserve_direct_source_ownership(self):
-        repo = Blobs({
-            'Android.bp': 'cc_defaults {name: "base", srcs: ["Helper.cpp"], target: {vendor: {shared_libs: ["other"]}}}',
-            'app/Android.bp': 'cc_binary {name: "app", defaults: ["base"], srcs: ["main.cpp"], arch: {arm64: {cflags: ["-DARM"]}}}',
-        })
-        for path in ('app/main.cpp', 'app/Helper.cpp'):
-            with self.subTest(path=path):
-                plan = make_plan(repo, [], {}, [path], '', build_runner='/trusted/build')
-                self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'app'])
-        repo.files['app/Android.bp'] = repo.files['app/Android.bp'].replace('cflags: ["-DARM"]', 'exclude_srcs: ["main.cpp"]')
-        self.assertEqual(discover_build(repo, ['app/main.cpp'])['status'], 'UNRESOLVED')
+    def test_product_build_needs_no_module_ownership_or_build_file_reads(self):
+        class Unreadable:
+            head = 'fixed'
+            def read(self, path):
+                raise AssertionError(path)
+        for paths in (['src/Main.java'], ['tests/AppTest.java'], ['include/guard.h'], ['Android.bp']):
+            with self.subTest(paths=paths):
+                plan = make_plan(Unreadable(), [], {}, paths, '', build_runner='/trusted/build')
+                self.assertEqual(plan['checks'], [
+                    {'stage': 'android_module_build', 'argv': ['/trusted/build'], 'artifacts': []}])
 
-    def test_app_manifest_and_production_plus_test_sources_generate_complete_command(self):
-        repo = Blobs({'Android.bp': 'android_app {name: "app", srcs: ["A.java", ":generated"]}\n'
-                      'cc_test {name: "unit_test", srcs: ["test.cpp"]}\n'
-                      'genrule {name: "generated", out: ["Generated.java"]}\n'
-                      'custom_consumer {name: "unresolved", srcs: [":external"]}'})
-        plan = make_plan(repo, [], {}, ['AndroidManifest.xml', 'A.java', 'test.cpp'], '', build_runner='/trusted/build')
-        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'app', 'unit_test'])
-        self.assertEqual(plan['checks'][0]['coverage'], 'partial')
-        self.assertEqual(plan['build']['uncovered'], [])
+    def test_old_product_checks_coalesce_without_module_artifact_requirements(self):
+        checks = normalize_checks([
+            {'stage': 'android_module_build', 'argv': ['/opt/module-build-r760.sh', name],
+             'artifacts': ['out-artifacts/legacy.jar'], 'coverage': 'partial'} for name in ('a', 'b')])
+        self.assertEqual(checks, [{'stage': 'android_module_build', 'argv': ['/opt/module-build-r760.sh'],
+                                   'artifacts': []}])
 
-    def test_known_source_with_other_unresolved_consumers_can_compile_without_delivery_credit(self):
-        repo = Blobs({
-            'Android.bp': '''
-                filegroup {name: "excluded", srcs: ["src/Excluded.java"]}
-                filegroup {name: "java_srcs", srcs: ["src/**/*.java"], exclude_srcs: [":excluded"]}
-                genrule {name: "generated_java", out: ["Generated.java"]}
-                java_library_static {name: "main", srcs: [":generated_java", ":java_srcs"]}
-                java_genrule {name: "other", srcs: [":main"]}
-            ''',
-        })
-        plan = make_plan(repo, [], {}, ['src/A.java'], '', build_runner='/trusted/build')
-        self.assertEqual(plan['build']['status'], 'UNRESOLVED')
-        self.assertEqual(plan['build']['production_uncovered'], [])
-        self.assertEqual([i['module'] for i in plan['build']['unresolved_consumers']], ['other'])
-        self.assertEqual(plan['checks'][0]['partial_source'], 'static')
-        self.assertEqual(plan['checks'][0]['partial_reason'], 'unresolved_consumers')
-        check, = normalize_checks(plan['checks'])
-        self.assertNotIn('partial_source', check)  # Generic operator overrides cannot assert the provenance.
-        self.assertEqual(check['argv'], ['/trusted/build', 'main'])
-        self.assertEqual(check['coverage'], 'partial')
-        policy = validation_policy([{**check, 'covers': ['repo'], 'returncode': 0,
-                                     'build_receipt_verified': True}], ['repo'], expected_checks=1)
-        self.assertTrue(policy['all_configured_checks_passed'])
-        self.assertFalse(policy['satisfied'])
-        excluded = make_plan(repo, [], {}, ['src/Excluded.java'], '', build_runner='/trusted/build')
-        self.assertEqual(excluded['checks'], [])
-
-    def test_test_only_ownership_does_not_generate_production_build(self):
-        for production in ('', 'java_library {name: "production", srcs: ["A.java"], product_variables: {debuggable: {enabled: true}}}'):
-            with self.subTest(production=production):
-                repo = Blobs({'Android.bp': 'java_test {name: "unit_tests", srcs: ["A.java"]}\n' + production})
-                result = discover_build(repo, ['A.java'])
-                self.assertEqual(result['status'], 'UNRESOLVED')
-                self.assertEqual(result['uncovered'], [])
-                self.assertEqual(result['production_uncovered'], ['A.java'])
-                self.assertEqual(result['modules'][0]['role'], 'test')
-                if production:
-                    self.assertEqual(result['unresolved_consumers'][0]['module'], 'production')
-                checks = make_plan(repo, [], {}, ['A.java'], '', build_runner='/trusted/build')['checks']
-                if production:
-                    self.assertEqual(checks[0]['coverage'], 'partial')
-                    command = {**checks[0], 'returncode': 0, 'covers': ['repo'],
-                               'build_receipt_verified': True}
-                    self.assertFalse(validation_policy([command], ['repo'], expected_checks=1)['satisfied'])
-                else:
-                    self.assertEqual(checks, [])
+    def test_fresh_product_receipt_decides_build_even_with_historical_partial_metadata(self):
+        command = {'stage': 'android_module_build', 'build_scope': 'default_product', 'returncode': 0,
+                   'product_build_returncode': 0, 'coverage': 'partial', 'build_receipt_verified': True,
+                   'covers': ['repo']}
+        for changes, accepted in (({}, True), ({'build_receipt_verified': False}, False),
+                                  ({'product_build_returncode': 7}, False), ({'returncode': 119}, False)):
+            with self.subTest(changes=changes):
+                policy = validation_policy([{**command, **changes}], ['repo'], expected_checks=1)
+                self.assertEqual(policy['satisfied'], accepted)
 
     def test_unrelated_opaque_metadata_preserves_known_test_source_roles(self):
         files = {
@@ -99,26 +58,6 @@ class ValidationPlanTest(unittest.TestCase):
         self.assertEqual(discover_build(repo, changed)['test_only_paths'], sorted(changed))
         repo = Blobs({**files, 'Android.bp': 'unrecognized = missing_variable'})
         self.assertEqual(discover_build(repo, changed)['test_only_paths'], [])
-
-    def test_build_plan_separates_test_header_and_build_description_paths(self):
-        repo = Blobs({'Android.bp': 'java_library {name: "production", srcs: ["A.java"]}\n'
-                                   'java_test {name: "suite", srcs: ["Test.java"]}'})
-        plan = make_plan(repo, [], {}, ['A.java', 'Test.java', 'guard.h', 'Android.bp'], '',
-                         build_runner='/trusted/build')
-        self.assertEqual(plan['build']['path_kinds'], {'A.java': 'production_source',
-            'Test.java': 'test_source', 'guard.h': 'header', 'Android.bp': 'build_description'})
-        self.assertEqual(plan['build']['graph_lookup'], ['guard.h'])
-        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'production', 'suite'])
-        self.assertNotIn('coverage', plan['checks'][0])
-
-    def test_cross_project_defaults_keep_direct_sources_as_graph_hints(self):
-        repo = Blobs({'Android.bp': 'android_app {name: "app", defaults: ["external_defaults"], '
-                                   'srcs: ["src/*.java"]}'})
-        build = make_plan(repo, [], {}, ['src/A.java', 'other/B.java'], '', build_runner='/trusted/build')
-        self.assertEqual(build['checks'], [])
-        self.assertEqual(build['build']['defaults_discovery_hints'], {'app': ['src/A.java']})
-        self.assertEqual(build['build']['graph_lookup'], ['other/B.java', 'src/A.java'])
-        self.assertEqual(build['build']['production_uncovered'], ['other/B.java', 'src/A.java'])
 
     def test_unresolved_possible_consumer_cannot_be_hidden_by_resolved_one(self):
         repo = Blobs({'Android.bp': 'java_library {name: "simple", srcs: ["A.java"]}\n'
@@ -186,7 +125,7 @@ class ValidationPlanTest(unittest.TestCase):
         self.assertEqual(result['uncovered'], ['B.java'])
         self.assertEqual(discover_build(repo, ['A.java'], limit=0)['status'], 'UNRESOLVED')
         plan = make_plan(repo, [], {}, ['A.java', 'B.java'], '', build_runner='/trusted/build')
-        self.assertEqual(plan['checks'], [])
+        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build'])
 
     def test_source_contract_uses_only_novel_donor_additions_with_coordinates(self):
         before = 'void accept() {\n  contextToken();\n  oldToken();\n}\n'
@@ -196,7 +135,7 @@ class ValidationPlanTest(unittest.TestCase):
         repo = Blobs({'Old.java': before, 'Android.bp': 'java_library {name: "client", srcs: ["Old.java"]}'})
         plan = make_plan(repo, units, {units[0]['id']: ['Old.java']}, ['Old.java'], patch,
                          build_runner='/trusted/build')
-        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'client'])
+        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build'])
         self.assertEqual(len(plan['checks']), 1)
         self.assertEqual(plan['provenance'][0]['terms'], ['newGuard'])
         self.assertEqual(plan['provenance'][0]['status'], 'ADVISORY')

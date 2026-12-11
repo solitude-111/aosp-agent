@@ -51,7 +51,7 @@ def transaction(source_root, lock_path, command, env=None):
 
 
 def _single_transaction(source_root, lock_path, command, env=None, *,
-                        _lock_held=False, _check_only=False, _command_cwd=None):
+                        _lock_held=False, _check_only=False, _command_cwd=None, _bundle_result=None):
     env = dict(os.environ if env is None else env)
     required = ['PATCH_FILE', 'PATCH_SHA256', 'TARGET_REPO', 'TARGET_COMMIT', 'WORKTREE', 'RUN_DIR']
     values = {key: env.get('AOSP_AGENT_' + key) for key in required}
@@ -148,6 +148,8 @@ def _single_transaction(source_root, lock_path, command, env=None, *,
                 process = subprocess.Popen(command, cwd=_command_cwd or worktree,
                                            env=child_env, start_new_session=True, pass_fds=descriptors)
                 report['build_returncode'] = process.wait()
+                if _bundle_result is not None:
+                    _bundle_result['build_returncode'] = report['build_returncode']
         except BuildInterrupted as exc:
             report.update(build_returncode=130, error=str(exc))
         finally:
@@ -180,6 +182,8 @@ def _single_transaction(source_root, lock_path, command, env=None, *,
                 for sig, handler in old_handlers.items():
                     signal.signal(sig, handler)
         if report['restore'] != 'PASS':
+            if _bundle_result is not None:
+                _bundle_result['restore_failed'] = True
             print('RESTORE_VERIFICATION_FAILED', flush=True)
             return 119
         print('RESTORE_VERIFIED_OK', flush=True)
@@ -268,18 +272,20 @@ def bundle_transaction(source_root, lock_path, command, env):
         def enter(number):
             nested = (lambda: enter(number + 1)) if number + 1 < len(contracts) else command
             return _single_transaction(root, lock_path, nested, contracts[number],
-                                       _lock_held=True, _command_cwd=workspace)
+                                       _lock_held=True, _command_cwd=workspace, _bundle_result=report)
         report['restore'] = 'PENDING'
         save()
         try:
-            report['build_returncode'] = enter(0)
+            transaction_rc = enter(0)
         except Exception as exc:
-            report.update(build_returncode=120, error=str(exc))
+            transaction_rc = 120
+            report['error'] = str(exc)
         finally:
             report['after'] = {key: state(path) for key, path in seen.items()}
-            report['restore'] = 'PASS' if report['after'] == report['before'] else 'FAIL'
+            restored = not report.get('restore_failed') and report['after'] == report['before']
+            report['restore'] = 'PASS' if restored else 'FAIL'
             save()
-        return report['build_returncode'] if report['restore'] == 'PASS' else 119
+        return transaction_rc if report['restore'] == 'PASS' else 119
 
 
 def main():

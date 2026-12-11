@@ -7,6 +7,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 
+def product_runner(path):
+    return PurePosixPath(path).name in ('module-build-r760.sh', 'r760-build-module.sh')
+
+
 @dataclass(frozen=True)
 class Case:
     cve: str
@@ -95,9 +99,15 @@ class Case:
             if PurePosixPath(tokens[0]).name in shell_tokens or shell_tokens.intersection(tokens[1:]):
                 raise ValueError(f"case {cve} must use argv validation commands, not a shell string")
             argv = tuple(str(token) for token in command)
+            # Old case files list module names and module artifacts for this runner.
+            product = stage == "android_module_build" and product_runner(argv[0])
+            if product:
+                if any(c['stage'] == stage and product_runner(c['argv'][0]) for c in checks):
+                    continue
+                argv, artifacts = argv[:1], []
             commands.append(argv)
             checks.append({"stage": stage, "argv": list(argv), "artifacts": artifacts,
-                           **({"coverage": "partial"} if isinstance(entry, dict)
+                           **({"coverage": "partial"} if not product and isinstance(entry, dict)
                               and entry.get("coverage") == "partial" else {})})
         repositories_raw = raw.get("repositories", [])
         if not isinstance(repositories_raw, list):

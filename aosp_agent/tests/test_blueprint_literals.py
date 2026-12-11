@@ -71,7 +71,7 @@ class BlueprintLiteralsTest(unittest.TestCase):
         self.assertEqual({m['path'] for m in result['metadata_inputs']}, set(repo.files))
         self.assertTrue(all(len(m['sha256']) == 64 for m in result['metadata_inputs']))
         plan = make_plan(repo, [], {}, ['A.java'], '', build_runner='/trusted/build')
-        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'main'])
+        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build'])
         self.assertFalse(plan['runtime_security_proven'])
 
     def test_undefined_variable_still_blocks_even_with_a_known_owner(self):
@@ -81,7 +81,7 @@ class BlueprintLiteralsTest(unittest.TestCase):
         self.assertEqual(result['status'], 'UNRESOLVED')
         self.assertEqual(result['production_uncovered'], [])
         self.assertIn('undefined Blueprint variable', result['unresolved_consumers'][0]['reason'])
-        self.assertEqual(make_plan(repo, [], {}, ['A.java'], '', build_runner='/trusted/build')['checks'], [])
+        self.assertEqual(make_plan(repo, [], {}, ['A.java'], '', build_runner='/trusted/build')['checks'][0]['argv'], ['/trusted/build'])
 
     def test_child_uses_parent_scope_but_paths_belong_to_consumer_directory(self):
         repo = Blobs({'Android.bp': 'sources = ["A.java"]\njava_library {name: "root", srcs: sources}',
@@ -132,10 +132,10 @@ class BlueprintLiteralsTest(unittest.TestCase):
             'nested.bp': 'filegroup {name: "shared", srcs: fragment_sources}',
             'app/Android.bp': 'java_library {name: "main", srcs: [":shared"]}',
         })
-        plan = make_plan(repo, [], {}, ['src/A.java'], '', build_runner='/trusted/build')
-        self.assertEqual(plan['build']['status'], 'RESOLVED')
-        self.assertEqual(plan['checks'][0]['argv'], ['/trusted/build', 'main'])
-        self.assertEqual({row['path'] for row in plan['build']['metadata_inputs']}, set(repo.files))
+        build = discover_build(repo, ['src/A.java'])
+        self.assertEqual(build['status'], 'RESOLVED')
+        self.assertEqual([m['name'] for m in build['modules']], ['main'])
+        self.assertEqual({row['path'] for row in build['metadata_inputs']}, set(repo.files))
         self.assertEqual(discover_build(repo, ['src/A.java'], limit=3)['issues'],
                          [{'reason': 'build file scan limit exceeded'}])
         repo.files['app/Android.bp'] += '\nother = fragment_sources'
@@ -163,9 +163,7 @@ class BlueprintLiteralsTest(unittest.TestCase):
             with self.subTest(root=root, fragment=fragment):
                 repo = Blobs({'Android.bp': root + '\njava_library {name: "main", srcs: ["A.java"]}',
                               'fragment.bp': fragment})
-                plan = make_plan(repo, [], {}, ['A.java'], '', build_runner='/trusted/build')
-                self.assertEqual(plan['build']['status'], 'UNRESOLVED')
-                self.assertEqual(plan['checks'], [])
+                self.assertEqual(discover_build(repo, ['A.java'])['status'], 'UNRESOLVED')
 
     def test_expression_resource_limits_reject_expansion_and_deep_nesting(self):
         expanded = 'v0 = ["A.java"]\n' + '\n'.join(f'v{i} = v{i-1} + v{i-1}' for i in range(1, 30))

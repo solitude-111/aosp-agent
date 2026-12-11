@@ -50,6 +50,8 @@ def _build(record):
     module_checks = {}
     if module_bound and module_policy.get('module_build') == 'PASS':
         module_checks = {'module_build': 'PASS', 'file_coverage': module_policy['file_coverage']}
+    if bound and evidence.get('policy', {}).get('product_build') in ('PASS', 'FAIL'):
+        module_checks['product_build'] = evidence['policy']['product_build']
     return {**module_checks, 'status': ('PASS' if sufficient else 'FAIL' if evidence.get('status') == 'FAIL'
                        else 'NOT_REQUESTED' if evidence.get('status') == 'NOT_REQUESTED' else 'INCOMPLETE'),
             'evidence_status': evidence.get('status', 'NOT_RUN'), 'candidate_bound': bound,

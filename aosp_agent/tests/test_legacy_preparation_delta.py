@@ -165,6 +165,31 @@ class LegacyPreparationDeltaTest(TestCase):
             materialize.assert_not_called()
             commands.assert_not_called()
 
+    def test_product_builds_reuse_warm_output_without_leaking_previous_candidate(self):
+        with prepared_fixture() as (_, manager, prepared, pins, _, repos):
+            output = Path(manager.config['build']['output_root'])
+            (output / 'warm').write_text('base')
+            for _ in range(2):
+                with prepared.validation_view(pins, product_build=True) as environment:
+                    self.assertTrue(environment['reused_parent_output'])
+                    self.assertEqual((output / 'warm').read_text(), 'base')
+                    self.assertFalse((repos['unrelated'] / 'marker').exists())
+                    (output / 'warm').write_text('candidate')
+                    (repos['unrelated'] / 'marker').touch()
+                self.assertFalse((Path(environment['output_layer']) / 'upper').exists())
+                self.assertEqual((output / 'warm').read_text(), 'base')
+
+    def test_product_on_different_checkout_does_not_reuse_other_targets_output(self):
+        with prepared_fixture(complete=False) as (_, manager, prepared, pins, alternate, repos):
+            git(repos['dependency'], 'checkout', '--detach', alternate)
+            prepared.materialize_all()
+            self.assertFalse(prepared.environment['matches_checkout_at_entry'])
+            output = Path(manager.config['build']['output_root'])
+            (output / 'wrong-version').touch()
+            with prepared.validation_view(pins, product_build=True) as environment:
+                self.assertFalse(environment['reused_parent_output'])
+                self.assertFalse((output / 'wrong-version').exists())
+
     def test_incomplete_inactive_or_inconsistent_parent_blocks_without_fallback(self):
         for invalid in ('not_materialized', 'missing_hash', 'inactive', 'pin_mismatch'):
             with self.subTest(invalid=invalid), prepared_fixture() as (_, manager, prepared, pins, alternate, _repos):

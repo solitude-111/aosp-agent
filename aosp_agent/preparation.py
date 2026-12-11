@@ -342,7 +342,7 @@ class PreparedCase:
                     'prepared parent mount identity changed')
 
     @contextmanager
-    def validation_view(self, validation_pins):
+    def validation_view(self, validation_pins, *, product_build=False):
         if set(validation_pins) != set(self.environment['project_pins']) or any(not SHA.fullmatch(v) for v in validation_pins.values()):
             raise PreparationError('VALIDATION_VECTOR_INVALID', 'validation view requires a complete fixed project vector')
         try:
@@ -354,11 +354,13 @@ class PreparedCase:
         # A prior derived upper may still contain overrides even for unchanged
         # projects. Only a fresh child layer may inherit the current parent.
         layer = Path(self.record['layer_root']) / ('validation-' + uuid.uuid4().hex)
+        reuse_output = product_build and not differences and self.environment.get('matches_checkout_at_entry') is True
+        layer.mkdir()  # Exclusive per validation, including retries.
         mounted = []
         try:
             self.manager._check_build_inventory(self)
             for root, name in self.manager._overlay_roots():
-                if name == 'source':
+                if name == 'source' or (reuse_output and name == 'output_root'):
                     self.manager.overlays.mount(root, layer / name)
                 else:
                     empty = layer / 'empty' / name
@@ -367,10 +369,12 @@ class PreparedCase:
                 mounted.append(root)
             for key in sorted(differences, key=lambda value: (value.count('/'), value)):
                 self.manager._materialize(replace(self.catalog.projects[key], revision=validation_pins[key]))
-            self.manager._manifest_files(self.record['frozen'].get('manifest_files', []))
+            if differences:
+                self.manager._manifest_files(self.record['frozen'].get('manifest_files', []))
             environment = {**self.environment, 'project_pins': dict(validation_pins),
                 'original_project_pins': dict(self.environment['project_pins']),
                 'validation_differences': differences,
+                'reused_parent_output': reuse_output,
                 'preparation_scope': 'active_parent_delta', 'parent_preparation_receipt': str(self.receipt_path),
                 'reused_projects': sorted(set(validation_pins) - set(differences)),
                 'materialized_projects': sorted(differences), 'output_layer': str(layer / 'output_root'),
@@ -380,8 +384,16 @@ class PreparedCase:
             yield environment
         finally:
             try:
-                for root in reversed(mounted): self.manager.overlays.unmount(root)
+                for root in reversed(mounted):
+                    self.manager.overlays.verify(root)
+                    self.manager.overlays.unmount(root)
                 self._require_materialized_legacy_parent()
+                if product_build:
+                    # Only this invocation owns the now-unmounted scratch layers.
+                    for _, name in self.manager._overlay_roots():
+                        upper = layer / name / 'upper'
+                        if upper.exists():
+                            shutil.rmtree(upper)
             except BaseException as exc:
                 raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'validation overlay did not restore') from exc
 
@@ -1178,7 +1190,7 @@ class PreparationManager:
         row_dir = Path(row_dir).resolve()
         layer = Path(self.config['isolation_root']) / hashlib.sha256(str(row_dir).encode()).hexdigest()
         pins = {project['key']: project['revision'] for project in frozen['projects']}
-        environment = {'manifest': frozen['provenance'], 'project_pins': pins,
+        environment = {'manifest': frozen['provenance'], 'project_pins': pins, 'matches_checkout_at_entry': True,
             'manifest_files': frozen.get('manifest_files', []),
             'source_root': self.config['source_root'], 'source_layer': str(layer / 'source'),
             'output_root': self.config.get('build', {}).get('output_root'),
@@ -1233,6 +1245,12 @@ class PreparationManager:
             if entry not in existing: alternate.write_text('\n'.join([*existing, entry]) + '\n')
         head = self._git(repo, 'rev-parse', '--verify', 'HEAD')
         if head.stdout.strip() != project.revision:
+            # Persist before switching. A resumed row must never borrow the
+            # physical checkout's warm output after changing a target pin.
+            if (self.active.environment.get('matches_checkout_at_entry')
+                    and project.revision == self.active.environment['project_pins'].get(project.key)):
+                self.active.environment['matches_checkout_at_entry'] = False
+                self.active.save()
             result = self._git(repo, 'switch', '--no-overwrite-ignore', '--detach', project.revision, timeout=120)
             if result.returncode: raise PreparationError('TARGET_CHECKOUT_FAILED', 'fixed isolated target could not be checked out: ' + project.key)
         if self._git(repo, 'rev-parse', 'HEAD').stdout.strip() != project.revision:

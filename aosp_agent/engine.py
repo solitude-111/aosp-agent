@@ -3085,7 +3085,8 @@ class AospBackportAgent(CausalityChecks):
         checks = self.case.validation_checks or tuple(
             {"stage": "configured", "argv": list(argv), "artifacts": []}
             for argv in self.case.validation)
-        from .verification_evidence import check_identity, archive_artifacts, successful_build_receipt, validation_policy
+        from .verification_evidence import check_identity, archive_artifacts, single_build_receipt, validation_policy
+        from .case import product_runner
         # Cache completed checks, never stage names (a stage may have several
         # commands, including commands not reached before an earlier failure).
         memory = self.record.get("verification_memory") or {}
@@ -3114,6 +3115,7 @@ class AospBackportAgent(CausalityChecks):
             archive_artifacts(check_spec, self.worktree, self.run_dir, invocation, number)
             nonce = f'{before}:{invocation}:{number}:{identity}'
             start = time.monotonic()
+            product = stage == 'android_module_build' and product_runner(argv[0])
             try:
                 verification_env = dict(base_env)
                 for key in ('AOSP_AGENT_PATCH_BUNDLE', 'AOSP_AGENT_BUNDLE_SHA256', 'AOSP_AGENT_ARTIFACT_DIR'):
@@ -3130,13 +3132,24 @@ class AospBackportAgent(CausalityChecks):
                     'AOSP_AGENT_PYTHON': sys.executable,
                     'AOSP_AGENT_VALIDATION_ID': nonce,
                 })
-                stdout, stderr, code = run_check(list(argv), self.worktree, verification_env)
+                from contextlib import nullcontext
+                from .controlled_build import standalone_product_audit
+                audit_source = standalone_product_audit(self.source_root, self.run_dir, verification_env) if product else nullcontext()
+                with audit_source:
+                    stdout, stderr, code = run_check(list(argv), self.worktree, verification_env)
             except subprocess.TimeoutExpired as exc:
                 stdout, stderr, code = _decoded(exc.stdout), "validation timed out after 1800 seconds", 124
             except OSError as exc:
                 stdout, stderr, code = "", str(exc), 127
-            build_receipt_verified = (stage == 'android_module_build' and code == 0 and successful_build_receipt(
-                    self.run_dir, nonce=nonce, patch_sha256=before, target_commit=target, target_repo=self.repo))
+            receipt = {}
+            if stage == 'android_module_build':
+                receipt = single_build_receipt(self.run_dir, nonce=nonce, patch_sha256=before,
+                                               target_commit=target, target_repo=self.repo)
+            build_receipt_verified = code == 0 and receipt.get('restore') == 'PASS' and receipt.get('build_returncode') == 0
+            product_evidence = {}
+            if product:
+                product_evidence = {'build_scope': 'default_product',
+                                    'product_build_returncode': receipt.get('build_returncode')}
             if stage == 'android_module_build' and code == 0 and not build_receipt_verified:
                 code = 125
                 stderr += '\nmissing fresh successful build/apply/restore receipt for this exact candidate'
@@ -3157,7 +3170,7 @@ class AospBackportAgent(CausalityChecks):
                             "stdout_log": stem + ".stdout", "stderr_log": stem + ".stderr",
                             "elapsed_seconds": round(time.monotonic() - start, 3), "artifacts": artifacts,
                             "check_id": identity, "validation_id": nonce,
-                            "covers": [self.case.repository], 'build_receipt_verified': build_receipt_verified,
+                            "covers": [self.case.repository], 'build_receipt_verified': build_receipt_verified, **product_evidence,
                             **({'coverage': 'partial'} if check_spec.get('coverage') == 'partial' else {})})
             if not code and cacheable:
                 completed[identity] = results[-1]

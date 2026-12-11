@@ -1,4 +1,5 @@
 """Controller-owned validation of the exact final multi-repository candidate."""
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -11,6 +12,45 @@ from .validation_plan import normalize_checks
 from .validation_process import run_check
 from .verification_evidence import validation_policy
 from .delivery import CANDIDATE_STATUSES, update_delivery
+
+
+def product_build_checks(checks, runner, repositories):
+    """Run the configured product builder once for the exact candidate bundle."""
+    from .build_environment import BuildEnvironmentBlocked
+    result = []
+    scheduled = False
+    for check in checks:
+        if check['stage'] != 'android_module_build':
+            result.append(check)
+            continue
+        if Path(check['argv'][0]).resolve() != Path(runner).resolve():
+            raise BuildEnvironmentBlocked('product build check differs from the configured runner')
+        if not scheduled:
+            result.append({'stage': 'android_module_build', 'argv': [str(runner)],
+                           'covers': list(repositories), 'artifacts': []})
+            scheduled = True
+    return result
+
+
+def _merge_configured_checks(generated, runner):
+    # Coalesce only the explicit module-runner interface with literal module
+    # names. Arbitrary configured commands are never concatenated heuristically.
+    merged = []
+    for check in generated:
+        mergeable = (runner and check['argv'][0] == str(runner)
+                     and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in check['argv'][1:]))
+        existing = next((c for c in merged if mergeable and c['argv'][0] == check['argv'][0]
+                         and c.get('coverage') == check.get('coverage')
+                         and c.get('partial_source') == check.get('partial_source')
+                         and c.get('partial_reason') == check.get('partial_reason')
+                         and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in c['argv'][1:])), None)
+        if existing:
+            existing['argv'] = [existing['argv'][0], *sorted(set(existing['argv'][1:] + check['argv'][1:]))]
+            existing['covers'] = sorted(set(existing['covers'] + check['covers']))
+            existing['artifacts'] = sorted(set(existing['artifacts'] + check['artifacts']))
+        else:
+            merged.append(check)
+    return merged
 
 
 def prepare_joint(controller, deferred):
@@ -29,24 +69,12 @@ def prepare_joint(controller, deferred):
                 raise ValueError('deferred build artifacts must use out-artifacts/; configure an explicit joint override')
             artifacts.append('joint-artifacts/' + artifact[len('out-artifacts/'):])
         generated.append({**check, 'artifacts': artifacts, 'covers': [key]})
-    # Coalesce only the explicit module-runner interface with literal module
-    # names. Arbitrary configured commands are never concatenated heuristically.
-    merged = []
-    for check in generated:
-        mergeable = (controller.build_runner and check['argv'][0] == str(controller.build_runner)
-                     and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in check['argv'][1:]))
-        existing = next((c for c in merged if mergeable and c['argv'][0] == check['argv'][0]
-                         and c.get('coverage') == check.get('coverage')
-                         and c.get('partial_source') == check.get('partial_source')
-                         and c.get('partial_reason') == check.get('partial_reason')
-                         and all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', arg) for arg in c['argv'][1:])), None)
-        if existing:
-            existing['argv'] = [existing['argv'][0], *sorted(set(existing['argv'][1:] + check['argv'][1:]))]
-            existing['covers'] = sorted(set(existing['covers'] + check['covers']))
-            existing['artifacts'] = sorted(set(existing['artifacts'] + check['artifacts']))
-        else:
-            merged.append(check)
-    checks = merged + [{**check, 'covers': keys} for check in overrides]
+    from .controlled_build import managed_build
+    explicit_checks = [{**check, 'covers': keys} for check in overrides]
+    if managed_build(controller) and controller.build_runner:
+        checks = product_build_checks(generated + explicit_checks, controller.build_runner, keys)
+    else:
+        checks = _merge_configured_checks(generated, controller.build_runner) + explicit_checks
     for check in checks:
         if any(not path.startswith('joint-artifacts/') for path in check.get('artifacts', [])):
             raise ValueError('joint check artifacts must be under joint-artifacts/')
@@ -101,11 +129,9 @@ def verify_joint(controller):
 def _verify_joint(controller, build=None):
     from .diff_engine import _write
     audit = build.audit if build is not None else controller._audit
-    checks = (build.refine_checks(controller.joint_plan['checks']) if build is not None
-              else controller.joint_plan['checks'])
+    checks = controller.joint_plan['checks']
     if build is not None:
-        _write(controller.run_dir / 'runtime-joint-validation-plan.json', {'checks': checks,
-            'environment_id': build.identity['environment_id'], 'scope': 'generated_build_graph'})
+        checks = product_build_checks(checks, build.config['runner'], controller.joint_plan['required_repositories'])
     if not checks:
         policy = validation_policy([], controller.joint_plan['required_repositories'], expected_checks=0)
         return {'status': 'NOT_CONFIGURED', 'sufficient_for_validated': False, 'commands': [],
@@ -115,7 +141,7 @@ def _verify_joint(controller, build=None):
     identity = hashlib.sha256(json.dumps(bundle, sort_keys=True).encode()).hexdigest()
     controller.record['candidate_bundle_sha256'] = identity
     path = controller.run_dir / 'joint-patch-bundle.json'
-    _write(path, build.validation_bundle(bundle) if build is not None else bundle)
+    _write(path, bundle)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     controller._protect(path)
     attempt = controller.record.get('joint_attempt', 0) + 1
@@ -150,26 +176,8 @@ def _verify_joint(controller, build=None):
         if artifact_root.is_symlink() or artifact_root.resolve() != artifact_root:
             raise RuntimeError('unsafe joint artifact directory')
         artifact_root.mkdir(exist_ok=True)
-        baseline, checkpoint = None, None
-        if build is not None and check['stage'] == 'android_module_build':
-            baseline, checkpoint, env = build.prepare_check(check)
-            if baseline['returncode']:
-                classification = baseline['classification']
-                result = {'status': 'BLOCKED', 'blocked_by': classification['status'],
-                    'baseline': baseline, 'bundle_sha256': digest, 'candidate_bundle_sha256': identity,
-                    'sufficient_for_validated': False, 'commands': results,
-                    'pause_batch': classification['pause_batch']}
-                controller.record.update(completion_blocked_by=classification['status'],
-                                         pause_batch=classification['pause_batch'])
-                _write(controller.run_dir / 'joint-verification.json', result)
-                return result
-        else:
-            env = _safe_env()
+        product = build is not None and check['stage'] == 'android_module_build'
         nonce = f'{digest}:{attempt}:{number}'
-        env.update(AOSP_AGENT_PATCH_BUNDLE=str(path), AOSP_AGENT_BUNDLE_SHA256=digest,
-                   AOSP_AGENT_WORKTREE=str(controller.workspace), AOSP_AGENT_RUN_DIR=str(controller.run_dir),
-                   AOSP_AGENT_ARTIFACT_DIR=str(controller.run_dir / 'joint-artifacts'),
-                   AOSP_AGENT_VALIDATION_ID=nonce, AOSP_AGENT_PYTHON=sys.executable)
         # Require outputs from this invocation; a prior successful artifact must
         # not make an incomplete retry look successful. Preserve it as evidence.
         for name in check.get('artifacts', []):
@@ -184,17 +192,24 @@ def _verify_joint(controller, build=None):
                 archive.parent.mkdir(parents=True, exist_ok=True)
                 artifact.rename(archive)
         started = time.monotonic()
-        try:
-            stdout, stderr, code = run_check(check['argv'], controller.workspace, env,
-                **({'timeout': build.config['baseline_timeout']} if baseline is not None else {}))
-        except OSError as exc:
-            stdout, stderr, code = '', str(exc), 127
+        with build.candidate_environment() if product else nullcontext(_safe_env()) as env:
+            env.update(AOSP_AGENT_PATCH_BUNDLE=str(path), AOSP_AGENT_BUNDLE_SHA256=digest,
+                       AOSP_AGENT_WORKTREE=str(controller.workspace), AOSP_AGENT_RUN_DIR=str(controller.run_dir),
+                       AOSP_AGENT_ARTIFACT_DIR=str(controller.run_dir / 'joint-artifacts'),
+                       AOSP_AGENT_VALIDATION_ID=nonce, AOSP_AGENT_PYTHON=sys.executable)
+            try:
+                stdout, stderr, code = run_check(check['argv'], controller.workspace, env,
+                    **({'timeout': build.config['baseline_timeout']} if product else {}))
+            except OSError as exc:
+                stdout, stderr, code = '', str(exc), 127
         build_receipt_verified, evidence = False, {}
         if check['stage'] == 'android_module_build':
             receipt = controller.run_dir / 'module-build-restore/bundle.json'
             try:
                 evidence = json.loads(receipt.read_text())
             except (OSError, ValueError):
+                evidence = {}
+            if not isinstance(evidence, dict):
                 evidence = {}
             build_receipt_verified = (evidence.get('bundle_sha256') == digest and evidence.get('validation_id') == nonce
                     and evidence.get('restore') == 'PASS' and evidence.get('build_returncode') == 0)
@@ -223,11 +238,16 @@ def _verify_joint(controller, build=None):
                         **({key: check[key] for key in ('coverage', 'partial_source', 'partial_reason',
                                                       'discovered_from_graph') if key in check}
                            if check.get('coverage') == 'partial' else {})}
-        if baseline is not None:
-            # Stale receipts cannot establish restoration for a failed invocation.
-            if evidence.get('validation_id') != nonce or evidence.get('bundle_sha256') != digest:
-                evidence = {}
-            command_result = build.finish_check(check, command_result, baseline, checkpoint, evidence)
+        if product:
+            fresh = evidence.get('validation_id') == nonce and evidence.get('bundle_sha256') == digest
+            raw_rc = evidence.get('build_returncode') if fresh else None
+            command_result.update(build_scope='default_product', product_build_returncode=raw_rc,
+                                  source_restoration=evidence.get('restore') if fresh else 'UNVERIFIED',
+                                  environment_id=build.identity['environment_id'])
+            if not fresh or evidence.get('restore') != 'PASS':
+                from .lifecycle import RecoveryBlocked
+                _write(controller.run_dir / 'candidate-restoration-blocked.json', command_result)
+                raise RecoveryBlocked('missing or unsuccessful restore receipt for this product build')
         results.append(command_result)
         audit()
         if candidate_bundle(controller) != bundle:
@@ -241,15 +261,10 @@ def _verify_joint(controller, build=None):
               'sufficient_for_validated': policy['satisfied'], 'policy': policy,
               'uncovered_repositories': policy['missing_build_repositories'],
               'scope': controller.joint_plan['scope'], 'runtime_security_proven': False}
-    blocked = next((c['classification'] for c in results if c['returncode']
-                    and c.get('classification') and not c['classification']['repair_candidate']), None)
-    if blocked:
-        result.update(status='BLOCKED', blocked_by=blocked['status'], pause_batch=blocked['pause_batch'])
-        controller.record.update(completion_blocked_by=blocked['status'], pause_batch=blocked['pause_batch'])
     if build is not None:
         derived = bool(build.identity['differences'])
         controller.record['build_environment'].update(candidate_build_status=result['status'],
-            coverage='complete' if policy['satisfied'] else 'partial',
+            build_scope='default_product',
             original_manifest_validated=bool(policy['satisfied'] and not derived),
             derived_manifest_validated=bool(policy['satisfied'] and derived))
     _write(controller.run_dir / 'joint-verification.json', result)

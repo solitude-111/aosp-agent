@@ -120,6 +120,11 @@ def _checks(members, receipt, partial):
     review_status = 'PASS' if review['status'] == 'PASSED' else review['status']
     checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review_status)
     module_policy = joint.get('policy', {}) if bound_joint else {}
+    product_result = module_policy.get('product_build')
+    if not bound_joint and len(verification) == 1:
+        product_result = verification[0].get('policy', {}).get('product_build')
+    if product_result in ('PASS', 'FAIL'):
+        checks['product_build'] = product_result
     if (joint.get('status') == 'PASS' and module_policy.get('module_build') == 'PASS'
             and module_policy.get('all_configured_checks_passed') is True
             and module_policy.get('file_coverage') in ('PARTIAL', 'UNTRACED', 'COMPLETE')):

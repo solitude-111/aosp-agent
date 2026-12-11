@@ -177,8 +177,6 @@ def validate_build_config(value):
     if environment.get('HOME', private_home) != private_home:
         raise ValueError('build.environment.HOME must be the private temporary view home')
     environment['HOME'] = private_home
-    if config.get('ninja') and '-d keeprsp' not in environment.get('NINJA_ARGS', ''):
-        environment['NINJA_ARGS'] = (environment.get('NINJA_ARGS', '') + ' -d keeprsp').strip()
     for name, default in (('baseline_timeout', 1800), ('graph_timeout', 120)):
         limit = config.setdefault(name, default)
         if type(limit) not in (int, float) or not 0 < limit <= 86400:
@@ -217,13 +215,13 @@ def select_validation_vector(target_pins, protected_pins, mappings=()):
             'evidence_revalidation_required': sorted(differences)}
 
 
-def environment_identity(prepared_environment, config, protected_pins):
+def environment_identity(prepared_environment, config, protected_pins, *, fixed_product=False):
     config = validate_build_config(config)
     if not config['enabled']:
         raise BuildEnvironmentBlocked('build verification is disabled')
     vector = _pins(prepared_environment['project_pins'])
     original = _pins(prepared_environment.get('original_project_pins', vector))
-    selected = select_validation_vector(original, protected_pins, config['compatibility_mappings'])
+    selected = select_validation_vector(original, protected_pins, () if fixed_product else config['compatibility_mappings'])
     if vector != selected['project_pins']:
         raise BuildEnvironmentBlocked('prepared validation view differs from the selected exact vector')
     manifest = prepared_environment.get('manifest') or prepared_environment.get('manifest_provenance')
@@ -240,8 +238,6 @@ def environment_identity(prepared_environment, config, protected_pins):
     files = {name: file_identity(path) for name, path in config['identity_files'].items()}
     files['runner'] = file_identity(config['runner'])
     files['controller_python'] = file_identity(sys.executable)
-    if config.get('ninja'):
-        files['ninja'] = file_identity(config['ninja'])
     controller_sources = {path.name: file_identity(path) for path in sorted(Path(__file__).parent.glob('*.py'))}
     host = {**config['host'], 'tools': {k: file_identity(p) for k, p in config['host']['tools'].items()},
             'observed_platform': {'system': platform.system(), 'release': platform.release(),
@@ -267,8 +263,6 @@ def verify_environment_identity(identity, config):
         if identity.get(key) != config.get(key):
             raise BuildEnvironmentBlocked('build profile changed after identification: ' + key)
     declared_files = {**config['identity_files'], 'runner': config['runner'], 'controller_python': sys.executable}
-    if config.get('ninja'):
-        declared_files['ninja'] = config['ninja']
     if declared_files != {k: v['path'] for k, v in identity['files'].items()}:
         raise BuildEnvironmentBlocked('declared build scripts changed after identification')
     host = {k: v for k, v in identity['host'].items() if k != 'observed_platform'}

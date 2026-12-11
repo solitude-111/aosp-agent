@@ -12,6 +12,27 @@ from engine_fixtures import BASELINE, FIXED, GitFixture, ScriptedRuntime, write_
 
 
 class VerificationEvidenceTest(unittest.TestCase):
+    def test_standalone_product_build_audits_physical_source_and_binds_result(self):
+        import os
+        from test_preparation import setup
+        from aosp_agent.build_environment import _source_snapshot
+        with GitFixture() as fx:
+            setup(fx)
+            runner = Path(__file__).resolve().parents[2] / 'scripts/module-build-r760.sh'
+            envsetup = fx.source_root / 'build/envsetup.sh'
+            envsetup.parent.mkdir()
+            envsetup.write_text('lunch() { return 0; }\nm() { test "$#" -eq 0; }\n')
+            agent = self.agent(fx, [{'stage': 'android_module_build', 'argv': [str(runner)], 'artifacts': []}])
+            env = dict(AOSP_AGENT_SOURCE_ROOT=str(fx.source_root), AOSP_AGENT_OUT_DIR=str(fx.root/'out'),
+                       AOSP_AGENT_TMPDIR=str(fx.root/'tmp'), AOSP_AGENT_LUNCH='fixture-userdebug',
+                       AOSP_AGENT_BUILD_LOCK=str(fx.root/'lock'), AOSP_AGENT_EXPECTED_ARCH='')
+            with patch.dict(os.environ, env), patch('aosp_agent.build_environment._source_snapshot', wraps=_source_snapshot) as audit:
+                result = agent.verify()
+            self.assertEqual(result['policy']['product_build'], 'PASS')
+            self.assertTrue(result['sufficient_for_validated'])
+            self.assertEqual(audit.call_count, 2)
+            self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
+
     def test_output_exhaustion_preserves_actual_transaction_restoration(self):
         from aosp_agent.validation_process import run_check as actual_run_check
         with GitFixture() as fx:

@@ -25,10 +25,6 @@ if [ "$mode" = "--baseline" ]; then
 else
   [ "${AOSP_AGENT_TRANSACTION_ACTIVE:-}" = 1 ] || { echo "build transaction required" >&2; exit 120; }
 fi
-[ "$#" -gt 0 ] || { echo "explicit build modules required" >&2; exit 120; }
-WORKTREE="$AOSP_AGENT_WORKTREE"
-ARTIFACT_DIR="${AOSP_AGENT_ARTIFACT_DIR:-$WORKTREE/out-artifacts}"
-mkdir -p "$ARTIFACT_DIR" || exit 120
 export OUT_DIR="$AOSP_AGENT_CONTROLLED_OUT_ROOT"
 export TMPDIR="$BUILD_TMP"
 mkdir -p "$AOSP_AGENT_CONTROLLED_OUT_ROOT" "$TMPDIR" || exit 120
@@ -42,27 +38,7 @@ if [ -n "${AOSP_AGENT_EXPECTED_ARCH:-}" ]; then
     exit 117
   fi
 fi
-m "$@"
+m
 rc=$?
-echo "MODULE_BUILD_EXIT=$rc"
-[ "$rc" -eq 0 ] || exit "$rc"
-[ "$mode" != "--baseline" ] || exit 0
-PRODUCT_OUT_ROOT="$(get_build_var PRODUCT_OUT)" || exit 117
-[[ "$PRODUCT_OUT_ROOT" = /* ]] || PRODUCT_OUT_ROOT="$AOSP/$PRODUCT_OUT_ROOT"
-PRODUCT_OUT_ROOT="$(cd -- "$PRODUCT_OUT_ROOT" && pwd -P)" || exit 125
-OUT_CANONICAL="$(cd -- "$AOSP_AGENT_CONTROLLED_OUT_ROOT" && pwd -P)" || exit 125
-[[ "$PRODUCT_OUT_ROOT" = "$OUT_CANONICAL"/* ]] || { echo "product output escapes controlled output view" >&2; exit 125; }
-for t in "$@"; do
-  src=""
-  for pat in "$t.apk" "$t.jar" "lib$t.so" "$t.so" "$t"; do
-    src=$(find "$PRODUCT_OUT_ROOT" -name "$pat" -type f -print -quit)
-    [ -n "$src" ] && break
-  done
-  if [ -n "$src" ]; then
-    cp -- "$src" "$ARTIFACT_DIR/" || exit 125
-    echo "artifact collected: $(basename "$src")"
-  else
-    echo "artifact not found for module: $t" >&2
-  fi
-done
-exit 0
+echo "PRODUCT_BUILD_EXIT=$rc"
+exit "$rc"
