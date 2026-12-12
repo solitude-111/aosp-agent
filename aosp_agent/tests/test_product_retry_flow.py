@@ -122,6 +122,27 @@ class ProductRetryFlowTest(unittest.TestCase):
             self.assertEqual(len((fx.root / 'compiled').read_text().splitlines()), 2)
             self.assertEqual((fx.repo / 'counter.py').read_text(), BASELINE)
 
+    def test_null_region_error_reaches_build_on_draft_and_compiler_repair(self):
+        from unittest.mock import patch
+        from aosp_agent.engine import AospBackportAgent
+
+        review = AospBackportAgent._review_draft
+
+        def reviewed_draft(child, *args, **kwargs):
+            claims, receipt = review(child, *args, **kwargs)
+            region, = claims['claims'][0]['target_evidence']['regions']
+            self.assertTrue(region['ok'])
+            # Match the explicit null emitted by the mapped semantic reviewer.
+            region['error'] = None
+            return claims, receipt
+
+        with GitFixture() as fx, patch.object(AospBackportAgent, '_review_draft', reviewed_draft):
+            result, writes, compiled = self.exercise(fx, [None, None], failures=1)
+            self.assertEqual((len(writes), len(compiled)), (2, 2))
+            self.assertIn('compile-1', writes[1])
+            self.assertEqual(result['status'], 'VALIDATED')
+            self.assertEqual(result['candidate_delivery']['patches']['repo']['sha256'], compiled[-1])
+
     def test_quality_then_two_distinct_compiler_errors(self):
         with GitFixture() as fx:
             result, writes, compiled = self.exercise(fx, ['no declaration', None, 'no declaration', None], 2)

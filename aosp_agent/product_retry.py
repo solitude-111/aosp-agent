@@ -5,6 +5,7 @@ import hashlib
 from .candidate_delivery import _coverage
 from .candidate_store import for_agent
 from .execution_budget import ACTIVE_EXECUTION
+from .hunk_scope import changes_read_dependency
 from .lifecycle import RecoveryBlocked
 
 
@@ -95,5 +96,5 @@ class ProductAttempts:
 def check_scope(claims):
     for claim in claims.get('claims', []):
         for region in (claim.get('target_evidence') or {}).get('regions', []):
-            if region.get('error', '').startswith('The candidate changes a grounded read dependency'):
+            if changes_read_dependency(region):
                 raise RecoveryBlocked('product patch changed a grounded read-only dependency')

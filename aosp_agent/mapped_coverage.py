@@ -10,7 +10,7 @@ from .activation_flow import branches, compact, literal_truth, ts_key, txt, walk
 from .diff_prompts import LINE, STRING, array, enum, obj
 from .engine import AssessmentError, _is_test_or_fixture_path
 from .git_policy import OFFLINE_GIT_ENV
-from .hunk_scope import change_blocks
+from .hunk_scope import READ_DEPENDENCY_CHANGE, change_blocks
 from .java_regions import CALLABLES, JavaSource, TYPES, TYPE_DECLARATIONS, mapped_name, method_name, owner as _owner
 from .location_regions import import_changes, import_key, inside_java_imports, type_path
 from .mapping_plan import _excerpt, _shape
@@ -702,7 +702,7 @@ def _cpp_read_dependency_changes(agent, unit_id, path, hunks, targets, edits):
             blockers.append({'unit_id': unit_id, 'path': f'{agent.mapping_repository}/{path}',
                              'symbol': dependency['symbol'], 'line_start': first, 'line_end': excerpt_end,
                              'excerpt': '\n'.join(baseline.splitlines()[first - 1:excerpt_end]),
-                             'error': 'The candidate changes a grounded read dependency outside its edit ranges. '
+                             'error': f'{READ_DEPENDENCY_CHANGE} outside its edit ranges. '
                                       'Recheck whether the confirmed repair needs this code to be writable.'})
             if len(blockers) == 4:
                 return blockers

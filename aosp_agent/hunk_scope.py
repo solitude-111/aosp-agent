@@ -2,6 +2,15 @@
 from .patches import text_hunks
 
 
+READ_DEPENDENCY_CHANGE = 'The candidate changes a grounded read dependency'
+
+
+def changes_read_dependency(region):
+    """A covered region may explicitly report error=None."""
+    error = region.get('error')
+    return isinstance(error, str) and error.startswith(READ_DEPENDENCY_CHANGE)
+
+
 def change_blocks(patch):
     """Yield each contiguous diff block with its pinned old-line range."""
     for hunk in text_hunks(patch):

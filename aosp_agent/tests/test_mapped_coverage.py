@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import unittest
 
 from aosp_agent.engine import AospBackportAgent
+from aosp_agent.lifecycle import RecoveryBlocked
 from aosp_agent.mapping_plan import MappingPlan
+from aosp_agent.product_retry import check_scope
 from aosp_agent.patches import split_hunks
 from test_diff_workflow import QueueRuntime, diff
 
@@ -270,6 +272,12 @@ class CppEquivalentCoverageTest(unittest.TestCase):
         gap, = gaps
         self.assertEqual((gap['path'], gap['symbol'], gap['line_start']), ('repo/port.cc', 'open', 2))
         self.assertEqual(gap['excerpt'], before.splitlines()[1])
+        regions = [{'ok': True, 'error': None}, {'ok': True}, {'ok': False, 'error': 'unresolved coverage'}]
+        ledger = {'claims': [{'target_evidence': {'regions': regions}}]}
+        check_scope(ledger)
+        regions.append({'ok': False, 'error': gap['error'], 'reconsider_locations': gaps})
+        with self.assertRaisesRegex(RecoveryBlocked, 'read-only dependency'):
+            check_scope(ledger)
         self.assertEqual(_cpp_read_dependency_changes(agent, 'f001-h001', path, hunks,
             [edit, dependency], [edit, {**dependency, 'action': 'edit'}]), [])
 
@@ -736,6 +744,14 @@ class MappedCoverageTest(unittest.TestCase):
         self.assertTrue(ledger['ok'], ledger['feedback'])
         self.assertTrue(calls[0]['read_only'])
         self.assertIn('direct_edit', calls[0]['prompt'])
+
+    def test_covered_region_with_null_error_passes_product_scope(self):
+        after = BASELINE.replace('        consume();', GUARD + '        consume();')
+        ledger, _ = self.check(BASELINE, after, self.verdict(after))
+        region, = ledger['claims'][0]['target_evidence']['regions']
+        self.assertEqual(region['review']['verdict'], 'COVERED')
+        self.assertIsNone(region['error'])
+        check_scope(ledger)
 
     def test_unchanged_private_method_with_closed_guarded_caller(self):
         after = BASELINE.replace('        sink();', GUARD + '        sink();')

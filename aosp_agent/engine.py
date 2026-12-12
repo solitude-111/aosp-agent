@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .case import Case, validate_relative_path
+from .hunk_scope import changes_read_dependency
 from .impact_proof import AssessmentError, CausalityChecks
 from .lifecycle import source_guard
 from .execution_budget import controller_audit
@@ -2424,7 +2425,7 @@ class AospBackportAgent(CausalityChecks):
                             if execution is not None else 1
                         )
                         hard_read_edit = any(
-                            region.get('error', '').startswith('The candidate changes a grounded read dependency')
+                            changes_read_dependency(region)
                             for region in failed_regions if region.get('reconsider_locations')
                         )
                         only_scope_reconsider = failed_regions and all(
