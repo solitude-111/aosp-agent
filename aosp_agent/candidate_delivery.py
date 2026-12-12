@@ -7,7 +7,7 @@ from textwrap import shorten
 from pathlib import Path
 
 from .candidate_store import CandidateStore, digest
-from .delivery import CANDIDATE_STATUSES, candidate_confidence, _build, _review
+from .delivery import CANDIDATE_STATUSES, candidate_confidence, _build, _review, _verification_status
 from .lifecycle import RecoveryBlocked
 from .output_budget import write_text
 
@@ -55,6 +55,7 @@ def _coverage(members):
     receipts = [entry.get('coverage', {}) for entry in members]
     accepted = expected = 0
     reason = conflict = counterexample = None
+    unresolved_guard = False
     for receipt, entry in zip(receipts, members):
         claims = receipt.get('claims') or {}
         coverage = claims.get('coverage') or {}
@@ -66,8 +67,10 @@ def _coverage(members):
             rows = obligation.get('obligations') or []
             accepted += sum(row.get('verdict') == 'covered' for row in rows)
             expected += len(rows)
-            reason = reason or next((gap['reason'] for gap in obligation.get('coverage_gaps', [])
-                                     if gap.get('reason')), None)
+            if obligation.get('status') == 'UNRESOLVED':
+                unresolved_guard = True
+                gap = next(iter(obligation.get('coverage_gaps') or []), {})
+                reason = reason or ('守卫行为尚未证实 ' + gap.get('obligation_id', '')).strip()
         reason = reason or next(iter(claims.get('contradictions') or []), None) or receipt.get('reason')
         counterexample = counterexample or receipt.get('semantic_counterexample')
         conflict = conflict or receipt.get('coverage_conflict')
@@ -75,7 +78,7 @@ def _coverage(members):
             conflict = conflict or '新增文件未通过集成检查'
     if counterexample or conflict:
         coverage_status = 'FAIL'
-    elif all(r.get('status') == 'PASS' for r in receipts):
+    elif not unresolved_guard and all(r.get('status') == 'PASS' for r in receipts):
         coverage_status = 'PASS'
     elif accepted:
         coverage_status = 'PARTIAL'
@@ -100,16 +103,23 @@ def _checks(members, receipt, partial):
     joint = receipt.get('joint_verification') or {}
     bundle_sha = receipt.get('candidate_bundle_sha256')
     bound_joint = bool(bundle_sha) and joint.get('candidate_bundle_sha256') == bundle_sha
-    if any(v.get('status') == 'FAIL' for v in verification) or (bound_joint and joint['status'] == 'FAIL'):
+    module_policy = joint.get('policy', {}) if bound_joint else {}
+    product_result = module_policy.get('product_build')
+    if not bound_joint and len(verification) == 1:
+        product_result = verification[0].get('policy', {}).get('product_build')
+    # Only the exact product bundle owns the compiler result. Earlier local
+    # quality findings can still lower confidence through coverage and review.
+    joint_product = module_policy.get('id') == 'default_product_v1'
+    statuses = [] if joint_product else [_verification_status(v) for v in verification]
+    if bound_joint:
+        statuses.append(_verification_status(joint))
+    if 'FAIL' in statuses:
         build = 'FAIL'
     elif not partial and _build(receipt or ({
             'patch_sha256': members[0]['row']['patch_sha256'], 'patch_replay': replay.lower(),
             'final_verification': verification[0]} if len(members) == 1 else {}))['status'] == 'PASS':
         build = 'PASS'
     else:
-        statuses = [v.get('status', 'NOT_RUN') for v in verification]
-        if bound_joint:
-            statuses.append(joint.get('status'))
         if all(status == 'NOT_CONFIGURED' for status in statuses):
             build = 'NOT_CONFIGURED'
         elif all(status in ('NOT_RUN', 'NOT_REQUESTED', 'NOT_CONFIGURED') for status in statuses):
@@ -119,11 +129,9 @@ def _checks(members, receipt, partial):
     review = _review(receipt) if receipt.get('post_fix_review') else {'status': 'NOT_REQUESTED'}
     review_status = 'PASS' if review['status'] == 'PASSED' else review['status']
     checks = dict(replay=replay, coverage=coverage, semantic=semantic, build=build, post_fix_review=review_status)
-    module_policy = joint.get('policy', {}) if bound_joint else {}
-    product_result = module_policy.get('product_build')
-    if not bound_joint and len(verification) == 1:
-        product_result = verification[0].get('policy', {}).get('product_build')
-    if product_result in ('PASS', 'FAIL'):
+    if joint_product and any(v.get('status') == 'FAIL' for v in verification):
+        checks['local_quality'] = 'FAIL'
+    if not partial and product_result in ('PASS', 'FAIL'):
         checks['product_build'] = product_result
     if (joint.get('status') == 'PASS' and module_policy.get('module_build') == 'PASS'
             and module_policy.get('all_configured_checks_passed') is True
@@ -143,6 +151,8 @@ def _checks(members, receipt, partial):
     if donor_gaps:
         checks['missing_donor_obligations'] = sum(gap['verdict'] == 'MISSING' for gap in donor_gaps)
         checks['unproven_donor_obligations'] = sum(gap['verdict'] == 'UNRESOLVED' for gap in donor_gaps)
+        if checks['semantic'] == 'PASS':
+            checks.update(coverage='PARTIAL', semantic='UNPROVEN')
     if review_status == 'NEEDS_REVIEW' and set(review['risks'].values()) in ({'medium'}, {'low', 'medium'}):
         checks['post_fix_risk'] = 'medium'
     return checks, fraction, reason, conflict, counterexample
@@ -252,9 +262,14 @@ def select_candidate(record, store_root, run_dir):
             # and post-fix review fields emitted by the controller.
             checks, fraction, detail, conflict, counterexample = _checks(entries, record, partial)
         latest = max(entries, key=lambda entry: entry['attempt']['sequence'])
-        clean = not (counterexample or conflict or checks['replay'] == 'FAIL' or checks['build'] == 'FAIL')
+        clean = not (counterexample or conflict or checks.get('missing_donor_obligations')
+                     or checks['replay'] == 'FAIL' or checks['build'] == 'FAIL')
         replay, covered = checks['replay'] == 'PASS', checks['coverage'] == 'PASS'
-        rank = (is_primary, not partial, len(vector), clean, replay and covered, covered, fraction,
+        # A bare per-repository archive may duplicate a compiled bundle. Never
+        # let an unverified copy hide its actual product result.
+        passed = checks.get('product_build') == checks['build'] == 'PASS' and replay
+        rank = (passed, is_primary, not partial, len(vector), 'product_build' in checks,
+                clean, replay and covered, covered, fraction,
                 replay, checks['replay'] != 'FAIL', latest['attempt']['sequence'], bool(receipt))
         options.append((rank, vector, latest, round_record, checks, detail, conflict, counterexample))
     for rank, vector, latest, round_record, checks, detail, conflict, counterexample in sorted(
@@ -271,7 +286,7 @@ def select_candidate(record, store_root, run_dir):
                                 'attempt_id': entry['attempt']['id']}
         except (OSError, ValueError, RecoveryBlocked):
             continue
-        is_primary, full = rank[:2]
+        is_primary, full = rank[1:3]
         candidate_id = latest['row']['id'] if len(patches) == 1 else digest(
             {'members': {key: item['candidate_id'] for key, item in patches.items()},
              'targets': latest['row']['identity']['targets']})

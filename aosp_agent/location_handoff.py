@@ -1496,8 +1496,11 @@ absence. Keep an edit or report a location gap when the target still needs the p
         return impact, assessment
 
     def activate(self, assessment, *, verify):
-        self.controller._activate_location_migration(assessment, self.primary,
-                                                     build_requested=verify and not self.location_gaps)
+        from .controlled_build import managed_build
+        # At this point the controller has pinned the writable subset. An
+        # unanswered location question cannot grant any additional writes.
+        requested = verify and (not self.location_gaps or managed_build(self.controller))
+        self.controller._activate_location_migration(assessment, self.primary, build_requested=requested)
         self.migration = assessment
         controller = self.controller
         if (self.location_gaps or controller.record.get('location_gaps')

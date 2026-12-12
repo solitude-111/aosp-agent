@@ -324,7 +324,7 @@ class CandidateStore:
         try:
             audit = agent.audit_diff()
             gate = agent._new_file_integration_audit(audit, patch)
-            reason = ('SOURCE_INTEGRATION_CHANGED' if gate['status'] != 'PASS' else
+            reason = ('SOURCE_INTEGRATION_CHANGED' if gate['status'] != 'PASS' and not gate.get('advisory') else
                       'REPLAY_BYTES_CHANGED' if agent._render_patch(audit) != patch else None)
         except Exception:
             self._undo_restore(agent, patch)

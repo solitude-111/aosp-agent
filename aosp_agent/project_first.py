@@ -385,6 +385,8 @@ class ProjectFirstAgent:
                 with source_lease(self.target_root, _source_lease) as lease:
                     defaults = {'candidate_attempts': self.execution.limits['candidate_turns'],
                                 'location_attempts': 3, 'impact_attempts': 3}
+                    if verify and self.prepared_case is not None and self.options.get('build_runner'):
+                        defaults['candidate_attempts'] = min(6, defaults['candidate_attempts'])
                     stages = {key: value if value is not None else max_attempts if max_attempts is not None
                               else defaults[key]
                               for key, value in self.stage_overrides.items()}
@@ -545,13 +547,17 @@ class ProjectFirstAgent:
                         self.record['impact_decision'] = result.get('impact_decision', 'UNKNOWN')
                     elif result.get('impact_decision') == 'AFFECTED' and review.get('status') == 'UNRESOLVED':
                         self.record.update(impact_decision='AFFECTED', repair_obligation_review=review)
-                    if self.factory.exhausted:
+                    product = verify and getattr(controller, 'product_attempts', None)
+                    # A read-only review may run out of calls after a successful m.
+                    if self.factory.exhausted and not (product and result.get('joint_verification')):
                         raise BudgetExceeded('total model turn budget exhausted in a backend')
                     self.record['rounds'].append({'round': number, 'record': str(controller.run_dir / 'run.json'),
                                                   'status': result['status'], 'projects': list(keys),
                                                   'mapping_plan_sha256': result.get('mapping_plan_sha256')})
                     self.record['model_execution'] = result.get('model_execution', 'not_run')
-                    if inspect_only or result.get('obligation_repairs_exhausted'):
+                    if (inspect_only or result.get('obligation_repairs_exhausted')
+                            or (product and result.get('joint_verification'))
+                            or result.get('completion_blocked_by') == 'NO_APPLICABLE_CANDIDATE'):
                         return self._finish(result)
                     if result.get('obligation_remap_required'):
                         if obligation_remaps:
@@ -721,6 +727,7 @@ class ProjectFirstAgent:
                           'backend_scope_retry', 'location_gaps', 'scope_requests', 'coverage_blockers', 'error'):
                 self.record.pop(stale, None)
         for key in ('status', 'impact_decision', 'patches', 'verification', 'joint_verification',
+                    'compiler_repairs', 'quality_findings', 'compiler_repair_status',
                     'repository_statuses', 'android_module_build', 'patch_replay', 'source_guard', 'error',
                     'analysis_scope', 'inventory_status', 'completion_blocked_by', 'causal_evidence', 'model_read_boundary',
                     'retrieval_summary', 'discovery_status', 'scope_evidence', 'coverage_blockers', 'repair_obligation_review',

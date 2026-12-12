@@ -27,6 +27,22 @@ def repository_assessment(controller, assessment, key):
 def migrate_repository(controller, assessment, key, *, verify, max_attempts, feedback=None):
     from .diff_engine import _write
     child = controller.children[key]
+    product = getattr(controller, 'product_attempts', None) if verify else None
+    compiler_repair = bool(product and feedback)
+    if product and not compiler_repair:
+        max_attempts = product.quality_limit(key, max_attempts)
+        resume_id = getattr(product.execution, 'resume_candidates', {}).get(key)
+        if resume_id:
+            from .candidate_store import for_agent
+            if for_agent(child).restore(child, resume_id):
+                child.export_patch(0, _source_lease=operation_lease(controller))
+                child.record.update(attempt=0, status='PATCH_UNVERIFIED')
+                child._finish_candidate_attempt('PATCH_UNVERIFIED')
+                child._write_record()
+                return
+        if not max_attempts:
+            child.record.update(status='MIGRATION_INCOMPLETE', completion_blocked_by='NO_APPLICABLE_CANDIDATE')
+            return
     local = repository_assessment(controller, assessment, key)
     required = {u['id'] for u in local['units']}
     child._current_hunks = [u for u in controller.units if u['id'] in required]
@@ -54,6 +70,8 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                 child._begin_candidate_attempt('model', 'text_migration', runtime)
                 child._backend_turn_audit = (None, False)
                 try:
+                    if product:
+                        product.used += 1
                     raw = controller._turn(runtime, prompt, MIGRATION_SCHEMA, read_only=False)
                 finally:
                     controller._audit_peers(key, peers)
@@ -70,6 +88,7 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                     patch, error, blocked = '', str(exc), 'NEW_FILE_INTEGRATION'
                 if not patch.strip():
                     error = error or 'affected repository produced no patch'
+                receipt = None
                 if not error:
                     declarations = '\n'.join(f"HUNK-RESULT {c['id']} implemented {c['explanation']}"
                                              for c in raw['coverage'] if c['id'] in required)
@@ -77,10 +96,18 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                     ledger = child._check_hunk_results(declarations, child._last_audit['changed_files'],
                                                        patch, review_mapped=guarded)
                     child.record['hunk_results'] = ledger['claims']
-                    child._record_candidate_coverage(ledger)
+                    receipt = child._record_candidate_coverage(ledger)
+                    if product:
+                        from .product_retry import check_scope
+                        check_scope(ledger)
                     if not ledger['ok']:
                         error = ledger['feedback']
-                verification = ({'status': 'NOT_RUN', 'blocked_by': blocked} if error else
+                elif product and patch.strip():
+                    child.record.pop('hunk_results', None)
+                    receipt = {'status': 'FAIL', 'reason': error, 'patch_sha256': child.record['patch_sha256']}
+                    child._candidate_evidence('coverage', receipt)
+                verification = ({'status': 'NOT_RUN'} if product and not error else
+                                {'status': 'NOT_RUN', 'blocked_by': blocked} if error else
                                 child.verify(_source_lease=operation_lease(controller)) if verify else {'status': 'NOT_REQUESTED'})
                 controller._audit_peers(key, peers)
                 status = ('MIGRATION_INCOMPLETE' if error else 'VALIDATION_FAILED' if verification['status'] == 'FAIL'
@@ -93,6 +120,13 @@ def migrate_repository(controller, assessment, key, *, verify, max_attempts, fee
                 child.record.setdefault('attempt_verifications', {})[str(attempt)] = verification
                 if verification.get('patch_sha256'):
                     child._candidate_evidence('verification', verification)
+                if product and compiler_repair and receipt:
+                    child.record['status'] = status = 'PATCH_UNVERIFIED'
+                if product and not compiler_repair:
+                    repeated = receipt and product.consider(child, receipt)
+                    if repeated or not error or attempt == max_attempts:
+                        if product.select(child, lease=operation_lease(controller)):
+                            status = child.record['status']
                 child._finish_candidate_attempt(status)
                 child._write_record()
                 if status in ('VALIDATED', 'PATCH_UNVERIFIED'):
@@ -146,7 +180,9 @@ def collect_results(controller, assessment):
         controller.record['coverage_error'] = '; '.join(key + ': ' + error for key, error in sorted(errors.items()))
     else:
         controller.record.pop('coverage_error', None)
-    controller.record['patch_replay'] = 'pass' if patches and all(p['replay'] == 'pass' for p in patches.values()) and not errors else 'not_run'
+    replayed = patches and all(p['replay'] == 'pass' for p in patches.values())
+    controller.record['patch_replay'] = ('pass' if replayed and
+        (not errors or getattr(controller, 'product_attempts', None)) else 'not_run')
     for layer in ('source_contract', 'source_extracted_jvm', 'android_module_build', 'android_runtime'):
         values = [v.get('stages', {}).get(layer) for v in verification.values()]
         controller.record[layer] = ('FAIL' if 'FAIL' in values else 'PASS' if values and all(v == 'PASS' for v in values)

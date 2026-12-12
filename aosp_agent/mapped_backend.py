@@ -247,11 +247,9 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
     archive_controller_candidates(controller)
     if not impact_only and (not handoff or handoff.migration is not None):
         from .joint_validation import finish_joint
-        # A text-backend repair would skip the verified donor backend's obligations.
-        if handoff:
-            with suspend_investigation_budget():
-                finish_joint(controller, verify=verify)
-        else:
-            finish_joint(controller, verify=verify)
+        # Only the product loop can repair with the original donor backend.
+        product = verify and getattr(controller, 'product_attempts', None)
+        with suspend_investigation_budget() if handoff else nullcontext():
+            finish_joint(controller, verify=verify, assessment=assessment if product else None)
     controller._save()
     return controller.record

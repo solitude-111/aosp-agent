@@ -6,7 +6,7 @@ import unittest
 
 from aosp_agent.candidate_delivery import _checks, select_candidate
 from aosp_agent.candidate_store import CandidateStore
-from aosp_agent.delivery import candidate_confidence, candidate_summary
+from aosp_agent.delivery import candidate_confidence, candidate_summary, update_delivery
 from test_delivery import review
 
 
@@ -69,6 +69,104 @@ class CandidateDeliveryTest(unittest.TestCase):
         self.assertIn('模块编译通过', confidence['summary'])
         checks, *_ = _checks([member], {**receipt, 'candidate_bundle_sha256': 'another'}, False)
         self.assertNotIn('module_build', checks)
+
+    def product_receipt(self, result, *, coverage='FAIL', counterexample=None):
+        candidate, path, patch, _ = self.archive('compiled', coverage=coverage,
+                                                 replay='pass', counterexample=counterexample)
+        bundle = self.store.bundle([candidate], source_record=path)
+        passed = result == 'PASS'
+        receipt = dict(source_record=path, status='VALIDATED' if passed else 'VALIDATION_FAILED',
+                       patches={'alpha': patch}, candidate_bundle_sha256='actual-bundle',
+                       joint_verification={'status': result, 'candidate_bundle_sha256': 'actual-bundle',
+                           'sufficient_for_validated': passed,
+                           'policy': {'id': 'default_product_v1', 'product_build': result, 'satisfied': passed}})
+        self.store.bundle_evidence(bundle, receipt)
+        return candidate, receipt
+
+    def test_product_success_wins_over_cleaner_uncompiled_primary(self):
+        candidate, receipt = self.product_receipt('PASS')
+        _, path, patch, _ = self.archive('untested', number=2, replay='pass', coverage='PASS')
+        self.record.update(status='PATCH_UNVERIFIED', final_round_record=path, patches={'alpha': patch})
+        confidence = self.select()['confidence']
+        self.assertEqual(confidence['source_candidate_id'], candidate)
+        self.assertEqual(confidence['checks']['product_build'], 'PASS')
+        self.assertEqual(confidence['level'], 'TENTATIVE')
+        self.assertIn('语义覆盖尚待补证', confidence['summary'])
+        self.assertNotIn('BUILD_FAILED', confidence['tags'])
+        self.assertEqual(update_delivery(receipt)['status'], 'VALIDATED')
+
+    def test_compiled_counterexample_and_review_warning_do_not_revoke_success(self):
+        _, receipt = self.product_receipt('PASS', counterexample='Changed guard.')
+        receipt.update(post_fix_review={'status': 'COMPLETED', 'bundle_sha256': 'actual-bundle',
+            'patches': {'alpha': receipt['patches']['alpha']['sha256']}, 'repositories': {'alpha': 'COMPLETED'}},
+            post_fix_impact={'alpha': review('high')})
+        self.assertEqual(update_delivery(receipt)['status'], 'VALIDATED')
+        self.assertEqual(receipt['review_status']['status'], 'NEEDS_REVIEW')
+        confidence = self.select()['confidence']
+        self.assertEqual(confidence['level'], 'LOW')
+        self.assertEqual(confidence['checks']['build'], 'PASS')
+        self.assertIn('语义不等价', confidence['summary'])
+
+    def test_failed_product_receipt_wins_over_bare_member(self):
+        candidate, receipt = self.product_receipt('FAIL', coverage='PASS')
+        confidence = self.select()['confidence']
+        self.assertEqual(confidence['source_candidate_id'], candidate)
+        self.assertEqual(confidence['level'], 'LOW')
+        self.assertEqual(confidence['checks']['product_build'], 'FAIL')
+        self.assertIn('BUILD_FAILED', confidence['tags'])
+        receipt['candidate_bundle_sha256'] = 'different'
+        stale = update_delivery(receipt)['build_validation']
+        self.assertNotIn('product_build', stale)
+        self.assertNotEqual(stale['status'], 'FAIL')
+
+    def test_product_receipt_supersedes_local_quality_checks_for_same_patch(self):
+        _, receipt = self.product_receipt('PASS')
+        patch = receipt['patches']['alpha']['sha256']
+        member = {'row': {'identity': {'repository': 'alpha'}, 'patch_sha256': patch},
+                  'verification': {'status': 'FAIL', 'patch_sha256': patch,
+                                   'commands': [{'stage': 'source_contract', 'returncode': 1}]},
+                  'coverage': {'status': 'PASS'}, 'replay': {'status': 'pass'}}
+        checks, *_ = _checks([member], receipt, False)
+        self.assertEqual(checks['build'], 'PASS')
+        confidence = candidate_confidence(checks, selection='primary')
+        self.assertEqual(confidence['level'], 'TENTATIVE')
+        self.assertIn('本地校验未通过', confidence['summary'])
+        stale, *_ = _checks([member], {**receipt, 'candidate_bundle_sha256': 'different'}, False)
+        self.assertNotIn('product_build', stale)
+        self.assertNotEqual(stale['build'], 'PASS')
+
+    def test_preflight_and_absent_compiler_exit_are_not_compile_errors(self):
+        member = {'row': {'identity': {'repository': 'alpha'}, 'patch_sha256': 'candidate'},
+                  'verification': {'status': 'FAIL', 'blocked_by': 'GUARDED_REPAIR_REVIEW', 'commands': []},
+                  'coverage': {'status': 'FAIL'}, 'replay': {'status': 'pass'}}
+        for failure in ({'blocked_by': 'FINAL_LOCAL_CHECK', 'commands': []},
+                        {'policy': {'id': 'default_product_v1'}, 'commands': [{'returncode': 125}]}):
+            joint = dict(failure, status='FAIL', candidate_bundle_sha256='exact')
+            receipt = {'joint_verification': joint, 'candidate_bundle_sha256': 'exact'}
+            checks, *_ = _checks([member], receipt, False)
+            self.assertEqual(checks['build'], 'NOT_RUN')
+            confidence = candidate_confidence(checks, selection='fallback')
+            self.assertNotIn('BUILD_FAILED', confidence['tags'])
+            self.assertEqual(confidence['level'], 'TENTATIVE')
+
+    def test_missing_donor_and_missing_proof_are_different(self):
+        checks = dict(replay='PASS', coverage='FAIL', semantic='UNPROVEN', build='PASS', post_fix_review='PASS')
+        for field, level in (('missing_donor_obligations', 'LOW'), ('unproven_donor_obligations', 'TENTATIVE')):
+            confidence = candidate_confidence({**checks, field: 1}, selection='primary')
+            self.assertEqual(confidence['level'], level)
+            self.assertIn('供体改动', confidence['summary'])
+
+    def test_unresolved_guard_is_not_a_counterexample(self):
+        candidate, receipt = self.product_receipt('PASS')
+        sha = receipt['patches']['alpha']['sha256']
+        guard = dict(status='UNRESOLVED', patch_sha256=sha,
+                     obligations=[{'id': 'guard:2', 'verdict': 'missing'}],
+                     coverage_gaps=[{'obligation_id': 'guard:2', 'reason': 'Insufficient evidence.'}])
+        self.store.evidence(candidate, 'coverage', dict(status='FAIL', patch_sha256=sha,
+            mapping_plan_sha256='1', repair_obligation_review=guard))
+        confidence = self.select()['confidence']
+        self.assertEqual(confidence['level'], 'TENTATIVE')
+        self.assertIn('guard:2', confidence['summary'])
 
     def test_cross_round_fallback_keeps_original_status_and_patch_map(self):
         older, _, _, _ = self.archive('older usable', coverage='FAIL', replay='pass')

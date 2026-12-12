@@ -12,6 +12,16 @@ from .prompts import POST_FIX_SCHEMA
 CANDIDATE_STATUSES = ('VALIDATED', 'NEEDS_REVIEW', 'PATCH_UNVERIFIED')
 
 
+def _verification_status(evidence):
+    """An interrupted preflight has no compiler result."""
+    policy = evidence.get('policy', {})
+    if evidence.get('blocked_by') and not evidence.get('commands'):
+        return 'NOT_RUN'
+    if policy.get('id') == 'default_product_v1' and policy.get('product_build') not in ('PASS', 'FAIL'):
+        return 'NOT_RUN'
+    return evidence.get('status', 'NOT_RUN')
+
+
 def _build(record):
     patches = record.get('patches')
     if patches:
@@ -19,6 +29,7 @@ def _build(record):
         replay_ok = (all(patch.get('replay') == 'pass' for patch in patches.values())
                      and record.get('patch_replay', 'pass') == 'pass')
         if (len(patches) > 1 or joint.get('sufficient_for_validated') is True
+                or joint.get('policy', {}).get('id') == 'default_product_v1'
                 or joint.get('status') not in (None, 'NOT_CONFIGURED', 'PASS')):
             evidence = joint
             current = record.get('candidate_bundle_sha256')
@@ -40,7 +51,8 @@ def _build(record):
         current = record.get('patch_sha256')
         bound = bool(current) and evidence.get('patch_sha256') == current
         replay_ok = record.get('patch_replay') == 'pass'
-    sufficient = (bound and replay_ok and evidence.get('status') == 'PASS'
+    verified = _verification_status(evidence)
+    sufficient = (bound and replay_ok and verified == 'PASS'
                   and evidence.get('sufficient_for_validated') is True
                   and evidence.get('policy', {}).get('satisfied') is True)
     module_policy = joint.get('policy', {}) if patches else evidence.get('policy', {})
@@ -52,8 +64,8 @@ def _build(record):
         module_checks = {'module_build': 'PASS', 'file_coverage': module_policy['file_coverage']}
     if bound and evidence.get('policy', {}).get('product_build') in ('PASS', 'FAIL'):
         module_checks['product_build'] = evidence['policy']['product_build']
-    return {**module_checks, 'status': ('PASS' if sufficient else 'FAIL' if evidence.get('status') == 'FAIL'
-                       else 'NOT_REQUESTED' if evidence.get('status') == 'NOT_REQUESTED' else 'INCOMPLETE'),
+    return {**module_checks, 'status': ('PASS' if sufficient else 'FAIL' if bound and verified == 'FAIL'
+                       else 'NOT_REQUESTED' if verified == 'NOT_REQUESTED' else 'INCOMPLETE'),
             'evidence_status': evidence.get('status', 'NOT_RUN'), 'candidate_bound': bound,
             'replay_ok': replay_ok,
             'scope': 'declared_production_build_and_configured_checks', 'runtime_security_proven': False}
@@ -163,6 +175,9 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             tags.append('BUILD_FAILED')
         if coverage_conflict:
             tags.append('COVERAGE_CONFLICT')
+        missing_donor = checks.get('missing_donor_obligations')
+        if missing_donor:
+            tags.append('DONOR_OBLIGATION_MISSING')
         failures = bool(tags)
         if review_alert:
             if medium_risk:
@@ -173,6 +188,10 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             notice = review_text + '，须人工复核'
         elif review != 'PASS':
             tags.append('POST_FIX_UNREVIEWED')
+        local_alert = checks.get('local_quality') == 'FAIL'
+        if local_alert:
+            tags.append('LOCAL_QUALITY_FAILED')
+            review_text += '，本地校验未通过'
         if selection == 'fallback':
             tags.append('FALLBACK_CANDIDATE')
         if interrupted:
@@ -200,13 +219,16 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             level = 'LOW'
             failure = (f'语义不等价（{semantic_counterexample}）' if semantic_counterexample else
                        '候选回放验证失败' if replay == 'FAIL' else
-                       '候选构建验证失败' if build == 'FAIL' else f'覆盖证据冲突（{coverage_conflict}）')
+                       '候选构建验证失败' if build == 'FAIL' else
+                       f'覆盖证据冲突（{coverage_conflict}）' if coverage_conflict else '')
+            if missing_donor:
+                failure = (failure + '，' if failure else '') + f'{missing_donor} 项供体改动义务未落实'
             review_note = f'，{review_text}' if review_alert else ''
             summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}{review_note}，仅供人工评审。'
-        elif (medium_risk and not partial_scope and replay == coverage == build == checks['semantic'] == 'PASS'):
+        elif (medium_risk and not local_alert and not partial_scope and replay == coverage == build == checks['semantic'] == 'PASS'):
             level = 'MEDIUM'
             summary = f'中置信，回放、语义覆盖与构建校验通过。{review_text}，须人工复核。'
-        elif (not partial_scope and not review_alert and replay == coverage == 'PASS'
+        elif (not partial_scope and not local_alert and not review_alert and replay == coverage == 'PASS'
               and checks['semantic'] == 'PASS' and (module_only or build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN'))):
             level = 'HIGH' if build == review == 'PASS' else 'MEDIUM'
             label = '高置信' if level == 'HIGH' else '中置信'
@@ -218,9 +240,6 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             detail = f'（{reason}）' if reason and coverage != 'PASS' else ''
             coverage_text = '语义覆盖校验已通过' if coverage == 'PASS' else '语义覆盖尚待补证'
             summary = f'存疑，{scope}{coverage_text}{detail}。{replay_text}，{build_text}，{review_text}，仅供人工复核。'
-        if missing_donor := checks.get('missing_donor_obligations'):
-            tags.append('DONOR_OBLIGATION_MISSING')
-            summary += f'{missing_donor} 项供体改动义务未落实。'
         if unproven_donor := checks.get('unproven_donor_obligations'):
             tags.append('DONOR_OBLIGATION_UNPROVEN')
             summary += f'{unproven_donor} 项供体改动义务待补证。'

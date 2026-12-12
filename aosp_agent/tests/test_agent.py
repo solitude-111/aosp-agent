@@ -411,6 +411,16 @@ class AgentTest(unittest.TestCase):
             self.assertEqual(agent.record['patch_replay'], 'not_run')
             self.assertTrue(Path(agent.record['rejected_patch_file']).is_file())
 
+            # The product path still reports the problem but may replay and build it.
+            from aosp_agent.product_retry import ProductAttempts
+            agent.product_attempts = ProductAttempts(['repo'])
+            agent.record['attempt'] = 3
+            agent.export_patch(3)
+            self.assertEqual(agent.record['patch_replay'], 'pass')
+            review = agent._record_candidate_coverage({'ok': True, 'feedback': None})
+            self.assertEqual(review['status'], 'FAIL')
+            self.assertIn('NewHelper.py', review['claims']['feedback'])
+
     def test_new_helper_is_allowed_when_existing_target_code_activates_it(self):
         with GitFixture() as fixture:
             source_diff = (

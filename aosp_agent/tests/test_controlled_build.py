@@ -79,6 +79,34 @@ if '--build-only' not in sys.argv:""")
                 update_delivery(agent.record)
                 self.assertEqual(agent.record['build_validation']['product_build'], 'FAIL' if rc else 'PASS')
 
+    def test_unresolved_guard_is_preserved_and_product_still_runs(self):
+        with GitFixture() as fx:
+            agent = self.controller(fx)
+            child = agent.children['repo']
+            child.record['repair_obligation_review'] = {'status': 'UNRESOLVED',
+                'patch_sha256': child.record['patch_sha256'], 'coverage_gaps': [{'obligation_id': 'guard:2'}]}
+            contract = {'repair_contract': [{'id': 'guard:2'}]}
+            with patch.object(type(child.mapping_plan), 'data', return_value=contract):
+                result = verify_joint(agent)
+            self.assertEqual(result['policy']['product_build'], 'PASS')
+            self.assertEqual(child.record['final_verification']['blocked_by'], 'GUARDED_REPAIR_REVIEW')
+            self.assertEqual(agent.record['quality_findings']['repo']['patch_sha256'], child.record['patch_sha256'])
+            self.assertEqual((fx.root / 'build-invocations').read_text(), '1')
+
+    def test_no_product_exit_is_setup_blocked_and_resource_failure_pauses(self):
+        for rc, message, reason in ((117, 'lunch failed', 'BUILD_ENVIRONMENT_BLOCKED'),
+                                    (1, 'No space left on device', 'HOST_RESOURCE_BLOCKED')):
+            with self.subTest(rc=rc), GitFixture() as fx:
+                agent = self.controller(fx, candidate_code=rc, stderr=message)
+                with patch('aosp_agent.case.product_runner', return_value=rc == 117):
+                    result = verify_joint(agent)
+                self.assertEqual(result['status'], 'BLOCKED')
+                self.assertEqual(agent.record['completion_blocked_by'], reason)
+                self.assertEqual(result['pause_batch'], rc == 1)
+                if rc == 117:
+                    self.assertNotIn('product_build', result['policy'])
+                    self.assertIsNone(result['commands'][0]['product_build_returncode'])
+
     def test_restore_failure_preserves_successful_compiler_exit(self):
         from aosp_agent.lifecycle import RecoveryBlocked
         with GitFixture() as fx:

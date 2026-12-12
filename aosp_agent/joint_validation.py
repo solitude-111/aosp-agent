@@ -17,19 +17,13 @@ from .delivery import CANDIDATE_STATUSES, update_delivery
 def product_build_checks(checks, runner, repositories):
     """Run the configured product builder once for the exact candidate bundle."""
     from .build_environment import BuildEnvironmentBlocked
-    result = []
-    scheduled = False
-    for check in checks:
-        if check['stage'] != 'android_module_build':
-            result.append(check)
-            continue
-        if Path(check['argv'][0]).resolve() != Path(runner).resolve():
-            raise BuildEnvironmentBlocked('product build check differs from the configured runner')
-        if not scheduled:
-            result.append({'stage': 'android_module_build', 'argv': [str(runner)],
-                           'covers': list(repositories), 'artifacts': []})
-            scheduled = True
-    return result
+    builds = [check for check in checks if check['stage'] == 'android_module_build']
+    if not builds:
+        return list(checks)
+    if any(Path(check['argv'][0]).resolve() != Path(runner).resolve() for check in builds):
+        raise BuildEnvironmentBlocked('product build check differs from the configured runner')
+    return [{'stage': 'android_module_build', 'argv': [str(runner)],
+             'covers': list(repositories), 'artifacts': []}]
 
 
 def _merge_configured_checks(generated, runner):
@@ -79,6 +73,11 @@ def prepare_joint(controller, deferred):
         if any(not path.startswith('joint-artifacts/') for path in check.get('artifacts', [])):
             raise ValueError('joint check artifacts must be under joint-artifacts/')
         controller._freeze_check(check, controller.workspace)
+    if managed_build(controller) and any(c['stage'] == 'android_module_build' for c in checks):
+        from .product_retry import ProductAttempts
+        controller.product_attempts = ProductAttempts(keys)
+        for key in keys:
+            controller.children[key].product_attempts = controller.product_attempts
     controller.joint_plan = {'version': 1, 'required_repositories': keys,
         'mapping_plan_sha256': controller.mapping_plan.sha256, 'checks': checks,
         'scope': 'configured_commands_on_exact_candidate_bundle', 'runtime_security_proven': False}
@@ -147,6 +146,8 @@ def _verify_joint(controller, build=None):
     attempt = controller.record.get('joint_attempt', 0) + 1
     controller.record['joint_attempt'] = attempt
     results = []
+    issue = None
+    controller.record.pop('quality_findings', None)
     # Local checks may depend on another candidate. Recheck against the final
     # vector, and include that vector in the cache key so no earlier PASS leaks.
     for key, child in controller.children.items():
@@ -161,7 +162,13 @@ def _verify_joint(controller, build=None):
         audit()
         if candidate_bundle(controller) != bundle:
             raise RuntimeError('local validation mutated another candidate in the bundle')
-        if local['status'] == 'FAIL':
+        if local['status'] == 'FAIL' and build is not None and any(
+                c['stage'] == 'android_module_build' for c in checks):
+            # Keep the exact diagnostic but let the product determine success.
+            controller.record.setdefault('quality_findings', {})[key] = {
+                'patch_sha256': child.record['patch_sha256'],
+                'reason': local.get('blocked_by', 'LOCAL_CHECK_FAILED')}
+        elif local['status'] == 'FAIL':
             result = {'status': 'FAIL', 'blocked_by': 'FINAL_LOCAL_CHECK', 'repository': key,
                       'bundle_sha256': digest, 'sufficient_for_validated': False, 'commands': []}
             _write(controller.run_dir / 'joint-verification.json', result)
@@ -241,6 +248,11 @@ def _verify_joint(controller, build=None):
         if product:
             fresh = evidence.get('validation_id') == nonce and evidence.get('bundle_sha256') == digest
             raw_rc = evidence.get('build_returncode') if fresh else None
+            from .case import product_runner
+            if product_runner(check['argv'][0]) and not any(
+                    line.endswith(f'PRODUCT_BUILD_EXIT={raw_rc}') for line in stdout.splitlines()):
+                # The bundled script can fail during setup, before invoking m.
+                raw_rc = None
             command_result.update(build_scope='default_product', product_build_returncode=raw_rc,
                                   source_restoration=evidence.get('restore') if fresh else 'UNVERIFIED',
                                   environment_id=build.identity['environment_id'])
@@ -248,6 +260,8 @@ def _verify_joint(controller, build=None):
                 from .lifecycle import RecoveryBlocked
                 _write(controller.run_dir / 'candidate-restoration-blocked.json', command_result)
                 raise RecoveryBlocked('missing or unsuccessful restore receipt for this product build')
+            from .build_feedback import environment_issue
+            issue = environment_issue({**command_result, 'stdout': stdout, 'stderr': stderr})
         results.append(command_result)
         audit()
         if candidate_bundle(controller) != bundle:
@@ -261,6 +275,10 @@ def _verify_joint(controller, build=None):
               'sufficient_for_validated': policy['satisfied'], 'policy': policy,
               'uncovered_repositories': policy['missing_build_repositories'],
               'scope': controller.joint_plan['scope'], 'runtime_security_proven': False}
+    if issue:
+        pause = issue == 'HOST_RESOURCE_BLOCKED'
+        controller.record.update(completion_blocked_by=issue, pause_batch=pause)
+        result.update(status='BLOCKED', blocked_by=issue, pause_batch=pause, sufficient_for_validated=False)
     if build is not None:
         derived = bool(build.identity['differences'])
         controller.record['build_environment'].update(candidate_build_status=result['status'],
@@ -271,17 +289,94 @@ def _verify_joint(controller, build=None):
     return result
 
 
+def _repair_product(controller, result, assessment):
+    """A failed product build owns subsequent writes. Never restart discovery here."""
+    from .build_feedback import build_feedback
+    from .candidate_store import archive_controller_candidates
+    from .lifecycle import operation_lease
+    from .text_backend import migrate_repository, collect_results
+
+    flow = controller.product_attempts
+    record = controller.record
+    keys = controller.joint_plan['required_repositories']
+    attempted = {}
+    while result['status'] == 'FAIL' and flow.remaining():
+        diagnostic = build_feedback(result, controller.run_dir)
+        if diagnostic is None:
+            break
+        previous = {k: row['sha256'] for k, row in record['patches'].items()}
+        fingerprint = tuple(sorted(previous.items()))
+        if fingerprint not in attempted:
+            record.update(joint_verification=result, status='VALIDATION_FAILED')
+            archive_controller_candidates(controller, final=True)
+            record.setdefault('joint_attempt_results', []).append(result)
+            attempted[fingerprint] = result
+            controller._save()
+        # One admitted repo per write. Diagnostics never expand the edit scope.
+        file = diagnostic.get('file', '')
+        owners = [k for k in keys if file.startswith(k + '/')]
+        key = max(owners, key=len) if owners else keys[len(record.get('compiler_repairs', [])) % len(keys)]
+        child = controller.children[key]
+        feedback = dict(diagnostic, patch_sha256=previous[key], repository=key,
+                        candidate_bundle_sha256=result['candidate_bundle_sha256'])
+        before_repair = flow.snapshot(child)
+        record.setdefault('compiler_repairs', []).append(feedback)
+        if record.get('execution_path') == 'mapping_then_text_backends':
+            migrate_repository(controller, assessment, key, verify=True,
+                               max_attempts=child.record['attempt'] + 1, feedback=feedback)
+        else:
+            flow.used += 1
+            child.repair_product(feedback, _source_lease=operation_lease(controller))
+        controller._audit()
+        if child.record['status'] not in CANDIDATE_STATUSES:
+            # An empty or rejected revision must not overwrite the exact bytes
+            # associated with the last build receipt. Never reuse its verdict
+            # for a different patch.
+            invalid = child.record['status']
+            record['compiler_repair_status'] = invalid
+            flow.restore(child, before_repair, lease=operation_lease(controller))
+            child._finish_candidate_attempt(child.record['status'])
+            child._write_record()
+            if invalid == 'MIGRATION_INCOMPLETE':
+                continue
+            break
+        record.pop('joint_verification', None)
+        record.pop('candidate_bundle_sha256', None)
+        record.pop('repair_obligation_review', None)
+        if child.record.get('repair_obligation_review'):
+            record['repair_obligation_review'] = child.record['repair_obligation_review']
+        collect_results(controller, assessment)
+        if record['status'] not in CANDIDATE_STATUSES:
+            break
+        vector = tuple(sorted((k, row['sha256']) for k, row in record['patches'].items()))
+        if vector in attempted:
+            result = attempted[vector]
+            record['candidate_bundle_sha256'] = result['candidate_bundle_sha256']
+        else:
+            result = verify_joint(controller)
+    return result
+
+
 def finish_joint(controller, *, verify, assessment=None, max_attempts=1):
     from .candidate_store import archive_controller_candidates
-    # This does not turn a partial migration or a failed independent gate green.
+    product = getattr(controller, 'product_attempts', None) if verify else None
     if controller.record['status'] not in CANDIDATE_STATUSES:
+        if (product and product.limit is not None and not controller.record.get('repository_errors')
+                and not controller.record.get('backend_conflicts') and not controller.record.get('scope_requests')
+                and controller.record.get('status') in ('MIGRATION_INCOMPLETE', 'VALIDATION_FAILED')):
+            controller.record.setdefault('completion_blocked_by', 'NO_APPLICABLE_CANDIDATE')
         archive_controller_candidates(controller, final=True)
         return
+    if product and controller.record.get('completion_blocked_by') == 'MIGRATION_SCOPE_UNRESOLVED':
+        controller.record.pop('completion_blocked_by')
+        controller.record.pop('replan_required', None)
     count = len(controller.joint_plan['required_repositories'])
     if count > 1:
         controller.record['status'] = 'PATCH_UNVERIFIED'
     result = verify_joint(controller) if verify else {'status': 'NOT_REQUESTED', 'commands': []}
-    while result['status'] == 'FAIL' and assessment is not None:
+    if product and assessment is not None:
+        result = _repair_product(controller, result, assessment)
+    while result['status'] == 'FAIL' and assessment is not None and not product:
         controller.record.setdefault('joint_attempt_results', []).append(result)
         # Coverage is declared by the fixed check, not guessed from compiler
         # output. A local check may depend on any other mapped candidate.
@@ -317,7 +412,7 @@ def finish_joint(controller, *, verify, assessment=None, max_attempts=1):
             controller.record['status'] = 'VALIDATION_FAILED'
     elif result.get('sufficient_for_validated'):
         controller.record['status'] = 'VALIDATED'
-    if verify and controller.record['status'] in CANDIDATE_STATUSES:
+    if verify and result['status'] != 'BLOCKED' and controller.record['status'] in CANDIDATE_STATUSES:
         assess_joint_impact(controller)
     elif not verify:
         controller.record['post_fix_review'] = {'status': 'NOT_REQUESTED'}
