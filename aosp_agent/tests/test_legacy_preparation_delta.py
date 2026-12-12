@@ -33,11 +33,14 @@ class CopyOverlays:
         root, layer = Path(root).resolve(), Path(layer).resolve()
         lower = Path(lower).resolve() if lower is not None else root
         upper, work = layer / 'upper', layer / 'work'
-        upper.mkdir(parents=True); work.mkdir()
+        # The copy double saves the complete view into upper on unmount.
+        restore = upper.is_dir()
+        upper.mkdir(parents=True, exist_ok=True); work.mkdir(exist_ok=True)
         self.counter += 1
         saved = self.scratch / str(self.counter)
         root.rename(saved)
-        shutil.copytree(saved if lower == root else lower, root, symlinks=True)
+        base = saved if lower == root else lower
+        shutil.copytree(upper if restore else base, root, symlinks=True)
         row = {'kind': 'overlay', 'root': root, 'upper': upper, 'work': work,
                'lower': lower, 'mount_id': str(self.counter), 'saved': saved}
         self.mount_records.setdefault(str(root), []).append(row)

@@ -282,10 +282,20 @@ class PreparedCase:
         self.catalog = PreparedCatalog(self, projects, record['frozen']['provenance'])
         self.environment = record['environment']
         self.materialized = set(record.get('materialized', []))
+        self.inherited = set()
+        self.baseline = None
+        if manager.config.get('build', {}).get('enabled'):
+            from .checkout_baseline import CheckoutBaseline
+            self.baseline = CheckoutBaseline(self)
+            # Receipts describe the old mount. Never import their coverage.
+            self.materialized.clear()
+            self.environment.pop('materialized_vector_sha256', None)
         self.mounted = []
 
     def save(self):
         self.record['materialized'] = sorted(self.materialized)
+        if self.baseline:
+            self.baseline.report['inherited_projects'] = sorted(self.inherited)
         write_receipt(self.receipt_path, self.record)
 
     def materialize(self, key):
@@ -294,16 +304,25 @@ class PreparedCase:
         project = self.catalog.projects[key]
         self.manager._materialize(project)
         self.materialized.add(key)
+        self.inherited.discard(key)
         self.save()
 
     def materialize_all(self):
         try:
             self.manager._check_build_inventory(self)
-            for key in sorted(self.catalog.projects, key=lambda value: (value.count('/'), value)):
-                if key not in self.materialized:
-                    self.manager._materialize(self.catalog.projects[key])
-                    self.materialized.add(key)
-                    if len(self.materialized) % 25 == 0: self.save()
+            if self.baseline:
+                self.baseline.check()
+            if self.baseline and self.baseline.hit and not self.baseline.disabled:
+                # A project supplied only by the last case's private layer
+                # must be fetched/checked out again, even on an identical pin.
+                self.inherited = self.baseline.projects - self.materialized
+            else:
+                self.inherited.clear()
+            pending = set(self.catalog.projects) - self.inherited - self.materialized
+            for key in sorted(pending, key=lambda value: (value.count('/'), value)):
+                self.manager._materialize(self.catalog.projects[key])
+                self.materialized.add(key)
+                if len(self.materialized) % 25 == 0: self.save()
             self.manager._manifest_files(self.record['frozen'].get('manifest_files', []))
             self.environment['materialized_vector_sha256'] = digest(self.environment['project_pins'])
         finally:
@@ -319,7 +338,12 @@ class PreparedCase:
                 'validation requires the active prepared parent view')
         pins = self.environment['project_pins']
         catalog_pins = {key: project.revision for key, project in self.catalog.projects.items()}
-        require(pins == catalog_pins and self.materialized == set(pins)
+        if self.inherited:
+            require(self.baseline and self.baseline.hit and not self.baseline.disabled
+                    and self.inherited <= self.baseline.projects,
+                    'prepared parent checkout verification expired')
+            self.baseline.lease.require(root=self.baseline.root)
+        require(pins == catalog_pins and (self.materialized | self.inherited) == set(pins)
                 and self.environment.get('materialized_vector_sha256') == digest(pins),
                 'validation requires a completely materialized fixed parent vector')
         roots = [(Path(root).resolve(), name) for root, name in self.manager._overlay_roots()]
@@ -343,6 +367,8 @@ class PreparedCase:
 
     @contextmanager
     def validation_view(self, validation_pins, *, product_build=False):
+        if self.baseline and product_build:
+            self.baseline.validated = False
         if set(validation_pins) != set(self.environment['project_pins']) or any(not SHA.fullmatch(v) for v in validation_pins.values()):
             raise PreparationError('VALIDATION_VECTOR_INVALID', 'validation view requires a complete fixed project vector')
         try:
@@ -354,7 +380,15 @@ class PreparedCase:
         # A prior derived upper may still contain overrides even for unchanged
         # projects. Only a fresh child layer may inherit the current parent.
         layer = Path(self.record['layer_root']) / ('validation-' + uuid.uuid4().hex)
-        reuse_output = product_build and not differences and self.environment.get('matches_checkout_at_entry') is True
+        output_basis = 'empty'
+        if product_build and not differences:
+            if self.environment.get('matches_checkout_at_entry') is True:
+                output_basis = 'matching_checkout'
+            elif self.baseline and self.baseline.same_manifest_additions():
+                output_basis = 'same_manifest_additions'
+        reuse_output = output_basis != 'empty'
+        if self.baseline and product_build:
+            self.baseline.report['output_basis'] = output_basis
         layer.mkdir()  # Exclusive per validation, including retries.
         mounted = []
         try:
@@ -374,7 +408,7 @@ class PreparedCase:
             environment = {**self.environment, 'project_pins': dict(validation_pins),
                 'original_project_pins': dict(self.environment['project_pins']),
                 'validation_differences': differences,
-                'reused_parent_output': reuse_output,
+                'reused_parent_output': reuse_output, 'output_basis': output_basis,
                 'preparation_scope': 'active_parent_delta', 'parent_preparation_receipt': str(self.receipt_path),
                 'reused_projects': sorted(set(validation_pins) - set(differences)),
                 'materialized_projects': sorted(differences), 'output_layer': str(layer / 'output_root'),
@@ -396,6 +430,9 @@ class PreparedCase:
                             shutil.rmtree(upper)
             except BaseException as exc:
                 raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'validation overlay did not restore') from exc
+        # Exceptions (including missing restoration evidence) skip publication.
+        if self.baseline and product_build:
+            self.baseline.validated = True
 
 
 class PreparationManager:
@@ -1000,11 +1037,15 @@ class PreparationManager:
         from .build_environment import BuildEnvironmentBlocked
         root = Path(self.config['source_root'])
         listed = root / '.repo/project.list'
+        if prepared.baseline:
+            prepared.baseline.inventory = None
         if listed.is_file():
             with listed.open('rb') as stream: raw = stream.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise BuildEnvironmentBlocked('checkout inventory exceeds the metadata bound')
             paths = {validate_relative_path(line) for line in raw.decode().splitlines() if line.strip()}
+            if prepared.baseline:
+                prepared.baseline.inventory = paths
         else:
             from .project_catalog import catalog_from_checkout
             try:
@@ -1117,6 +1158,9 @@ class PreparationManager:
     def _activate(self, prepared):
         if self.active is not None: raise PreparationBlocked('ISOLATION_BUSY', 'another case overlay is still active')
         try:
+            if prepared.baseline:
+                Path(self.config['build']['output_root']).mkdir(parents=True, exist_ok=True)
+                prepared.baseline.open()
             for root, name in self._overlay_roots():
                 if name != 'source': Path(root).mkdir(parents=True, exist_ok=True)
                 self.overlays.mount(root, Path(prepared.record['layer_root']) / name)
@@ -1125,9 +1169,13 @@ class PreparationManager:
             prepared.record.update(state='ACTIVE', process_id=os.getpid(), mount_namespace=os.readlink('/proc/self/ns/mnt') if sys.platform == 'linux' else 'test')
             prepared.save()
         except BaseException:
+            if prepared.baseline:
+                prepared.baseline.close()
             try:
                 for root in reversed(prepared.mounted): self.overlays.unmount(root)
             except BaseException as exc:
+                if prepared.baseline:
+                    prepared.baseline.disable('activation_restore_failed')
                 raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'failed preparation left an active overlay') from exc
             prepared.mounted.clear()
             self.active = None
@@ -1216,9 +1264,14 @@ class PreparationManager:
             raise PreparationBlocked('SOURCE_PATH_OUTSIDE_ISOLATION', 'target project path uses a symlink or escapes the source overlay')
         origin = project_origin(self.config['manifest_origin'], project)
         self._allowed(origin)
-        complete = repo.is_dir() and os.path.lexists(repo / '.git') and self._complete(repo, project.revision)
+        if self.active.baseline and not os.path.lexists(repo):
+            self.active.baseline.additions.add(project.key)
+        existing_checkout = repo.is_dir() and os.path.lexists(repo / '.git')
+        complete = existing_checkout and self._complete(repo, project.revision)
         store = None
         if not complete:
+            if self.active.baseline and existing_checkout:
+                self.active.baseline.disable('private_objects')
             # No source->cache->source alternate cycle: target caches own fetched
             # objects; only the isolated checkout points into that cache.
             store = self._store(origin, role='target')
@@ -1244,7 +1297,13 @@ class PreparationManager:
             entry = str(store / 'objects')
             if entry not in existing: alternate.write_text('\n'.join([*existing, entry]) + '\n')
         head = self._git(repo, 'rev-parse', '--verify', 'HEAD')
+        if self.active.baseline and existing_checkout and (not (git_dir / 'objects').resolve().is_relative_to(root)
+                or (git_dir / 'objects/info/alternates').exists() or (git_dir / 'commondir').exists()):
+            self.active.baseline.disable('external_object_store')
         if head.stdout.strip() != project.revision:
+            if (self.active.baseline and existing_checkout
+                    and project.revision == self.active.environment['project_pins'].get(project.key)):
+                self.active.baseline.disable('checkout_switch')
             # Persist before switching. A resumed row must never borrow the
             # physical checkout's warm output after changing a target pin.
             if (self.active.environment.get('matches_checkout_at_entry')
@@ -1257,13 +1316,20 @@ class PreparationManager:
             raise PreparationError('TARGET_PIN_MISMATCH', 'prepared target does not match the fixed manifest')
 
     def release(self, prepared):
+        if prepared.baseline:
+            prepared.baseline.close()
         try:
             for root in reversed(prepared.mounted): self.overlays.unmount(root)
             prepared.mounted.clear()
+            if prepared.baseline:
+                prepared.baseline.finish()
         except BaseException as exc:
+            if prepared.baseline:
+                prepared.baseline.disable('restore_failed')
             prepared.record.update(state='RESTORE_BLOCKED', restoration='UNVERIFIED')
             prepared.save()
-            raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED', 'case overlay could not be unmounted cleanly') from exc
+            raise PreparationBlocked('ISOLATION_RESTORE_UNVERIFIED',
+                'case overlay or physical checkout restoration could not be verified') from exc
         prepared.record.update(state='RELEASED', restoration='PASS')
         prepared.save()
         self.active = None

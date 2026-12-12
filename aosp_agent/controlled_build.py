@@ -98,6 +98,13 @@ def controlled_build_session(controller):
     protected = {key: child.case.target_commit for key, child in controller.children.items() if child.case.files}
     from .preparation import PreparedCase, PreparationError
     try:
+        if isinstance(prepared, PreparedCase):
+            # A later compiler repair can introduce another repository. The
+            # baseline only covers untouched repositories, never the patch.
+            for key in protected:
+                if key not in prepared.catalog.projects:
+                    raise BuildEnvironmentBlocked('patch repository not in target manifest: ' + key)
+                prepared.materialize(key)
         prepared.materialize_all()
     except PreparationError as exc:
         raise BuildEnvironmentBlocked('fixed build view cannot be prepared: ' + str(exc)) from exc
