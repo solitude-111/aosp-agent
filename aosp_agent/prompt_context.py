@@ -12,7 +12,7 @@ CHUNK_LINES = 400
 MAX_INDEXED_BYTES = 32 * 1024 * 1024
 
 
-def context_sections(run_dir, name, sections, *, focus=()):
+def context_sections(run_dir, name, sections, *, focus=(), prefer_index=False):
     """Inline small inputs or index complete sections in an immutable run file.
 
     Chunk sizes include JSON escaping because the broker wraps file reads in JSON.
@@ -38,7 +38,7 @@ def context_sections(run_dir, name, sections, *, focus=()):
             chunks.append({'section': label, 'start': start, 'end': len(lines)})
     body = ''.join(lines)
     encoded = body.encode()
-    if not readable or len(encoded) <= INLINE_BYTES or len(encoded) > MAX_INDEXED_BYTES:
+    if not readable or (not prefer_index and len(encoded) <= INLINE_BYTES) or len(encoded) > MAX_INDEXED_BYTES:
         return body
     digest = hashlib.sha256(encoded).hexdigest()
     path = Path(run_dir).resolve() / f'{name}-{digest}.txt'

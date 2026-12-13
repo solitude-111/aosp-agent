@@ -6,6 +6,7 @@ from .candidate_delivery import _coverage
 from .candidate_store import for_agent
 from .execution_budget import ACTIVE_EXECUTION
 from .hunk_scope import changes_read_dependency
+from .patch_intent import behavior_score
 from .lifecycle import RecoveryBlocked
 
 
@@ -17,6 +18,7 @@ class ProductAttempts:
         self.limit = self.execution.limits['candidate_turns'] if self.execution else None
         self.used = self.consumed()
         self.best = {}
+        self.variants = {}
         self.previous = {}
 
     def consumed(self):
@@ -40,7 +42,7 @@ class ProductAttempts:
     @staticmethod
     def snapshot(child):
         fields = ('hunk_results', 'hunk_coverage', 'hunk_contradictions',
-                  'repair_obligation_review', 'coverage', 'coverage_error')
+                  'repair_obligation_review', 'coverage', 'coverage_error', 'preservation_review')
         rec = child.record
         return rec['candidate_id'], rec['patch_sha256'], {k: deepcopy(rec.get(k)) for k in fields}
 
@@ -51,9 +53,18 @@ class ProductAttempts:
         if not rec.get('patch_file') or rec.get('patch_replay') != 'pass':
             return False
         status, fraction, reason, conflict, counterexample = _coverage([{'coverage': coverage}])
-        rank = (status == 'PASS', not (conflict or counterexample), fraction)
-        if key not in self.best or rank >= self.best[key][0]:
-            self.best[key] = (rank, self.snapshot(child))
+        production, missing, unresolved, size = behavior_score([coverage])
+        rank = (not (conflict or counterexample), status == 'PASS',
+                production, missing, unresolved, fraction, size)
+        # Same bytes can have different reports. Never hide a concrete
+        # counterexample by dropping declarations in a later attempt.
+        variants = self.variants.setdefault(key, {})
+        sha = rec['patch_sha256']
+        prior = variants.get(sha)
+        if (prior is None or (not rank[0] and prior[0][0]) or
+                (rank[0] == prior[0][0] and rank > prior[0])):
+            variants[sha] = (rank, self.snapshot(child), rec.get('candidate_attempt_id'), deepcopy(coverage))
+        self.best[key] = max(variants.values(), key=lambda row: row[0])
         signature = (rec['patch_sha256'], status, fraction, reason)
         repeated = self.previous.get(key) == signature
         self.previous[key] = signature
@@ -64,7 +75,15 @@ class ProductAttempts:
         key = child.mapping_repository
         if key not in self.best:
             return False
-        self.restore(child, self.best[key][1], lease=lease)
+        snapshot = self.best[key][1]
+        self.restore(child, snapshot, lease=lease)
+        source, review = self.best[key][2:]
+        current = child.record.get('candidate_attempt_id')
+        if source and source != current and review.get('patch_sha256') == snapshot[1]:
+            # Selection may reuse identical bytes from a different report.
+            # Keep the original receipt immutable and record the chosen evidence.
+            child._candidate_evidence('coverage', {**review, 'selected_from_attempt': source,
+                                                   'selection_attempt': current})
         return True
 
     @staticmethod
@@ -83,11 +102,11 @@ class ProductAttempts:
             child.export_patch('selected', _source_lease=lease)
             if rec['patch_sha256'] != sha:
                 raise RecoveryBlocked('selected product candidate changed during replay')
-            for name, value in fields.items():
-                if value is None:
-                    rec.pop(name, None)
-                else:
-                    rec[name] = value
+        for name, value in fields.items():
+            if value is None:
+                rec.pop(name, None)
+            else:
+                rec[name] = deepcopy(value)
         rec.update(status='PATCH_UNVERIFIED', final_verification={
             'status': 'NOT_RUN', 'patch_sha256': sha, 'commands': []})
         rec['quality_selection'] = {'patch_sha256': sha, 'candidate_id': ident}

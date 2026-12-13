@@ -649,15 +649,19 @@ a clean diff, or a successful git apply alone proves runtime security or product
 End your turn with one line per donor hunk you considered:
 HUNK-RESULT <hunk-id> implemented|need_not_ported evidence=<category> <one-line reason>
 
-Every donor hunk shown in the applicability input must have exactly one declaration.
+Use the controller's exact list of required IDs when supplied, otherwise declare every donor hunk once.
+An excluded test outside the required list must not be edited or declared.
 For need_not_ported exclusions, evidence must be one of: metadata_only, already_present, no_target_counterpart,
-or semantic_equivalence. Every category except metadata_only must also cite at least
-one successful controlled-tool UID as `tools=<uid>[+<uid>]`; cite a target view/locate
+or semantic_equivalence. Use the controller receipt for a confirmed absence or verified flag cleanup.
+Except for such receipts and metadata_only, cite at least one successful controlled-tool UID
+as `tools=<uid>[+<uid>]`; cite a target view/locate
 UID for already_present or semantic_equivalence. semantic_equivalence must name the
 identifier(s) of the equivalent target mechanism and that mechanism must execute on the
 path through the anchor site (the controller falsifies the claim against the target
-baseline: mechanisms in mutually exclusive branches or other functions are rejected). Use
-no_target_counterpart when (a) the controller cannot map the donor path to any allowlisted target
+baseline: mechanisms in mutually exclusive branches or other functions are rejected).
+With a location handoff, use no_target_counterpart only for controller-confirmed absences or verified
+flag cleanup. Missing mappings and donor history alone do not establish absence.
+Without a location handoff use no_target_counterpart when (a) the controller cannot map the donor path to any allowlisted target
 file (for an absent mapped-nowhere path reported by applicability check, cite
 `controller=missing_target_path`; otherwise cite a UID from aosp_source history or show, or a flag-cleanup
 link), or (b) a non-required donor hunk maps only to read-only (`read_dependency`) target region(s)

@@ -84,7 +84,9 @@ def assessment_diagnostic(error, raw=None, *, wrapped=False):
                 # Compatibility errors without a typed location cannot identify
                 # an array entry by filename: the same file/revision can recur.
                 result['path'] = '/evidence'
-    if wrapped and result['path'] != '/':
+    # Schema errors already address the complete response. Only evidence
+    # diagnostics are relative to the embedded impact section.
+    if wrapped and result['path'] != '/' and result.get('category') != 'REPORT_SCHEMA':
         result['path'] = '/impact' + result['path']
     return result
 

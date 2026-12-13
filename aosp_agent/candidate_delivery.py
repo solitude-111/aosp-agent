@@ -10,6 +10,7 @@ from .candidate_store import CandidateStore, digest
 from .delivery import CANDIDATE_STATUSES, candidate_confidence, _build, _review, _verification_status
 from .lifecycle import RecoveryBlocked
 from .output_budget import write_text
+from .patch_intent import behavior_score
 
 
 UNSAFE = frozenset(('NATIVE_TOOL_BYPASS', 'SOURCE_AUDIT_UNVERIFIED', 'EDIT_SCOPE_CHANGED',
@@ -63,10 +64,18 @@ def _coverage(members):
         accepted += len(ids.intersection(coverage.get('accepted', [])))
         expected += len(ids)
         obligation = receipt.get('repair_obligation_review') or {}
-        if obligation.get('patch_sha256') == receipt.get('patch_sha256'):
-            rows = obligation.get('obligations') or []
+        bound = obligation.get('patch_sha256') == receipt.get('patch_sha256')
+        rows = (obligation.get('obligations') or []) if bound else []
+        if 'expected_guards' in coverage:
+            guards = set(coverage['expected_guards'])
+            proven = {row.get('id') for row in rows if row.get('verdict') == 'covered'}
+            accepted += len(guards & proven)
+            expected += len(guards)
+            unresolved_guard |= bool(guards - proven)
+        else:
             accepted += sum(row.get('verdict') == 'covered' for row in rows)
             expected += len(rows)
+        if bound:
             if obligation.get('status') == 'UNRESOLVED':
                 unresolved_guard = True
                 gap = next(iter(obligation.get('coverage_gaps') or []), {})
@@ -144,6 +153,11 @@ def _checks(members, receipt, partial):
     )
     if test_gaps:
         checks['uncovered_test_obligations'] = test_gaps
+    lost = sorted({ident for member in members
+                   for ident in member.get('coverage', {}).get('unverified_after_repair', ())})
+    if lost:
+        checks['unverified_after_repair'] = lost
+        reason = '编译返修后未能再次确认 ' + '、'.join(lost[:4])
     donor_gaps = [gap for member in members for claim in member.get('coverage', {}).get('claims', {}).get('claims', [])
                   if (evidence := claim.get('target_evidence'))
                   for row in (evidence, *evidence.get('regions', []))
@@ -268,9 +282,10 @@ def select_candidate(record, store_root, run_dir):
         # A bare per-repository archive may duplicate a compiled bundle. Never
         # let an unverified copy hide its actual product result.
         passed = checks.get('product_build') == checks['build'] == 'PASS' and replay
+        production, missing, unresolved, size = behavior_score(entry['coverage'] for entry in entries)
         rank = (passed, is_primary, not partial, len(vector), 'product_build' in checks,
-                clean, replay and covered, covered, fraction,
-                replay, checks['replay'] != 'FAIL', latest['attempt']['sequence'], bool(receipt))
+                clean, replay and covered, covered, production, missing, unresolved, fraction,
+                replay, checks['replay'] != 'FAIL', size, latest['attempt']['sequence'], bool(receipt))
         options.append((rank, vector, latest, round_record, checks, detail, conflict, counterexample))
     for rank, vector, latest, round_record, checks, detail, conflict, counterexample in sorted(
             options, key=lambda option: option[0], reverse=True):

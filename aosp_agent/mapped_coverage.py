@@ -199,14 +199,20 @@ def _method_evidence(before, after, blocks, region, *, peers=()):
     return (None, error) if error else ({**detail, 'kind': 'guarded_callers', 'call_edges': calls}, None)
 
 
-def _import_evidence(before, after, hunks, region, donor_patch, *, peer_regions=()):
+def _import_evidence(before, after, hunks, region, donor_patch, *, peer_regions=(), import_regions=()):
     expected = import_changes(donor_patch)
     changed = {'+': set(), '-': set()}
     implementation = {'+': set(), '-': set()}
-    start, end = region['line_start'], region['line_end']
+    # A single donor edit may have several disjoint import anchors. Count a
+    # changed block once and never include the space between those anchors.
+    anchors = [region]
+    if expected:
+        anchors.extend(r for r in import_regions if r.get('action') == 'edit'
+                       and r.get('status') == 'AFFECTED' and r.get('path') == region.get('path')
+                       and r.get('unit_id') == region.get('unit_id'))
     for hunk in hunks:
         for first, last, rows in change_blocks(hunk['patch']):
-            if start <= first <= last <= end:
+            if any(r['line_start'] <= first <= last <= r['line_end'] for r in anchors):
                 lines = changed
             elif not expected and any(first <= peer['line_end'] and last >= peer['line_start']
                                       for peer in peer_regions):
@@ -236,6 +242,9 @@ def _import_evidence(before, after, hunks, region, donor_patch, *, peer_regions=
                 relevant.append(node)
         nodes[marker] = relevant
     if expected:
+        after_counts = Counter(import_key(n) for n in after.imports)
+        if any(after_counts[key] > 1 for key in actual['+']):
+            return None, 'duplicate added import declaration in target file'
         donor_neutral = expected['+'] & expected['-']
         required = {'+': expected['+'] - donor_neutral - Counter(import_key(n) for n in before.imports),
                     '-': expected['-'] - donor_neutral}
@@ -968,8 +977,12 @@ def collect_regions(agent, claims, candidate_patch):
                 peers = [m for m in edits if m['path'] == path
                          and m.get('region_kind') != 'imports'
                          and not inside_java_imports(before, m['line_start'], m['line_end'])]
+                import_regions = [m for m in mappings if m['path'] == path and
+                                  (m.get('region_kind') == 'imports' or (not m.get('region_kind') and
+                                   inside_java_imports(before, m['line_start'], m['line_end'])))]
                 detail, error = _import_evidence(before, after, candidate_hunks, region,
-                                                 donors[claim['id']]['patch'], peer_regions=peers)
+                                                 donors[claim['id']]['patch'], peer_regions=peers,
+                                                 import_regions=import_regions)
                 if detail and detail.pop('exact'):
                     row.update(ok=True, error=None, match='required import changes in the pinned region')
                     continue
@@ -1207,7 +1220,9 @@ condition or ordering is unproven, return UNRESOLVED and identify the missing ev
 verify its setup and assertions. Establish the protection from production changes. candidate_lines
 may be empty for UNRESOLVED. Resolve same_as references using the corresponding excerpt and line
 numbers at the named region. Explain a shared blocker once and reference that region for other affected
-entries. Work read-only and report source coverage only."""
+entries. Check one realistic boundary path for a missed effect or an early release. Distinguish a
+demonstrably missing behavior from one that cannot be proved in the supplied window. Do not infer
+equivalence from copied lines or compilation. Work read-only and report source coverage only."""
     kinds = dict.fromkeys(request['kind'] for request in requests)
     return '\n\n'.join([common, *(_REVIEW_BY_KIND[kind] for kind in kinds)])
 

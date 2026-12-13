@@ -10,7 +10,7 @@ from .diff_prompts import ASSESSMENT_SCHEMA, EVIDENCE, LINE, STRING, TARGET, arr
 from .discovery import RepositoryReadConstraintError
 from .engine import AssessmentError
 from .location_regions import donor_adds_callable, import_changes, normalize_java_target
-from .mapping_plan import MappingEvidenceError, _shape
+from .mapping_plan import MappingEvidenceError, _ground_diff_excerpt, _shape
 from .prompts import IMPACT_SCHEMA
 from .scope_evidence import check_scope
 
@@ -205,17 +205,47 @@ def _qualify_unique_repo_paths(controller, raw):
     return candidate
 
 
+def _donor_path(citation, unit, paths, prefixes):
+    """Only remove a target prefix for a unique, verified citation in this donor unit."""
+    side = 'old_path' if citation['origin'] == 'patch_before' else 'new_path'
+    original = citation['path']
+    allowed = paths[unit.get('source_id'), side]
+    if original in allowed:
+        return
+    choices = {original[len(prefix):] for prefix in prefixes
+               if original.startswith(prefix) and original[len(prefix):] in allowed}
+    if choices != {unit.get(side)}:
+        return
+    corrected = {**citation, 'path': unit[side]}
+    try:
+        _ground_diff_excerpt(unit, (), corrected)
+    except AssessmentError:
+        return
+    citation.update(corrected)
+
+
 def ground_locations(controller, raw, *, unassociated=None):
     raw = _qualify_unique_repo_paths(controller, raw)
     _shape(raw, LOCATION_SCHEMA)
     source = {unit['id']: unit for unit in controller.units}
     if len(raw['units']) != len(source) or {unit['id'] for unit in raw['units']} != set(source):
         raise AssessmentError('location response must account for every donor unit exactly once')
-    units, excluded = [], set()
+    paths = {}
+    prefixes = tuple(repo.key + '/' for repo in getattr(controller, 'repos', ()))
+    for donor in source.values():
+        for side in ('old_path', 'new_path'):
+            paths.setdefault((donor.get('source_id'), side), set()).add(donor.get(side))
+    units, excluded, source_corrections = [], set(), []
     for unit_index, unit in enumerate(raw['units']):
         mapped_paths = {target['path'] for target in unit['targets']}
         evidence = []
         for index, citation in enumerate(unit['evidence']):
+            if citation['origin'] in ('patch_before', 'patch_after'):
+                original = citation['path']
+                _donor_path(citation, source[unit['id']], paths, prefixes)
+                if citation['path'] != original:
+                    source_corrections.append({'unit_id': unit['id'], 'evidence_index': index,
+                                               'requested': original, 'grounded': citation['path']})
             if citation['origin'] == 'target' and citation['path'] not in mapped_paths:
                 excluded.add((unit_index, index))
                 if unassociated is not None:
@@ -248,8 +278,9 @@ def ground_locations(controller, raw, *, unassociated=None):
 
     batched_errors = []
     try:
-        controller.mapper._check_all_evidence(validation, source, excluded_unit_evidence=excluded,
-                                              normalize_target=normalize_target)
+        corrections = controller.mapper._check_all_evidence(
+            validation, source, excluded_unit_evidence=excluded,
+            normalize_target=normalize_target, correct_nearby='same_target')
     except MappingEvidenceError as exc:
         batched_errors.extend(exc.errors)
     catalog_errors = _catalog_request_errors(controller, raw['repository_requests'])
@@ -299,6 +330,8 @@ def ground_locations(controller, raw, *, unassociated=None):
             raise AssessmentError('new file requires a unique absent path and a grounded edit anchor in the same repository')
         additions.add(row['path'])
         kept_new_files.append(row)
+    if (corrections or source_corrections) and hasattr(controller, 'record'):
+        controller.record['location_corrections'] = {'target': corrections, 'source': source_corrections}
     return {**raw, 'new_files': kept_new_files,
             'units': [{**unit, 'status': 'LOCATED' if unit['targets'] else 'UNLOCATED'} for unit in units],
             'writable_paths': sorted(writable | additions), 'write_projects': sorted(owners),
@@ -468,6 +501,66 @@ def _locally_reground_donor_sites(controller, seed, feedback):
     return grounded
 
 
+def _gap_row(gap, units):
+    """Attach a known unit ID without guessing at ambiguous free text."""
+    row = gap if isinstance(gap, dict) else {'error': gap}
+    if row.get('unit_id'):
+        return row
+    match = re.match(r'^/units/(\d{1,8})(?:/|$)', str(row.get('path') or ''))
+    if match and int(match[1]) < len(units):
+        return {**row, 'unit_id': units[int(match[1])]['id']}
+    ids = set(re.findall(r'\b(?:s\d+[:-])?f\d+-h\d+\b', str(row.get('error', ''))))
+    if len(ids) == 1 and ids <= {u['id'] for u in units}:
+        return {**row, 'unit_id': ids.pop()}
+    return row
+
+
+def _citation_hints(controller, raw, errors):
+    """Number source spans and proposed target anchors only for the disputed units."""
+    sources = {row['id']: row for row in controller.units}
+    requested = {row.get('unit_id') for row in errors}
+    hints, budget = [], 6000
+    for unit in raw['units']:
+        ident = unit['id']
+        if ident not in requested or ident not in sources:
+            continue
+        source = sources[ident]
+        refs = {}
+        for side, field in (('before', 'old_path'), ('after', 'new_path')):
+            numbers = source.get(side) or {}
+            if numbers:
+                refs['patch_' + side] = [source[field], min(numbers), max(numbers)]
+        for index, target in enumerate(unit['targets'][:6]):
+            refs[f'target/{index}'] = [target[k] for k in ('path', 'line_start', 'line_end', 'symbol')]
+        hint = json.dumps({ident: refs}, ensure_ascii=False)
+        budget -= len(hint.encode())
+        if budget < 0:
+            break
+        hints.append(hint)
+    if not hints:
+        return ''
+    return ('\nDisputed units only. Reference spans [path, first, last, optional symbol]. '
+            'Source spans use diff line numbers. Target indices are zero-based proposals, '
+            'not evidence. Verify excerpts in the pinned source and return actual paths.\n'
+            + '\n'.join(hints))
+
+
+def _focus_units(seed, feedback):
+    """Foreground disputed units and their immediate shared target anchors only."""
+    units = seed['units']
+    gaps = [row for key in ('location_gaps', 'coverage_blockers', 'scope_requests')
+            for row in feedback.get(key, ())]
+    if not gaps and feedback.get('migration_scope_error'):
+        gaps = [feedback['migration_scope_error']]
+    ids = {_gap_row(gap, units).get('unit_id') for gap in gaps}
+    if not ids or not ids <= {unit['id'] for unit in units}:
+        return set()
+    anchors = {(t['path'], t['symbol']) for unit in units if unit['id'] in ids
+               for t in unit['targets']}
+    return ids | {u['id'] for u in units if any(
+        (t['path'], t['symbol']) in anchors for t in u['targets'])}
+
+
 def locate(controller, inventory, location, max_attempts):
     from .assessment_repair import REPAIR_SCHEMA, apply_repair, repair_prompt
     from .diff_engine import _write
@@ -497,7 +590,11 @@ Return every donor unit ID once unless a focused recheck below allows reusing pr
 Map its counterpart, callers and dependencies to exact
 repository-prefixed paths and line ranges with short pinned target excerpts inside each range.
 Prefix every target and target evidence path with one of the admitted repository keys listed below
-(<repository-key>/<relative-path>); never emit unprefixed paths.
+(<repository-key>/<relative-path>). For patch_before and patch_after cite the original donor
+old_path and new_path respectively, using the unit's diff line numbers without a target prefix.
+Put evidence inside units only. For macros, constants, data declarations, generated patch
+headers and configuration use relationship=data_or_configuration, not same_function. For a
+real callable give its pinned declaration and evidence inside the same mapping.
 Use names observed in the target. When the donor API is missing, look for the older operation,
 its entrypoint or caller. Do not invent a matching declaration. Mark possible edits as edit
 and other evidence as read_dependency. For a needed new helper, quote the boundary between
@@ -537,8 +634,7 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
         )
     hints = compact_location(location)
     if seed and feedback:
-        open_ids = {row.get('unit_id') for key in ('location_gaps', 'coverage_blockers', 'scope_requests')
-                    for row in feedback.get(key, ()) if isinstance(row, dict)}
+        open_ids = _focus_units(seed, feedback)
         if open_ids:
             sections = [('Location discovery summary', {k: v for k, v in hints.items() if k != 'units'}),
                         ('Previous location metadata', {k: v for k, v in seed.items() if k != 'units'})]
@@ -551,10 +647,14 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                     if row['id'] in open_ids:
                         focus.add(title)
             if focus:
-                prompt += ('\nUse the prior locations as anchors. Reuse applicable citations and verify any changed '
+                controller.record['location_focus_units'] = sorted(open_ids)
+                prompt += ('\nRecheck the following units and any necessary direct dependencies: '
+                           + json.dumps(sorted(open_ids))
+                           + '\nUse the prior locations as anchors. Reuse applicable citations and verify any changed '
                            'repository pins. Return the units that need updating, including any newly identified '
                            'dependencies. The controller carries forward omitted units from the prior location.\n'
-                           + context_sections(controller.run_dir, 'location-recheck-context', sections, focus=focus))
+                           + context_sections(controller.run_dir, 'location-recheck-context', sections,
+                                              focus=focus, prefer_index=True))
                 hints = None
     if hints is not None:
         prompt += ('\nLocation hints: ' + json.dumps(hints, ensure_ascii=False)
@@ -564,7 +664,7 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
     prompt += controller._donor_tools_context()
     controller.record.update(stage='LOCATION', location_handoff={'status': 'RUNNING'})
     controller._save()
-    raw, errors, schema_repair = None, [], False
+    raw, errors = None, []
     with controller._runtime('location-handoff') as runtime:
         getattr(runtime, "runtime", runtime).defer_schema_errors = True
         runtime.start(controller.run_dir, 'Resolve source locations. Read pinned objects only.')
@@ -587,7 +687,6 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                     repaired = apply_repair(raw, correction, schema=LOCATION_SCHEMA)
                     raw = _qualify_unique_repo_paths(controller, _merge_seeded_units(controller, repaired))
                     _shape(raw, LOCATION_SCHEMA)
-                    schema_repair = False
                 errors = []
                 _write(controller.run_dir / f'location-attempt-{attempt}.json', raw)
                 grounded = ground_locations(controller, raw, unassociated=unassociated)
@@ -598,12 +697,14 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
             except AssessmentError as exc:
                 grounded = None
                 controller.record.setdefault('location_rejections', []).append(str(exc))
-                if schema_repair:
-                    break
                 if isinstance(exc, MappingEvidenceError):
-                    errors = exc.errors
+                    errors = [_gap_row(row, raw['units']) for row in exc.errors]
                 if raw is not None:
-                    prompt = repair_prompt(raw, str(exc), schema=LOCATION_SCHEMA)
+                    detail = (errors if isinstance(exc, MappingEvidenceError)
+                              else getattr(exc, 'diagnostic', str(exc)))
+                    prompt = repair_prompt(raw, detail, schema=LOCATION_SCHEMA)
+                    if isinstance(exc, MappingEvidenceError):
+                        prompt += _citation_hints(controller, raw, errors)
                 if execution is not None and execution.repeated_error('LOCATION', type(exc).__name__,
                         errors or [str(exc)]):
                     controller.record['completion_blocked_by'] = 'REPEATED_ERROR_NO_PROGRESS'
@@ -615,11 +716,15 @@ Do not judge affectedness, prove a vulnerability chain, or edit files.
                     raise
                 controller._audit()
                 controller.record.setdefault('location_rejections', []).append(str(exc)[:1000])
-                if raw is not None or attempt == limit:
+                if attempt == limit:
                     break
+                if raw is not None:
+                    # A malformed correction does not replace the last checked report.
+                    prompt = repair_prompt(raw, {'rejection': diagnostic, 'pending': errors}, schema=LOCATION_SCHEMA)
+                    continue
                 parsed = exc.details.get('parsed_output')
                 if isinstance(parsed, dict) and parsed.keys() <= LOCATION_SCHEMA['properties'].keys():
-                    raw, schema_repair = parsed, True
+                    raw = parsed
                     prompt = repair_prompt(raw, diagnostic, schema=LOCATION_SCHEMA)
                     prompt += '\nFor a missing nested field, replace its existing parent entry and preserve sibling fields.'
                 elif attempt == 1:
@@ -1101,6 +1206,9 @@ in the primary repository when the confirmed fix requires modifying them (treat 
 allowed writable ceiling).
 Check that the selected regions can change the confirmed fault. For a shared-state
 fault, check where the target stores and consumes that state before selecting edits.
+Begin each location_gaps entry with the exact donor unit ID, followed by the missing
+operation and any pinned path, caller and line coordinates. A negative search only describes
+the checked scope. Include the older call path to distinguish absence from a renamed operation.
 List location_gaps only when a required production edit has NO grounded location in the unit's
 targets at all; do not list absent or unported test/auxiliary units or optional donor-only hooks,
 members or types absent in target (omit them from edits so migration can exclude them with aosp_source view
@@ -1435,7 +1543,7 @@ absence. Keep an edit or report a location gap when the target still needs the p
         self.location_gaps = blocking_gaps
         if self.location_gaps:
             controller.record.setdefault('location_gaps', []).extend(
-                [{'error': gap} if isinstance(gap, str) else gap for gap in self.location_gaps]
+                [_gap_row(gap, self.location['units']) for gap in self.location_gaps]
             )
             controller.record.update(replan_required='LOCATION_SCOPE_UNRESOLVED',
                                      completion_blocked_by='MIGRATION_SCOPE_UNRESOLVED',

@@ -39,6 +39,8 @@ def report_diagnostic(error, *, category="REPORT_SCHEMA", prefix=""):
         properties = getattr(error, 'schema', {}).get('properties', {})
         instance = getattr(error, 'instance', None)
         fields = []
+        if isinstance(instance, list) and error.validator in ('minItems', 'maxItems'):
+            result['message'] = f'{error.validator}={error.validator_value}, received {len(instance)} items'
         if isinstance(instance, dict) and error.validator == 'additionalProperties':
             patterns = getattr(error, 'schema', {}).get('patternProperties', {})
             fields = [name for name in instance if name not in properties

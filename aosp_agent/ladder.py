@@ -46,7 +46,7 @@ def strategy_prompt(index: int, ctx: dict[str, Any]) -> str | None:
             "check the candidate and correct the report if the existing code already satisfies the requirement.",
             "If a required edit is outside that scope, identify its location and explain the gap in the summary.",
         ])
-    lines.append("End with one HUNK-RESULT declaration for every input hunk.")
+    lines.append("End with one HUNK-RESULT declaration for every required hunk.")
     return "\n".join(lines)
 
 

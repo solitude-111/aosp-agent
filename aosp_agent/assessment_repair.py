@@ -13,9 +13,14 @@ MAX_REUSABLE_ASSESSMENT_BYTES = 1024 * 1024
 INLINE_ASSESSMENT_BYTES = 128 * 1024
 
 
-REPAIR_SCHEMA = obj({'base_sha256': STRING, 'replacements': array(obj({
-    'path': STRING, 'value_json': STRING}))})
-REPAIR_SCHEMA['properties']['replacements']['maxItems'] = 64
+MAX_REPAIR_FIELDS = 256
+MAX_REPAIR_BYTES = 256 * 1024
+_REPLACEMENTS = {**array(obj({'path': STRING, 'value_json': STRING})), 'maxItems': MAX_REPAIR_FIELDS}
+REPAIR_SCHEMA = obj({'base_sha256': STRING, 'replacements': _REPLACEMENTS})
+REPAIR_SCHEMA['properties']['unit_repairs'] = {
+    **array(obj({'unit_id': STRING, 'changes': {**_REPLACEMENTS, 'minItems': 1}})),
+    'maxItems': MAX_REPAIR_FIELDS,
+}
 # A misplaced extra field can be relocated without deleting its claim. Moves
 # are optional for wire/backwards compatibility and never move array entries.
 REPAIR_SCHEMA['properties']['moves'] = array(obj({'from': STRING, 'path': STRING}))
@@ -106,12 +111,53 @@ def _require_citations_for_cleared_behavior(raw, candidate):
         raise error
 
 
+def _changes(raw, repair):
+    """Resolve stable unit IDs against the immutable base, then use one pointer validator."""
+    groups = repair.get('unit_repairs', [])
+    changes = list(repair['replacements'])
+    if len(changes) + sum(len(group['changes']) for group in groups) > MAX_REPAIR_FIELDS:
+        raise AssessmentError(f'assessment correction exceeds {MAX_REPAIR_FIELDS} total field changes')
+    if not groups:
+        return changes
+    units = raw.get('units')
+    if not isinstance(units, list):
+        raise AssessmentError('unit_repairs requires a base units array')
+    indices = {}
+    for i, unit in enumerate(units):
+        if isinstance(unit, dict) and isinstance(unit.get('id'), str):
+            indices.setdefault(unit['id'], []).append(i)
+    seen = set()
+    for group in groups:
+        ident = group['unit_id']
+        if ident in seen or len(indices.get(ident, ())) != 1:
+            raise AssessmentError('unit_repairs needs a unique, unrepeated base unit ID: ' + ident)
+        seen.add(ident)
+        for change in group['changes']:
+            path = change['path']
+            if not path.startswith('/'):
+                raise AssessmentError('unit repair needs a relative JSON pointer starting with /')
+            changes.append({**change, 'path': f'/units/{indices[ident][0]}' + path})
+    return changes
+
+
+def _can_clear_gap(candidate):
+    impact = candidate.get('impact')
+    if not isinstance(impact, dict) or impact.get('status') not in ('AFFECTED', 'NOT_AFFECTED', 'ALREADY_FIXED'):
+        return False
+    steps = impact.get('proof_steps')
+    return (isinstance(steps, list) and bool(steps) and
+            all(isinstance(step, dict) and step.get('resolved') is True and step.get('evidence')
+                for step in steps))
+
+
 def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
     """Atomic replacement of existing fields (or optional top-level sections).
 
     No files, commands or controller-derived fields are addressable. Even a
     structurally valid result must pass the full mapping/scope/causal pipeline.
     """
+    if len(json.dumps(repair, ensure_ascii=False, separators=(',', ':')).encode()) > MAX_REPAIR_BYTES:
+        raise AssessmentError(f'assessment correction exceeds {MAX_REPAIR_BYTES} bytes')
     _shape(repair, REPAIR_SCHEMA)
     if repair['base_sha256'] != digest(raw):
         raise AssessmentError('assessment correction refers to a stale base_sha256')
@@ -126,7 +172,7 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
             raise AssessmentError('overlapping assessment corrections: ' + path)
         paths.append(parts)
 
-    for change in repair['replacements']:
+    for change in _changes(raw, repair):
         path = change['path']
         parts = pointer(path)
         if parts[0] not in schema['properties']:
@@ -207,7 +253,18 @@ def apply_repair(raw, repair, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
                            if isinstance(step, dict))):
             raise AssessmentError('retiring a causal claim requires UNKNOWN with an explicit unresolved proof step')
         del impact['causal_chain']
+    # A null replacement is not a generic delete. Retire only an existing
+    # optional gap after its report is determinate. The caller still checks
+    # every mandatory proof, causal premise and pinned citation.
+    if (['impact_gap'] in paths and isinstance(raw.get('impact_gap'), dict)
+            and candidate.get('impact_gap') is None and 'impact_gap' not in schema.get('required', [])
+            and _can_clear_gap(candidate)):
+        del candidate['impact_gap']
     _shape(candidate, schema)
+    if repair.get('unit_repairs'):
+        before = [u.get('id') if isinstance(u, dict) else None for u in raw['units']]
+        if [u['id'] for u in candidate['units']] != before:
+            raise AssessmentError('cannot rename or reorder units while applying ID-based corrections')
     _require_citations_for_cleared_behavior(raw, candidate)
     return candidate
 
@@ -247,11 +304,22 @@ def _move_options(raw, schema):
 
 def repair_prompt(raw, error, *, schema=ASSESSMENT_RESPONSE_SCHEMA):
     options = json.dumps(_move_options(raw, schema), ensure_ascii=False)
+    guidance = ''
+    if isinstance(raw.get('units'), list):
+        guidance = ('For edits to several fields of one unit, prefer unit_repairs grouped by its stable id. '
+                    'Use replacements: [] if all changes are grouped. An example group is '
+                    '{"unit_id":"<existing id>","changes":[{"path":"/targets/0/line_end","value_json":"42"}]}. '
+                    'Each path is relative to its unit. Never repeat a group or rename units.\n')
+    if 'impact_gap' in schema['properties']:
+        guidance += ('Only /impact_gap can be retired with value_json "null" after resolving all proof steps '
+                     'with evidence and a determinate decision. Keep unresolved material premises UNKNOWN. '
+                     'State unperformed optional device checks in limitations.\n')
     return f'''Correct the current read-only assessment using small field replacements.
 Current base_sha256: {digest(raw)}
 Validation errors: {error}
 The base is your last assessment with all successfully applied corrections, not a new investigation.
-Return only base_sha256 and replacements for a replacement-only repair. Each replacement has a
+Keep the whole correction within {MAX_REPAIR_BYTES} UTF-8 bytes and {MAX_REPAIR_FIELDS} field changes total.
+{guidance}Return only base_sha256 and replacements for a flat replacement-only repair. Each replacement has a
 JSON pointer path (zero-based array
 indices, e.g. /units/0/targets/1/line_end) and value_json containing the JSON-encoded new value.
 Replace only incorrect fields or entries. Do not re-emit unchanged units, quotations or proof groups.

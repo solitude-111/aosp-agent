@@ -18,7 +18,11 @@ def _shape(raw, schema):
     try:
         validate(raw, schema)
     except ValidationError as exc:
-        raise AssessmentError('invalid response structure: ' + exc.message) from exc
+        from .sdk_runtime import report_diagnostic
+        diagnostic = report_diagnostic(exc)
+        error = AssessmentError(f"invalid response structure: {diagnostic['path']}: {diagnostic['message']}")
+        error.diagnostic = diagnostic
+        raise error from exc
 
 
 def _norm_ws_line(line: str) -> str:
@@ -245,7 +249,13 @@ class MappingPlanner:
             path = evidence['path']
             ranges = [(t['line_start'], t['line_end']) for t in item.get('targets', []) if t['path'] == path]
             requested = [evidence['line_start'], evidence['line_end']]
-            if _excerpt(read(path), evidence, nearby_ranges=ranges if correct_nearby else ()):
+            nearby = ranges if correct_nearby else ()
+            if correct_nearby == 'same_target':
+                # A typo may be corrected inside one existing region, never
+                # by borrowing a quotation from another mapped declaration.
+                owners = [(lo, hi) for lo, hi in ranges if lo <= requested[0] <= requested[1] <= hi]
+                nearby = owners if len(owners) == 1 else ()
+            if _excerpt(read(path), evidence, nearby_ranges=nearby):
                 corrections.append({'citation': pointer, 'path': path, 'requested': requested,
                                     'grounded': [evidence['line_start'], evidence['line_end']]})
             if unit_evidence and not ranges:
