@@ -377,7 +377,8 @@ class ProjectFirstAgent:
         if max_attempts is not None and (isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1):
             raise ValueError('max_attempts must be a positive integer')
         with run_lease(self.run_dir):
-            self.record.pop('candidate_delivery', None)
+            for field in ('candidate_delivery', 'diagnostic_candidate', 'result', 'reason'):
+                self.record.pop(field, None)
             self.record['run_options'] = dict(inspect_only=inspect_only, max_attempts=max_attempts, verify=verify,
                                                impact_only=impact_only, mechanical=mechanical)
             self._save()
@@ -415,12 +416,16 @@ class ProjectFirstAgent:
             return self._finalize_candidate_delivery(self.record)
 
     def _finalize_candidate_delivery(self, result):
-        from .candidate_delivery import no_candidate, select_candidate
+        from .candidate_delivery import finalize_result, no_candidate, select_candidate
         try:
             result['candidate_delivery'] = select_candidate(
                 result, self.execution.root / 'candidate-store', self.run_dir)
         except (OSError, ValueError) as exc:
             result['candidate_delivery'] = no_candidate(type(exc).__name__)
+        # A batch still has to release its checkout. Only the parent row
+        # publishes the final grade after that operation has completed.
+        if self.execution.batch_budget is None:
+            finalize_result(result)
         self._save()
         return result
 
@@ -555,6 +560,9 @@ class ProjectFirstAgent:
                                                   'status': result['status'], 'projects': list(keys),
                                                   'mapping_plan_sha256': result.get('mapping_plan_sha256')})
                     self.record['model_execution'] = result.get('model_execution', 'not_run')
+                    if (result.get('completion_blocked_by') == 'SCOPE_REJECTED'
+                            and (not result.get('replan_required') or number >= self.max_rounds)):
+                        return self._finish(result)
                     if (inspect_only or result.get('obligation_repairs_exhausted')
                             or (product and result.get('joint_verification'))
                             or result.get('completion_blocked_by') == 'NO_APPLICABLE_CANDIDATE'):
@@ -611,7 +619,8 @@ class ProjectFirstAgent:
                             location_seed = location_payload(previous_plan['assessment'])
                     assessment_seed = None
                     revalidate_seed = seed_pending_proof = False
-                    if (not requests and (result.get('coverage_blockers')
+                    if (result.get('completion_blocked_by') != 'SCOPE_REJECTED'
+                            and not requests and (result.get('coverage_blockers')
                             or result.get('completion_blocked_by') in
                                ('MIGRATION_SCOPE_UNRESOLVED', 'CAUSAL_EVIDENCE_UNRESOLVED'))
                             and controller.replan_assessment is not None

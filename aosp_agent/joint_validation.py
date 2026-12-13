@@ -427,6 +427,9 @@ def _repair_product(controller, result, assessment):
             for name in ('preserve_hunks', 'preserve_obligations'):
                 feedback[name] = sorted(set(feedback[name]).union(carry[name]))
         before_repair = flow.snapshot(child)
+        if (child.record.get('scope_rejections')
+                and child.record['scope_rejections'][-1]['attempt'] == child.record['attempt']):
+            feedback['scope_rejection'] = child.record['scope_rejections'][-1]
         record.setdefault('compiler_repairs', []).append(feedback)
         if record.get('execution_path') == 'mapping_then_text_backends':
             migrate_repository(controller, assessment, key, verify=True,

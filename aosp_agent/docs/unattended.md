@@ -145,7 +145,11 @@ runner 脚本字节、输出路径和构建参数属于构建证据。它们改�
 
 编译失败且确认撤回后，`compiler_repairs` 保存对应候选和本次编译诊断。模型在同一范围内修改补丁，后续质量检查只更新评分。首次编过即交付该版，未用的写入次数都可以用于编译返修。环境初始化失败、磁盘耗尽或撤回异常单列，不能当作模型修补依据。
 
-交付时查看 `candidate_delivery.confidence`。回放、语义、编译和复核均通过可获 HIGH，主要检查通过但复核有限为 MEDIUM，等价性或守卫缺证为 TENTATIVE，明确反例、实质遗漏或编译失败为 LOW，无候选为 NONE。若所有版本都未编过，系统仍保留可导出候选并注明该版验证结果。
+在已授权文件中修改只读依赖区时，系统拒绝该稿。仅在隔离工作区可验证地恢复后，才会反馈越界位置和允许修改的范围并在原预算内重试。需要扩展范围时重新定位和审查。真树、隔离或恢复状态无法确认时，暂停批次。
+
+整树编译批次按 `results` 查看每行的 `result` 和 `reason`，按 `result_counts` 查看汇总。单案以外层 `row-*/run.json` 为准。交付稿只取有评级结果中的 `patches`。已通过编译的补丁按质量分级，`HIGH` 表示证据充分，`MEDIUM` 表示核心已证但仍有复核风险，`TENTATIVE` 表示待补证，`LOW` 表示有明确反例、冲突或实质遗漏。编译通过和返修次数不参与质量评级。
+
+未生成有效稿、最终编译失败、回执无效或恢复未确认均为 `FAILED`，原因分别记录。可安全留存的失败稿位于 `diagnostic_candidate`，仅用于排查，不计入交付或评级。已确认无需修复的案例显示 `NOT_NEEDED`。批次 `COMPLETED` 仅表示调度已结束。
 
 正式产品编译始终使用案例请求的完整 manifest。旧配置中的兼容映射不参与此入口的版本选择。
 
@@ -155,7 +159,8 @@ runner 脚本字节、输出路径和构建参数属于构建证据。它们改�
 
 ```sh
 "$AOSP_AGENT_PYTHON" -m aosp_agent status --record /absolute/path/batch-status.json
-"$AOSP_AGENT_PYTHON" -m aosp_agent status --record /absolute/path/row-0001/execution/run.json
+"$AOSP_AGENT_PYTHON" -m aosp_agent status --record /absolute/path/row-0001/run.json
+"$AOSP_AGENT_PYTHON" -m aosp_agent status --record /absolute/path/row-0001/run.json --details
 ```
 
 状态同时给出保存的状态和实际 lease/process 状态。不要仅凭旧 `RUNNING` 字段判断任务仍在运行。原始模型事件、报告拒绝、工具读取、预算、候选历史和基线/候选构建记录都由批次与单案记录指向，不能用最终一行状态替代原始证据。

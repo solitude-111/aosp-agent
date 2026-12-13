@@ -274,7 +274,10 @@ def resume_project(record_path, *, runtime_factory=None, run_root=None, task_id=
                 execution_budget.resume_candidates = {}
                 for candidate in sorted(candidates, key=lambda item: item['created_sequence']):
                     identity = candidate['identity']
-                    if (identity['targets'] == accepted['targets']
+                    # A resumed writer may see a different mapping. Let it start
+                    # clean instead of choosing an earlier rejected draft.
+                    if (not any(e['kind'] == 'scope_rejection' for e in candidate['evidence'])
+                            and identity['targets'] == accepted['targets']
                             and identity['source'] == {'input_sha256': record['input_patch_sha256']}
                             and any(e['kind'] == 'replay' and e['status'] == 'pass' for e in candidate['evidence'])):
                         execution_budget.resume_candidates[identity['repository']] = candidate['id']

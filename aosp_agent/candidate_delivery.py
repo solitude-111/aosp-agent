@@ -37,6 +37,27 @@ def no_candidate(reason=None):
         dict(UNCHECKED), selection='none', reason=reason)}
 
 
+def finalize_result(record):
+    """Publish only after all outer guards, including the release of the source, have run."""
+    from .delivery import PATCH_GRADES, final_result, results_requested
+    if not results_requested(record):
+        if record.get('candidate_delivery') and unsafe_for_export(record):
+            record['candidate_delivery'] = no_candidate(record.get('completion_blocked_by'))
+        return record
+    outcome = final_result(record)
+    record.update(outcome)
+    candidate = record.get('candidate_delivery') or {}
+    if unsafe_for_export(record):
+        record.pop('diagnostic_candidate', None)
+        record['candidate_delivery'] = no_candidate(outcome['reason'])
+    elif outcome['result'] not in PATCH_GRADES and candidate.get('patches'):
+        record['diagnostic_candidate'] = candidate
+        record['candidate_delivery'] = no_candidate(outcome['reason'])
+    elif outcome['result'] in PATCH_GRADES:
+        record.pop('diagnostic_candidate', None)
+    return record
+
+
 def _read_round(path):
     try:
         value = json.loads(path.read_text())
@@ -146,6 +167,22 @@ def _checks(members, receipt, partial):
             and module_policy.get('all_configured_checks_passed') is True
             and module_policy.get('file_coverage') in ('PARTIAL', 'UNTRACED', 'COMPLETE')):
         checks.update(module_build='PASS', file_coverage=module_policy['file_coverage'])
+    # Lead with unresolved required behavior, not the first incidental ledger error.
+    required, guards = set(), set()
+    for member in members:
+        evidence = member.get('coverage') or {}
+        ledger = (evidence.get('claims') or {}).get('coverage') or {}
+        required.update(set(evidence.get('required_affected_units', ())) - set(ledger.get('accepted', ())))
+        guard_review = evidence.get('repair_obligation_review') or {}
+        proven = {r['id'] for r in (guard_review.get('obligations') or ()) if r.get('verdict') == 'covered'
+                  and evidence.get('patch_sha256') and guard_review.get('patch_sha256') == evidence['patch_sha256']}
+        guards.update(set(ledger.get('expected_guards', ())) - proven)
+    if required:
+        checks['unproven_required'] = sorted(required)
+    if guards:
+        checks['unproven_guards'] = sorted(guards)
+    if (required or guards) and checks['semantic'] == 'PASS':
+        checks.update(coverage='PARTIAL', semantic='UNPROVEN')
     test_gaps = sum(
         row['status'] == 'UNCOVERED'
         for member in members
@@ -189,7 +226,8 @@ def _options(store, snapshot, record):
     attempts = defaultdict(list)
     round_records = {}
     for attempt in snapshot['attempts'].values():
-        if attempt['candidate_id'] and not unsafe_for_export(attempt):
+        if (attempt['candidate_id'] and attempt['status'] != 'SCOPE_REJECTED'
+                and not unsafe_for_export(attempt)):
             attempts[attempt['candidate_id']].append(attempt)
     matching = {}
     for candidate_id, row in candidates.items():
@@ -213,6 +251,8 @@ def _options(store, snapshot, record):
             if not round_result or unsafe_for_export(round_result):
                 continue
             scope = audit['mapping_plan_sha256']
+            if store.scope_rejected(row, scope):
+                continue
             receipts = {kind: next((receipt for receipt in reversed(evidence[kind])
                                     if receipt.get('mapping_plan_sha256') == scope), {})
                         for kind in ('coverage', 'source_integration')}
@@ -317,7 +357,13 @@ def select_candidate(record, store_root, run_dir):
                   'expected_edit_repositories': latest['audit']['expected_edit_repositories']}
         data = json.dumps(bundle, ensure_ascii=False, sort_keys=True, indent=2) + '\n'
         sha = hashlib.sha256(data.encode()).hexdigest()
-        path = Path(run_dir) / 'candidate-delivery' / sha / 'patch-bundle.json'
+        from .delivery import PATCH_GRADES, final_result, results_requested
+        directory = 'candidate-delivery'
+        if results_requested(record):
+            decision = final_result({**record, 'candidate_delivery': bundle})
+            if decision['result'] not in PATCH_GRADES:
+                directory = 'diagnostic-candidate'
+        path = Path(run_dir) / directory / sha / 'patch-bundle.json'
         if not write_text(path, data):
             return no_candidate('候选清单无法保存')
         return {**bundle, 'bundle_file': str(path), 'bundle_sha256': sha}

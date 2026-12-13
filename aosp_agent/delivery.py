@@ -144,9 +144,131 @@ def update_delivery(record):
     return record
 
 
-CONFIDENCE_LEVELS = ('HIGH', 'MEDIUM', 'TENTATIVE', 'LOW', 'NONE')
+PATCH_GRADES = ('HIGH', 'MEDIUM', 'TENTATIVE', 'LOW')
+CONFIDENCE_LEVELS = (*PATCH_GRADES, 'NONE')
 CANDIDATE_SUMMARY_FIELDS = ('confidence_counts', 'strict_passed_count',
                             'replayable_candidate_count', 'returned_patch_count')
+
+
+def _quality_result(checks, tags, partial_scope=False):
+    """Grade only repair evidence. A build determines eligibility, never quality."""
+    if 'SEMANTIC_NOT_EQUIVALENT' in tags or checks.get('semantic') == 'NOT_EQUIVALENT':
+        return 'LOW', '已发现行为不等价的反例，需修正后再采用。'
+    if 'COVERAGE_CONFLICT' in tags:
+        return 'LOW', '补丁覆盖证据存在明确冲突，需核对修改内容。'
+    if missing := checks.get('missing_donor_obligations'):
+        return 'LOW', f'确认有 {missing} 项原补丁改动未落实。'
+    if partial_scope:
+        return 'TENTATIVE', '尚未确认所有目标仓库的修改。'
+    for key, label in (('unverified_after_repair', '返修后未再次证实的改动'),
+                       ('unproven_required', '尚未证实的必改项'),
+                       ('unproven_guards', '尚未证实的条件分支')):
+        if pending := checks.get(key):
+            return 'TENTATIVE', f'{label}包括 {"、".join(pending[:3])}。'
+    if gaps := checks.get('unproven_donor_obligations'):
+        return 'TENTATIVE', f'尚不能确认原补丁的 {gaps} 项改动已落实。'
+    if checks.get('semantic') != 'PASS' or checks.get('coverage') != 'PASS':
+        return 'TENTATIVE', '尚不能确认补丁覆盖了全部关键行为。'
+    if checks.get('local_quality') == 'FAIL':
+        return 'TENTATIVE', '本地质量检查未通过，需复核相关改动。'
+    review = checks.get('post_fix_review')
+    if review == 'STALE':
+        return 'TENTATIVE', '复核记录与当前补丁不匹配，需重新复核。'
+    if review == 'NEEDS_REVIEW':
+        if checks.get('post_fix_risk') == 'medium':
+            return 'MEDIUM', '关键行为已核实，修复后复核发现中等风险。'
+        return 'TENTATIVE', '修复后复核提示仍有风险，需人工确认。'
+    if review != 'PASS':
+        return 'MEDIUM', '关键行为已核实，修复后复核尚未完成。'
+    return 'HIGH', '关键行为已核实，修复后复核未发现明显风险。'
+
+
+def _exact_product_delivery(record, candidate, build):
+    """Correlate the public attachment with the controller's final product receipt."""
+    joint = record.get('joint_verification') or {}
+    patches = record.get('patches') or {}
+    exported = candidate.get('patches') or {}
+    confidence = candidate.get('confidence') or {}
+    checks = confidence.get('checks') or {}
+    if not (record.get('status') == 'VALIDATED' and record.get('delivery_status') == 'READY_FOR_HANDOFF'
+            and build['status'] == build.get('product_build') == 'PASS'
+            and joint.get('policy', {}).get('id') == 'default_product_v1'
+            and confidence.get('selection') == 'primary' and not confidence.get('partial_scope')
+            and confidence.get('level') in PATCH_GRADES
+            and checks.get('product_build') == checks.get('replay') == checks.get('build') == 'PASS'
+            and record.get('final_round_record') and record['final_round_record'] == candidate.get('source_round_record')
+            and patches and set(patches) == set(exported) == set(candidate.get('expected_edit_repositories') or [])):
+        return False
+    if any(not patch.get('sha256') or patch['sha256'] != exported[key].get('sha256')
+           or not patch.get('target') or patch['target'] != exported[key].get('target')
+           for key, patch in patches.items()):
+        return False
+    product = next((c for c in joint.get('commands', []) if c.get('stage') == 'android_module_build'
+                    and c.get('build_scope') == 'default_product'), {})
+    return (product.get('build_receipt_verified') is True and product.get('source_restoration') == 'PASS'
+            and type(product.get('product_build_returncode')) is int
+            and product['product_build_returncode'] == product.get('returncode') == 0
+            and bool(joint.get('bundle_sha256')) and product.get('bundle_sha256') == joint['bundle_sha256']
+            and set(patches) <= set(product.get('covers') or []))
+
+
+def final_result(record):
+    """One user-facing outcome per case, after candidate selection and cleanup."""
+    from .candidate_delivery import unsafe_for_export
+    from .hunk_scope import changes_read_dependency
+
+    status = record.get('status')
+    error = record.get('error')
+    error = error if isinstance(error, dict) else {}
+    blocked = record.get('completion_blocked_by') or error.get('kind')
+    unsafe = unsafe_for_export(record) or (record.get('failure_policy') or {}).get('scope') == 'shared'
+    if status in ('NOT_AFFECTED', 'ALREADY_FIXED') and not blocked and not unsafe:
+        reason = '目标版本不受影响。' if status == 'NOT_AFFECTED' else '目标版本已包含修复。'
+        return {'result': 'NOT_NEEDED', 'reason': reason}
+    if status not in (*CANDIDATE_STATUSES, 'NOT_AFFECTED', 'ALREADY_FIXED',
+                      'VALIDATION_FAILED', 'FAILED', 'MIGRATION_INCOMPLETE',
+                      'INCONCLUSIVE', 'BLOCKED', 'INPUT_UNRESOLVED', 'CANCELLED', 'INTERRUPTED'):
+        return {'result': 'PENDING', 'reason': '尚无补丁交付结论。'}
+
+    candidate = record.get('candidate_delivery') or {}
+    build = _build(record)
+    violation = next((item for item in record.get('coverage_blockers') or []
+                      if isinstance(item, dict) and changes_read_dependency(item)), None)
+    if (blocked in ('ISOLATION_RESTORE_UNVERIFIED', 'SOURCE_AUDIT_UNVERIFIED', 'VERIFIER_CLEANUP_UNVERIFIED')
+            or record.get('source_audit_errors')):
+        reason = '源码恢复或隔离检查未通过，已停止交付。'
+    elif blocked in ('BUILD_ENVIRONMENT_BLOCKED', 'HOST_RESOURCE_BLOCKED', 'BUILD_INTERRUPTED'):
+        reason = '编译环境受阻或任务中断，未能完成验证。'
+    elif build.get('product_build') == 'FAIL':
+        reason = '整树编译失败，未能交付补丁。'
+    elif (blocked == 'SCOPE_REJECTED'
+          or error.get('message') == 'product patch changed a grounded read-only dependency'
+          or (status not in CANDIDATE_STATUSES and violation)):
+        location = ''
+        if violation and violation.get('path') and violation.get('line_start'):
+            start, end = violation['line_start'], violation.get('line_end')
+            lines = f'{start}–{end}' if end and end != start else str(start)
+            location = f"（{violation['path']} 第 {lines} 行）"
+        reason = f'草稿修改了只读范围{location}，未能交付合规补丁。'
+    elif blocked in ('NO_APPLICABLE_CANDIDATE', 'NO_PATCH'):
+        reason = '未生成可回放的候选补丁，未送编。'
+    elif blocked in ('CASE_OUTPUT_BUDGET_EXHAUSTED', 'OUTPUT_BUDGET_EXHAUSTED'):
+        reason = '输出空间不足，无法完成交付。'
+    elif blocked in ('BUDGET_EXHAUSTED', 'REPLANNING_BUDGET_EXHAUSTED'):
+        reason = '案例预算耗尽，未能交付补丁。'
+    elif status in ('CANCELLED', 'INTERRUPTED'):
+        reason = '任务中止，未完成交付。'
+    elif blocked or status == 'BLOCKED' or unsafe:
+        reason = '任务被阻断，未能交付补丁。'
+    elif _exact_product_delivery(record, candidate, build):
+        confidence = candidate['confidence']
+        level, reason = _quality_result(confidence['checks'], confidence.get('tags') or [])
+        return {'result': level, 'reason': reason}
+    elif status in CANDIDATE_STATUSES or status == 'VALIDATION_FAILED':
+        reason = '缺少与交付补丁匹配的回放、整树编译或恢复凭证。'
+    else:
+        reason = '未能生成可交付的补丁。'
+    return {'result': 'FAILED', 'reason': reason}
 
 
 def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id=None,
@@ -167,7 +289,7 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         review_text = {'NEEDS_REVIEW': '补丁复核提示存在风险', 'STALE': '补丁复核回执已失效',
                        'INCOMPLETE': '补丁复核未完成', 'NOT_REQUESTED': '未运行补丁复核',
                        'PASS': '补丁复核通过'}[review]
-        if semantic_counterexample:
+        if semantic_counterexample or checks['semantic'] == 'NOT_EQUIVALENT':
             tags.append('SEMANTIC_NOT_EQUIVALENT')
         if replay == 'FAIL':
             tags.append('REPLAY_FAILED')
@@ -215,9 +337,13 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
         if module_only:
             build_text = '模块编译通过，部分变更源文件尚无编译动作证据'
         scope = '仅返回部分预期编辑仓，' if partial_scope else ''
+        quality, _ = _quality_result(checks, tags, partial_scope)
+        # Archived diagnostics remain available for earlier, unbuilt and failed
+        # drafts. Only a verified product attachment can receive a public grade.
         if failures:
             level = 'LOW'
             failure = (f'语义不等价（{semantic_counterexample}）' if semantic_counterexample else
+                       '语义不等价' if checks['semantic'] == 'NOT_EQUIVALENT' else
                        '候选回放验证失败' if replay == 'FAIL' else
                        '候选构建验证失败' if build == 'FAIL' else
                        f'覆盖证据冲突（{coverage_conflict}）' if coverage_conflict else '')
@@ -225,12 +351,12 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
                 failure = (failure + '，' if failure else '') + f'{missing_donor} 项供体改动义务未落实'
             review_note = f'，{review_text}' if review_alert else ''
             summary = f'低置信，{scope}{failure}。{replay_text}，{build_text}{review_note}，仅供人工评审。'
-        elif (medium_risk and not local_alert and not partial_scope and replay == coverage == build == checks['semantic'] == 'PASS'):
+        elif medium_risk and quality == 'MEDIUM' and replay == build == 'PASS':
             level = 'MEDIUM'
             summary = f'中置信，回放、语义覆盖与构建校验通过。{review_text}，须人工复核。'
-        elif (not partial_scope and not local_alert and not review_alert and replay == coverage == 'PASS'
-              and checks['semantic'] == 'PASS' and (module_only or build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN'))):
-            level = 'HIGH' if build == review == 'PASS' else 'MEDIUM'
+        elif (quality in ('HIGH', 'MEDIUM') and not review_alert and replay == 'PASS'
+              and (module_only or build in ('PASS', 'NOT_CONFIGURED', 'NOT_RUN'))):
+            level = quality if build == 'PASS' else 'MEDIUM'
             label = '高置信' if level == 'HIGH' else '中置信'
             summary = f'{label}，回放与语义覆盖校验通过，{build_text}，{review_text}。'
             if level == 'HIGH':
@@ -252,14 +378,50 @@ def candidate_confidence(checks, *, selection, partial_scope=False, candidate_id
             'source_attempt_id': attempt_id, 'checks': checks, 'advisory_notice': notice}
 
 
+def results_requested(record):
+    """Keep analysis-only runs and historical uncompiled draft exports separate."""
+    options = record.get('run_options') or {}
+    return (not options.get('inspect_only') and not options.get('impact_only')
+            and (options.get('verify') is True or 'result' in record
+                 or (record.get('joint_verification') or {}).get('policy', {}).get('id') == 'default_product_v1'))
+
+
+def case_result(record):
+    """Public fields only. A diagnostic draft must never look like a deliverable."""
+    outcome = final_result(record)
+    if outcome['result'] in PATCH_GRADES:
+        candidate = record['candidate_delivery']
+        outcome.update({k: candidate[k] for k in ('patches', 'bundle_file') if k in candidate})
+    return outcome
+
+
+def batch_results(rows):
+    results = []
+    counts = {}
+    for row in rows:
+        item = {key: row[key] for key in ('line', 'input_task_id', 'record') if key in row}
+        item.update(case_result(row))
+        results.append(item)
+        label = item['result']
+        counts[label] = counts.get(label, 0) + 1
+    return {'results': results, 'result_counts': counts}
+
+
 def candidate_summary(rows):
     counts = dict.fromkeys(CONFIDENCE_LEVELS, 0)
     strict = replayable = returned = 0
     for row in rows:
-        strict += row.get('status') == 'VALIDATED'
         candidate = row.get('candidate_delivery') or {}
         confidence = candidate.get('confidence') or {}
-        counts[confidence.get('level', 'NONE')] += 1
+        if results_requested(row):
+            level = final_result(row)['result']
+            if level not in PATCH_GRADES:
+                continue
+            strict += 1
+        else:
+            strict += row.get('status') == 'VALIDATED'
+            level = confidence.get('level', 'NONE')
+        counts[level] += 1
         if candidate.get('patches'):
             returned += 1
             replayable += confidence.get('checks', {}).get('replay') == 'PASS'

@@ -101,14 +101,18 @@ def _worker(path):
             save(state='RUNNING', batch_record=record)
             outcome = runner.run(inspect_only=request.get('inspect_only', False),
                                  verify=config['build'].get('enabled', False))
+        from .__main__ import exit_status, result_summary
         from .delivery import CANDIDATE_SUMMARY_FIELDS
         confidence = {key: outcome[key] for key in CANDIDATE_SUMMARY_FIELDS if key in outcome}
+        summary = result_summary(outcome)
+        if summary:
+            confidence['result_counts'] = summary['result_counts']
         save(state=outcome.get('status', 'FAILED'), batch_record=record, counts=outcome.get('counts'),
              completion_blocked_by=outcome.get('completion_blocked_by'), **confidence)
-        print(json.dumps({'status': outcome.get('status'), 'record': record,
-                          'launcher': str(launcher / 'launcher-status.json'), 'counts': outcome.get('counts'),
-                          **confidence}, ensure_ascii=False))
-        from .__main__ import exit_status
+        if summary is None:
+            summary = {'status': outcome.get('status'), 'counts': outcome.get('counts'), **confidence}
+        summary.update(record=record, launcher=str(launcher / 'launcher-status.json'))
+        print(json.dumps(summary, ensure_ascii=False))
         return 0 if outcome.get('status') == 'COMPLETED' else exit_status(outcome.get('status'))
     except KeyboardInterrupt as exc:
         save(state='CANCELLED', completion_blocked_by='CANCELLED_BY_USER',

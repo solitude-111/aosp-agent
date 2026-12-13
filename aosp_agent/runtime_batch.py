@@ -11,8 +11,8 @@ from .project_first import ProjectFirstAgent
 from .retrieval import ReadBudget, BudgetExceeded
 from .runtime_input import RuntimeInput, resolve_sources
 from .lifecycle import run_lease, source_lease, LeaseBusy, RecoveryBlocked
-from .delivery import update_delivery, candidate_summary
-from .candidate_delivery import no_candidate, unsafe_for_export
+from .delivery import update_delivery, candidate_summary, batch_results, results_requested
+from .candidate_delivery import finalize_result
 from .failure_policy import classify_failure
 
 
@@ -80,6 +80,8 @@ class RuntimeBatch:
         self.record['counts'] = dict(Counter(row['status'] for row in self.record['rows']))
         self.record['delivery_counts'] = dict(Counter(row.get('delivery_status', 'PENDING') for row in self.record['rows']))
         self.record.update(candidate_summary(self.record['rows']))
+        if results_requested(self.record):
+            self.record.update(batch_results(self.record['rows']))
         self.record['remaining_rows'] = self.record['row_count'] - len(self.record['rows'])
         if self.output_budget is not None:
             self.record['output_budget'] = self.output_budget.data()
@@ -130,6 +132,7 @@ class RuntimeBatch:
             row_budget = create_budget(row_dir, self.case_output_bytes, independent=True, case_scoped=True,
                 previous=Path(previous['record']).parent if previous and not reuse_terminal else None)
             result = {'line': number, 'status': 'PREPARING', 'impact_decision': 'UNKNOWN',
+                      'run_options': dict(run_options),
                       'record': str(row_dir / 'run.json')}
             self.record['rows'].append(result)
             if previous and previous.get('terminal_retry_count'):
@@ -139,7 +142,7 @@ class RuntimeBatch:
                 result.update({k: v for k, v in previous.items() if k != 'record'})
                 result['reused_terminal_record'] = previous_record
                 write_text(row_dir / 'input.json', line + '\n')
-                _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
+                self._save_outcome(row_dir, result)
                 continue
             budget = ReadBudget(self.options.get('investigation_seconds', 14400),
                                 self.options.get('max_git_operations', 1_000_000),
@@ -170,9 +173,7 @@ class RuntimeBatch:
                     result['failure_policy'] = classification
                     if classification['scope'] == 'shared':
                         result.update(status='BLOCKED', completion_blocked_by=classification['kind'])
-                    if result.get('candidate_delivery') and unsafe_for_export(result):
-                        result['candidate_delivery'] = no_candidate(classification['kind'])
-                    _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
+                    self._save_outcome(row_dir, result)
                     if result['status'] == 'CANCELLED' or classification['scope'] == 'shared':
                         self.record['status'] = result['status']; self._save()
                         return self.record
@@ -254,15 +255,18 @@ class RuntimeBatch:
                 result.update(status='BLOCKED', completion_blocked_by=classification['kind'])
             elif classification['kind'] == 'CASE_OUTPUT_BUDGET_EXHAUSTED':
                 result['status'] = 'INCONCLUSIVE'
-            if result.get('candidate_delivery') and unsafe_for_export(result):
-                result['candidate_delivery'] = no_candidate(classification['kind'])
-            _write(row_dir / 'run.json', update_delivery(result), control=True); self._save()
+            self._save_outcome(row_dir, result)
             if result['status'] == 'CANCELLED' or classification['scope'] == 'shared':
                 self.record['status'] = result['status']; self._save()
                 return self.record
         self.batch_budget.check()
         self.record['status'] = 'COMPLETED'; self._save()
         return self.record
+
+    def _save_outcome(self, row_dir, result):
+        # Only the outer row can attest to release of the prepared checkout.
+        _write(row_dir / 'run.json', finalize_result(update_delivery(result)), control=True)
+        self._save()
 
     def _prepared_execution(self, row_dir, result, path):
         # Save a resumption's new child before starting it, just like a new row.

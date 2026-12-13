@@ -23,6 +23,7 @@ WORKER = r'''
 import asyncio, json, subprocess, sys, time, types
 from pathlib import Path
 from unittest.mock import patch
+sys.path.insert(0, sys.argv[3])  # The subprocess does not inherit unittest discovery's sys.path.
 from test_preparation import MemoryMounts
 from test_sdk_runtime import FakeCodex, FakeHandle
 from aosp_agent.sdk_runtime import CodexRuntime
@@ -93,7 +94,7 @@ class UnattendedCancellationTest(unittest.TestCase):
             write_receipt(request, {'config': config, 'config_sha256': config_digest(config),
                 'parent_namespace': 'test', 'input': str(input_path), 'inspect_only': False})
             process = subprocess.Popen([sys.executable, '-c', WORKER, str(request),
-                'cleanup_failure' if cleanup_failure else 'clean'],
+                'cleanup_failure' if cleanup_failure else 'clean', str(Path(__file__).resolve().parent)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
             try:
                 deadline = time.monotonic() + 20

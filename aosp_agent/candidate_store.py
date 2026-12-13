@@ -251,6 +251,15 @@ class CandidateStore:
         with self._locked() as value:
             return deepcopy(value)
 
+    def scope_rejected(self, candidate, mapping_sha):
+        """A negative receipt applies to these bytes under this exact mapping."""
+        for ref in candidate['evidence']:
+            if ref['kind'] == 'scope_rejection':
+                receipt = self.read_receipt(ref)
+                if not mapping_sha or receipt.get('mapping_plan_sha256') in (None, mapping_sha):
+                    return True
+        return False
+
     def summary(self, identity=None):
         value = self.snapshot()
         attempts = sorted((a for a in value['attempts'].values() if identity is None or a['identity'] == identity),
@@ -314,6 +323,8 @@ class CandidateStore:
             return None
         if saved['identity'] != identity:
             return incompatible('PINNED_INPUTS_CHANGED')
+        if self.scope_rejected(saved, getattr(agent.mapping_plan, 'sha256', None)):
+            return incompatible('SCOPE_REJECTED')
         try:
             _assert_patch_paths(patch, set(agent.case.files))
         except (ValueError, RuntimeError):

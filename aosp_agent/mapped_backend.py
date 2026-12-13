@@ -145,6 +145,9 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
             controller.record['obligation_repairs_exhausted'] = True
         if handoff and result.get('completion_blocked_by'):
             controller.record.setdefault('completion_blocked_by', result['completion_blocked_by'])
+        if result.get('completion_blocked_by') == 'SCOPE_REJECTED':
+            from .product_retry import propagate_scope_rejection
+            propagate_scope_rejection(controller, child)
         if result.get('obligation_remap_required'):
             controller.record['obligation_remap_required'] = True
             blockers = controller.record.setdefault('coverage_blockers', [])
@@ -212,7 +215,8 @@ def run_backends(controller, assessment, *, verify, max_attempts, impact_only, m
         status = 'FAILED'
     elif 'VALIDATION_FAILED' in outcomes:
         status = 'VALIDATION_FAILED'
-    elif handoff and 'MIGRATION_INCOMPLETE' in outcomes:
+    elif ('MIGRATION_INCOMPLETE' in outcomes
+          and (handoff or controller.record.get('completion_blocked_by') == 'SCOPE_REJECTED')):
         status = 'MIGRATION_INCOMPLETE'
     elif 'INCONCLUSIVE' in outcomes:
         status = 'INCONCLUSIVE'

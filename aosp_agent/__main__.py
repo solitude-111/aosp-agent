@@ -51,6 +51,20 @@ def exit_status(status):
             'INTERRUPTED': 4, 'VALIDATION_FAILED': 5, 'MIGRATION_INCOMPLETE': 6, 'CANCELLED': 130}.get(status, 2)
 
 
+def result_summary(record):
+    """Report the deliverable outcome, leaving workflow status in the audit files."""
+    from .delivery import batch_results, case_result, results_requested
+    if not results_requested(record):
+        return None
+    if record.get('execution') == 'serial_project_first':
+        summary = batch_results(record.get('rows', []))
+        fields = ('task_id', 'status', 'row_count', 'remaining_rows', 'completion_blocked_by')
+    else:
+        summary = case_result(record)
+        fields = ('cve', 'task_id', 'input_task_id')
+    return {**summary, **{key: record[key] for key in (*fields, 'record', 'resumed_from') if key in record}}
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser(description="Data-driven AOSP CVE impact/backport agent")
     parser.add_argument("--dataset", type=Path, default=Path(__file__).parent / "dataset/cases")
@@ -58,6 +72,7 @@ def _main() -> int:
     sub.add_parser("list")
     status = sub.add_parser('status', help='read saved stage plus actual run-lease state')
     status.add_argument('--record', type=Path, required=True)
+    status.add_argument('--details', action='store_true', help='show workflow states, budgets and evidence')
     resume = sub.add_parser('resume', help='resume an interrupted project-first task/batch with fresh candidates and original pins')
     resume.add_argument('--record', type=Path, required=True)
     diff = sub.add_parser("diff", help="discover, assess and backport from only a diff and target checkout(s)")
@@ -173,9 +188,30 @@ def _main() -> int:
             if output_error is None:
                 raise
             record = {}
-        from .delivery import CANDIDATE_SUMMARY_FIELDS, update_delivery
+        from .delivery import CANDIDATE_SUMMARY_FIELDS, results_requested, update_delivery
+        path = args.record.resolve()
+        if (not args.details and results_requested(record) and path.name == 'run.json'
+                and path.parent.name == 'execution' and path.parent.parent.name.startswith('row-')
+                and path.parent.parent.name[4:].isdigit()):
+            # The child finishes before the batch releases its isolated checkout.
+            # A stale or unrelated child cannot certify that release.
+            owner = path.parent.parent / 'run.json'
+            try:
+                require_output_record(owner)
+                outer = json.loads(owner.read_text())
+                if (owner.is_symlink() or not isinstance(outer, dict)
+                        or outer.get('execution_record') != str(path)):
+                    raise ValueError('unbound execution record')
+            except (OSError, ValueError, OutputBudgetUnavailable):
+                print(json.dumps({'result': 'FAILED', 'reason': '无法核实外层恢复记录，已停止交付。',
+                                  'record': str(owner)}, ensure_ascii=False, indent=2))
+                return 0
+            args.record = owner
+            record = outer
+            record.setdefault('run_options', {'verify': True})
         saved_status = record.get('status')
-        live_state = process_state(args.record.parent)
+        lease_dir = args.record.parent.parent if 'line' in record else args.record.parent
+        live_state = process_state(lease_dir)
         interrupted_states = {'PREPARED', 'PREPARING', 'RUNNING', 'INVESTIGATING', 'REPLANNING'}
         if saved_status in interrupted_states and live_state == 'NO_ACTIVE_LEASE':
             record.update(status='INTERRUPTED', completion_blocked_by='EXECUTION_OWNER_EXITED')
@@ -183,6 +219,20 @@ def _main() -> int:
             update_delivery(record)
         if output_error is not None:
             record.update(status='BLOCKED', delivery_status='BLOCKED', completion_blocked_by=output_error.kind)
+        if not args.details and results_requested(record):
+            if output_error is not None:
+                # A budget failure may have prevented the last control write. Never
+                # re-publish the previous grade or patch list from this stale record.
+                summary = ({'status': 'BLOCKED', 'results': [], 'result_counts': {}}
+                           if record.get('execution') == 'serial_project_first' else {'result': 'FAILED'})
+                summary.update(completion_blocked_by=output_error.kind,
+                               reason=('输出空间不足，无法完成交付。' if isinstance(output_error, OutputBudgetExceeded)
+                                       else '无法核实输出记录，已停止交付。'))
+            else:
+                summary = result_summary(record)
+            summary['record'] = str(args.record.resolve())
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return 0
         result_fields = ('impact_decision', 'impact_analysis', 'migration', 'budget_interruption',
                          'candidate_history', 'build_environment', 'runtime_build_discovery',
                          'dependency_evidence_revalidation', 'preparation_receipt', 'batch_budget',
@@ -211,7 +261,7 @@ def _main() -> int:
         try:
             old = json.loads(args.record.read_text())
             result = (resume_batch(args.record) if old.get('execution') == 'serial_project_first' else resume_project(args.record))
-            print(json.dumps({k: result[k] for k in ('status', 'impact_decision', 'record', 'resumed_from', 'counts', 'delivery_counts',
+            print(json.dumps(result_summary(result) or {k: result[k] for k in ('status', 'impact_decision', 'record', 'resumed_from', 'counts', 'delivery_counts',
                 'build_validation', 'review_status', 'delivery_status', 'delivery', 'error',
                 'impact_analysis', 'migration', 'budget_interruption', 'stage_read_usage',
                 'candidate_delivery', *CANDIDATE_SUMMARY_FIELDS) if k in result},
@@ -238,8 +288,10 @@ def _main() -> int:
                     'joint_validation': json.loads(args.joint_validation.read_text()) if args.joint_validation else None})
             result = runner.run(inspect_only=args.inspect_only, impact_only=args.impact_only,
                                 verify=args.verify, max_attempts=args.max_attempts)
-            print(json.dumps({k: result[k] for k in ('task_id', 'status', 'row_count', 'counts', 'delivery_counts', *CANDIDATE_SUMMARY_FIELDS)} |
-                             {'record': str(runner.run_dir / 'batch-status.json')}, ensure_ascii=False, indent=2))
+            summary = result_summary(result) or {k: result[k] for k in
+                ('task_id', 'status', 'row_count', 'counts', 'delivery_counts', *CANDIDATE_SUMMARY_FIELDS)}
+            summary['record'] = str(runner.run_dir / 'batch-status.json')
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
             return (exit_status(result['status']) if result['status'] != 'COMPLETED' else
                     max((exit_status(row['status']) for row in result['rows']), default=2))
         except Exception as exc:
@@ -273,7 +325,7 @@ def _main() -> int:
                       "error": {"type": type(exc).__name__, "message": str(exc)}}
             if getattr(exc, 'record_path', None):
                 result['record'] = exc.record_path
-        summary = {k: result[k] for k in ("task_id", "status", "impact_decision", "model", "patches", "error", "record",
+        summary = result_summary(result) or {k: result[k] for k in ("task_id", "status", "impact_decision", "model", "patches", "error", "record",
                                         "inventory_status", "completion_blocked_by", "execution_path", "selected_projects",
                                         "impact_analysis", "migration", "budget_interruption", "stage_read_usage",
                                         "build_validation", "review_status", "delivery_status", "delivery",
@@ -326,7 +378,7 @@ def _main() -> int:
         print(json.dumps({"status": status, "error": {"type": type(exc).__name__, "message": str(exc)}},
                          ensure_ascii=False, indent=2))
         return exit_status(status)
-    summary = {key: result[key] for key in ("cve", "status", "backend", "model", "patch_file",
+    summary = result_summary(result) or {key: result[key] for key in ("cve", "status", "backend", "model", "patch_file",
                                           "patch_sha256", "patches", "repository_statuses",
                                           "final_verification", "build_validation", "review_status", "delivery_status", "delivery", "error") if key in result}
     summary["record"] = str(args.run_root.resolve() / case.cve / "run.json")

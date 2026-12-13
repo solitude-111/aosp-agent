@@ -300,6 +300,52 @@ class CandidateDeliveryTest(unittest.TestCase):
         self.record['source_audit_errors'] = {'alpha': {'status': 'UNVERIFIED'}}
         self.assertEqual(self.select()['confidence']['level'], 'NONE')
 
+    def test_scope_rejection_stays_with_bytes_and_mapping_across_fallbacks(self):
+        ident, _, patch, _ = self.archive('same', replay='pass')
+        self.store.evidence(ident, 'scope_rejection', dict(
+            status='REJECTED', patch_sha256=patch['sha256'], mapping_plan_sha256='1'))
+        self.assertEqual(self.select()['patches'], {})
+        # A repeated export audit cannot re-admit these bytes under the same scope.
+        self.archive('same', replay='pass')
+        self.assertEqual(self.select()['patches'], {})
+        self.archive('same', replay='pass', number=2)
+        self.assertIn('alpha', self.select()['patches'])
+
+    def test_select_prioritizes_unproved_required_units_and_guards(self):
+        member = {'row': {'identity': {'repository': 'alpha'}, 'patch_sha256': 'current'},
+                  'coverage': {'status': 'PASS', 'patch_sha256': 'current',
+                     'required_affected_units': ['h2', 'h3'],
+                     'claims': {'coverage': {'expected': ['h1', 'h2', 'h3'],
+                                             'accepted': ['h1', 'h2'], 'expected_guards': ['g1']}},
+                     'repair_obligation_review': {'patch_sha256': 'old',
+                                                  'obligations': [{'id': 'g1', 'verdict': 'covered'}]}}}
+        checks, *_ = _checks([member], {}, False)
+        self.assertEqual(checks['unproven_required'], ['h3'])
+        self.assertEqual(checks['unproven_guards'], ['g1'])
+        self.assertEqual(checks['semantic'], 'UNPROVEN')
+
+    def test_failed_delivery_never_counts_as_a_low_confidence_patch(self):
+        from aosp_agent.candidate_delivery import finalize_result
+        from aosp_agent.delivery import batch_results, case_result
+
+        self.archive('failed candidate', replay='pass', build='FAIL')
+        self.record.update(status='VALIDATION_FAILED', run_options={'verify': True}, line=3)
+        selected = self.select()
+        self.assertIn('diagnostic-candidate', selected['bundle_file'])
+        self.record.update(candidate_delivery=selected)
+        finalize_result(self.record)
+        self.assertEqual(self.record['result'], 'FAILED')
+        self.assertEqual(self.record['diagnostic_candidate']['patches'], selected['patches'])
+        self.assertFalse(self.record['candidate_delivery']['patches'])
+        self.assertNotIn('patches', case_result(self.record))
+        self.assertEqual(batch_results([self.record])['result_counts'], {'FAILED': 1})
+        counts = candidate_summary([self.record])
+        self.assertEqual(sum(counts['confidence_counts'].values()), 0)
+        self.assertEqual(counts['returned_patch_count'], 0)
+        self.record.update(status='BLOCKED', completion_blocked_by='ISOLATION_RESTORE_UNVERIFIED')
+        finalize_result(self.record)
+        self.assertNotIn('diagnostic_candidate', self.record)
+
     def test_batch_summary_counts_attachments_independently(self):
         self.archive('retained', coverage='FAIL', replay='pass')
         rows = [dict(self.record, candidate_delivery=self.select()), {'status': 'VALIDATED'}, {'status': 'FAILED'}]

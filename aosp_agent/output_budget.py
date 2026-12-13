@@ -241,6 +241,8 @@ def _blocked_record(value, budget):
     essential = dict(status='INCONCLUSIVE' if row_exhausted else 'BLOCKED',
                      impact_decision='UNKNOWN', delivery_status='BLOCKED',
                      completion_blocked_by=reason, record_compacted=True, output_budget=budget.data())
+    if 'result' in value and ('run_options' in value or 'candidate_delivery' in value):
+        essential.update(result='FAILED', reason='输出空间不足，无法完成交付。')
     if 'verdict' in value:
         essential['verdict'] = 'ERROR'
     if 'stage' in value:
@@ -294,6 +296,9 @@ def write_json(path, value, *, control=False):
             if 'delivery' in value:
                 from .delivery import update_delivery
                 update_delivery(value)
+                if 'result' in compact:
+                    from .candidate_delivery import finalize_result
+                    finalize_result(value)
             if 'verdict' in compact:
                 value['verdict'] = compact['verdict']
         return budget.write(path, (json.dumps(compact, ensure_ascii=False, indent=2) + '\n').encode(), control=True)

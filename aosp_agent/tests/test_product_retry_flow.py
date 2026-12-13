@@ -73,7 +73,11 @@ class ProductRetryFlowTest(unittest.TestCase):
             return result, writes, []
         compiled = [line.split()[0] for line in (fx.root / 'compiled').read_text().splitlines()]
         self.assertEqual(len(set(compiled)), len(compiled))
-        delivered = result['candidate_delivery']['patches']['repo']
+        candidate = (result['diagnostic_candidate'] if result['status'] == 'VALIDATION_FAILED'
+                     else result['candidate_delivery'])
+        self.assertIn('repo', candidate['patches'],
+                      (result['status'], result.get('completion_blocked_by'), result.get('error')))
+        delivered = candidate['patches']['repo']
         self.assertEqual(hashlib.sha256(Path(delivered['file']).read_bytes()).hexdigest(), delivered['sha256'])
         return result, writes, compiled
 
@@ -188,8 +192,10 @@ class ProductRetryFlowTest(unittest.TestCase):
             result, writes, compiled = self.exercise(fx, ['no declaration'] * 6, 2, revisions=[1, 2, 3, 4, 5, None])
             self.assertEqual((len(writes), len(compiled)), (6, 2))
             self.assertEqual(result['status'], 'VALIDATION_FAILED')
-            self.assertEqual(result['candidate_delivery']['confidence']['level'], 'LOW')
-            self.assertIn(result['candidate_delivery']['patches']['repo']['sha256'], compiled)
+            self.assertEqual(result['result'], 'FAILED')
+            self.assertEqual(result['candidate_delivery']['confidence']['level'], 'NONE')
+            self.assertEqual(result['candidate_delivery']['patches'], {})
+            self.assertIn(result['diagnostic_candidate']['patches']['repo']['sha256'], compiled)
 
     def test_no_applicable_candidate_does_not_claim_a_build_failure(self):
         with GitFixture() as fx:
@@ -205,8 +211,10 @@ class ProductRetryFlowTest(unittest.TestCase):
             result, writes, compiled = self.exercise(fx, [None] * 6, 6, budget=None)
             self.assertEqual((len(writes), len(compiled)), (6, 6))
             self.assertEqual(result['status'], 'VALIDATION_FAILED')
-            self.assertEqual(result['candidate_delivery']['confidence']['level'], 'LOW')
-            self.assertIn(result['candidate_delivery']['patches']['repo']['sha256'], compiled)
+            self.assertEqual(result['result'], 'FAILED')
+            self.assertEqual(result['candidate_delivery']['confidence']['level'], 'NONE')
+            self.assertEqual(result['candidate_delivery']['patches'], {})
+            self.assertIn(result['diagnostic_candidate']['patches']['repo']['sha256'], compiled)
             for index in range(1, len(writes)):
                 self.assertIn(f'compile-{index}', writes[index])
 
